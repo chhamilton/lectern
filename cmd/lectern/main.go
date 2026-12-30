@@ -46,6 +46,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdSearch(rest, stdout)
 	case "rename":
 		err = cmdRename(rest, stdout)
+	case "token":
+		err = cmdToken(rest, stdout)
+	case "ingest":
+		err = cmdIngest(rest, stdout)
+	case "serve":
+		err = cmdServe(rest, stdout)
+	case "worker":
+		err = cmdWorker(rest, stdout)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -80,6 +88,10 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage: lectern <command> [flags]
 
 Commands:
+  serve     Start public MCP/blobs (:8080) and TLS worker control/MCP (:8081) servers
+  worker    Run isolated worker loop polling :8081 and spawning sandboxed CLI harnesses
+  ingest    Stream optional archival blob and submit Markdown/text source via MCP
+  token     Create, list, or revoke scoped personal access tokens (PATs)
   init      Initialize a Lectern wiki repository layout and schema files
   validate  Run Tier 1 deterministic validation against a wiki repository
   reindex   Rebuild or incrementally update the SQLite FTS5/graph index

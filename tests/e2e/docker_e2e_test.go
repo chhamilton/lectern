@@ -4,12 +4,20 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/mcp/public"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const e2eImage = "lectern:e2e-test"
@@ -226,5 +234,242 @@ updated: 2026-12-30
 	out, _ = runDockerExpectCode(t, 1, "run", "--rm", "-v", dataDir+":/data", e2eImage, "validate", "--repo", "/data/wiki-repo", "--json")
 	if !strings.Contains(out, "T1-LINKS") || !strings.Contains(out, "T1-ALIAS-UNIQ") {
 		t.Fatalf("expected T1-LINKS and T1-ALIAS-UNIQ errors, got:\n%s", out)
+	}
+}
+
+type e2eBearerRT struct {
+	token string
+}
+
+func (b *e2eBearerRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	c := req.Clone(req.Context())
+	c.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(c)
+}
+
+func reserveHostPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	_ = ln.Close()
+	return port
+}
+
+func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure container image is up to date & compile static Linux E2E worker harness binary.
+	runCmd(t, "docker", "build", "-t", e2eImage, repoRoot)
+
+	harnessDir := t.TempDir()
+	if err := os.Chmod(harnessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	harnessBin := filepath.Join(harnessDir, "e2e-harness")
+	buildCmd := exec.Command("go", "build", "-tags=e2e", "-trimpath", "-o", harnessBin, "./harness")
+	buildCmd.Dir = filepath.Join(repoRoot, "tests", "e2e")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build e2e-harness failed: %v\n%s", err, out)
+	}
+	if err := os.Chmod(harnessBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare isolated server /data volume and dedicated Docker bridge network.
+	dataDir := t.TempDir()
+	for _, sub := range []string{"", "db", "config", "repo", "blobs", "worktrees"} {
+		p := filepath.Join(dataDir, sub)
+		if err := os.MkdirAll(p, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, 0o777)
+	}
+
+	netName := fmt.Sprintf("lectern-e2e-net-%d", os.Getpid())
+	srvName := fmt.Sprintf("lectern-e2e-srv-%d", os.Getpid())
+	runCmd(t, "docker", "network", "create", netName)
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", srvName).Run()
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+	})
+
+	// 1. Mint owner_trusted PAT inside container.
+	patOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage,
+		"token", "create",
+		"--state-db", "/data/db/state.db",
+		"--label", "e2e-owner",
+		"--scopes", "wiki:read,wiki:propose,wiki:ingest",
+		"--trust", "owner_trusted",
+		"--json",
+	)
+	var patDoc struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(patOut), &patDoc); err != nil || !strings.HasPrefix(patDoc.Token, "lectern_pat_") {
+		t.Fatalf("unexpected PAT JSON: %s (%v)", patOut, err)
+	}
+
+	// 2. Start lectern-server container publishing :8080 to host and serving TLS :8081 on the Docker network.
+	hostPubPort := reserveHostPort(t)
+	runCmd(t, "docker", "run", "-d",
+		"--name", srvName,
+		"--network", netName,
+		"--network-alias", "lectern-server",
+		"-p", "127.0.0.1:"+hostPubPort+":8080",
+		"-v", dataDir+":/data",
+		e2eImage, "serve",
+		"--data-dir", "/data",
+		"--public-addr", "0.0.0.0:8080",
+		"--worker-addr", "0.0.0.0:8081",
+		"--public-url", "http://lectern-server:8080",
+		"--worker-secret", "e2e-worker-secret",
+		"--worker-allow-ips", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1",
+		"--tls-self-signed",
+		"--tls-san-hosts", "lectern-server",
+	)
+
+	hostServerURL := "http://127.0.0.1:" + hostPubPort
+	ready := false
+	for i := 0; i < 60; i++ {
+		if resp, err := http.Get(hostServerURL + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		logs, _ := exec.Command("docker", "logs", srvName).CombinedOutput()
+		t.Fatalf("lectern-server container failed to become healthy:\n%s", logs)
+	}
+
+	// 3. Run separate `lectern ingest` container streaming a PDF blob + Markdown source to http://lectern-server:8080!
+	ingestDir := t.TempDir()
+	_ = os.Chmod(ingestDir, 0o755)
+	_ = os.WriteFile(filepath.Join(ingestDir, "snapshots.md"), []byte("# Distributed Snapshots\n\nChandy and Lamport 1985 global state recording over FIFO channels.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ingestDir, "chandy-lamport.pdf"), []byte("%PDF-1.7 Chandy-Lamport archival binary payload"), 0o644)
+
+	ingOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--network", netName,
+		"-v", ingestDir+":/ingest:ro",
+		e2eImage, "ingest",
+		"--server", "http://lectern-server:8080",
+		"--token", patDoc.Token,
+		"--title", "Distributed Snapshots",
+		"--blob", "/ingest/chandy-lamport.pdf",
+		"--self-authored",
+		"--json",
+		"/ingest/snapshots.md",
+	)
+	var ingRes struct {
+		ChangeID   string `json:"change_id"`
+		RawPath    string `json:"raw_path"`
+		BlobSHA256 string `json:"blob_sha256"`
+	}
+	if err := json.Unmarshal([]byte(ingOut), &ingRes); err != nil || ingRes.ChangeID == "" || ingRes.BlobSHA256 == "" {
+		t.Fatalf("unexpected ingest output: %s (%v)", ingOut, err)
+	}
+
+	// 4. Run isolated `lectern worker --once` container with ZERO /data mount (only harness binary + TLS CA cert!).
+	// Turn 0 triggers in-place retry_t1 (skipped H1->H4 heading); Turn 1 repairs via worktree_edit_file + worktree_update_frontmatter and commits!
+	tlsCertHost := filepath.Join(dataDir, "config", "worker-tls.crt")
+	wrkOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--network", netName,
+		"-v", harnessBin+":/usr/local/bin/e2e-harness:ro",
+		"-v", tlsCertHost+":/certs/ca.crt:ro",
+		e2eImage, "worker",
+		"--server", "https://lectern-server:8081",
+		"--worker-secret", "e2e-worker-secret",
+		"--tls-ca", "/certs/ca.crt",
+		"--harness-cmd", "/usr/local/bin/e2e-harness",
+		"--worker-model", "e2e-harness/v1",
+		"--once",
+	)
+	if !strings.Contains(wrkOut, "handled=true") {
+		t.Fatalf("unexpected worker output: %s", wrkOut)
+	}
+
+	// 5. Connect real MCP client to hostServerURL/mcp: verify compiled page, execute synchronous owner_trusted wiki_propose_patch fast path, and verify FTS5 search!
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cl := mcp.NewClient(&mcp.Implementation{Name: "e2e-host-mcp", Version: "0.2.0"}, nil)
+	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             hostServerURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: &e2eBearerRT{token: patDoc.Token}},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect host MCP failed: %v", err)
+	}
+	defer sess.Close()
+
+	// Check change status shows committed Tier A.
+	stRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "wiki_get_change_status",
+		Arguments: map[string]any{"change_id": ingRes.ChangeID},
+	})
+	if err != nil || stRes.IsError {
+		t.Fatalf("wiki_get_change_status failed: err=%v res=%+v", err, stRes)
+	}
+	stJSON, _ := json.Marshal(stRes.StructuredContent)
+	if !strings.Contains(string(stJSON), `"status":"committed"`) {
+		t.Fatalf("expected committed status after isolated worker container completed retry_t1 loop, got: %s", stJSON)
+	}
+
+	// Read compiled page via wiki_get_page (by alias "chandy-lamport") to obtain head_commit & file_sha256.
+	pgRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "wiki_get_page",
+		Arguments: map[string]any{"path_or_alias": "chandy-lamport"},
+	})
+	if err != nil || pgRes.IsError {
+		t.Fatalf("wiki_get_page failed: err=%v res=%+v", err, pgRes)
+	}
+	pgJSON, _ := json.Marshal(pgRes.StructuredContent)
+	var gotPage public.GetPageOutput
+	if err := json.Unmarshal(pgJSON, &gotPage); err != nil || gotPage.Path != "wiki/sources/distributed-snapshots.md" {
+		t.Fatalf("unexpected wiki_get_page: %s (%v)", pgJSON, err)
+	}
+
+	// Execute synchronous owner_trusted wiki_propose_patch fast path (zero worker container running!).
+	patchedMD := strings.Replace(gotPage.Markdown, "FIFO channels.", "FIFO channels with marker messages (fastpathverifiedtoken).", 1)
+	patchRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "wiki_propose_patch",
+		Arguments: public.ProposePatchInput{
+			Path:            gotPage.Path,
+			BaseCommit:      gotPage.HeadCommit,
+			BaseFileSHA256:  gotPage.FileSHA256,
+			UpdatedMarkdown: patchedMD,
+			Reason:          "clarify marker messages via fast path",
+		},
+	})
+	if err != nil || patchRes.IsError {
+		t.Fatalf("wiki_propose_patch fast path failed: err=%v res=%+v", err, patchRes)
+	}
+	patchJSON, _ := json.Marshal(patchRes.StructuredContent)
+	if !strings.Contains(string(patchJSON), `"status":"committed"`) {
+		t.Fatalf("expected synchronous committed status on owner_trusted patch, got: %s", patchJSON)
+	}
+
+	// Search immediately reflects fast-path patch in FTS5 index!
+	srchRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "wiki_search",
+		Arguments: map[string]any{"query": "fastpathverifiedtoken"},
+	})
+	if err != nil || srchRes.IsError {
+		t.Fatalf("wiki_search after fast-path failed: err=%v res=%+v", err, srchRes)
+	}
+	srchJSON, _ := json.Marshal(srchRes.StructuredContent)
+	if !strings.Contains(string(srchJSON), "wiki/sources/distributed-snapshots.md") {
+		t.Fatalf("expected fast-path patched page in FTS5 search results, got: %s", srchJSON)
 	}
 }

@@ -2,15 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
+	"github.com/chhamilton/lectern/internal/server"
 )
 
 func execRun(t *testing.T, args ...string) (int, string, string) {
@@ -199,5 +204,117 @@ func TestCLILifecycle(t *testing.T) {
 	// Missing policy file falls back cleanly to default.
 	if code, _, _ := execRun(t, "validate", "--repo", t.TempDir()); code != 0 {
 		t.Fatalf("expected exit 0 on empty repo without policy.yaml, got %d", code)
+	}
+}
+
+func TestM2CLITokenIngestAndWorkerOnce(t *testing.T) {
+	dataDir := t.TempDir()
+	stateDB := filepath.Join(dataDir, "db", "state.db")
+
+	// token create, list, revoke + error cases.
+	if code, _, _ := execRun(t, "token"); code == 0 {
+		t.Fatal("expected error with missing token subcommand")
+	}
+	if code, _, _ := execRun(t, "token", "bogus"); code == 0 {
+		t.Fatal("expected error with unknown token subcommand")
+	}
+
+	code, out, errOut := execRun(t, "token", "create", "--state-db", stateDB, "--label", "cli-owner", "--scopes", "wiki:read,wiki:ingest,wiki:propose", "--trust", "owner_trusted", "--ttl", "24h", "--json")
+	if code != 0 {
+		t.Fatalf("token create failed: %d %s", code, errOut)
+	}
+	var created struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(out), &created); err != nil || !strings.HasPrefix(created.Token, "lectern_pat_") {
+		t.Fatalf("unexpected token create JSON: %s (%v)", out, err)
+	}
+	if code, out, _ := execRun(t, "token", "create", "--state-db", stateDB, "--label", "cli-text", "--trust", "external_untrusted"); code != 0 || !strings.Contains(out, "lectern_pat_") {
+		t.Fatalf("text token create failed: %d %q", code, out)
+	}
+	if code, out, _ := execRun(t, "token", "list", "--state-db", stateDB); code != 0 || !strings.Contains(out, "cli-owner") {
+		t.Fatalf("token list text failed: %d %q", code, out)
+	}
+	if code, out, _ := execRun(t, "token", "list", "--state-db", stateDB, "--json"); code != 0 || !strings.Contains(out, "cli-owner") {
+		t.Fatalf("token list json failed: %d %q", code, out)
+	}
+	if code, out, _ := execRun(t, "token", "revoke", "--state-db", stateDB, "cli-text"); code != 0 || !strings.Contains(out, "revoked") {
+		t.Fatalf("token revoke failed: %d %q", code, out)
+	}
+	if code, _, _ := execRun(t, "token", "revoke", "--state-db", stateDB); code == 0 {
+		t.Fatal("expected error with missing revoke arg")
+	}
+	if code, _, _ := execRun(t, "ingest"); code == 0 {
+		t.Fatal("expected error with missing ingest file arg")
+	}
+	if code, _, _ := execRun(t, "serve", "--data-dir", dataDir); code == 0 {
+		t.Fatal("expected serve error without worker secret")
+	}
+	if code, _, _ := execRun(t, "worker"); code == 0 {
+		t.Fatal("expected worker error without worker secret")
+	}
+
+	// Start in-process server.Instance and exercise `lectern ingest` + `lectern worker --once` end-to-end via CLI run()!
+	ln1, _ := net.Listen("tcp", "127.0.0.1:0")
+	pubAddr := ln1.Addr().String()
+	_ = ln1.Close()
+	ln2, _ := net.Listen("tcp", "127.0.0.1:0")
+	wrkAddr := ln2.Addr().String()
+	_ = ln2.Close()
+
+	srvData := t.TempDir()
+	inst, err := server.New(context.Background(), server.Config{
+		DataDir:             srvData,
+		PublicAddr:          pubAddr,
+		WorkerAddr:          wrkAddr,
+		PublicBaseURL:       "http://" + pubAddr,
+		WorkerSecret:        "cli-wrk-sec",
+		AutoGenerateSelfTLS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for i := 0; i < 50; i++ {
+		if r, err := http.Get("http://" + pubAddr + "/healthz"); err == nil {
+			_ = r.Body.Close()
+			if r.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Mint PAT directly in srvData's state.db using `lectern token create`.
+	_, patJSON, _ := execRun(t, "token", "create", "--state-db", inst.Config.StateDBPath, "--label", "live-cli", "--trust", "owner_trusted", "--json")
+	var livePAT struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal([]byte(patJSON), &livePAT)
+
+	mdFile := filepath.Join(t.TempDir(), "cli-doc.md")
+	_ = os.WriteFile(mdFile, []byte("# CLI Doc\n\nSubmitted from lectern ingest CLI.\n"), 0o644)
+	t.Setenv("LECTERN_PAT", livePAT.Token)
+	if code, out, errOut := execRun(t, "ingest", "--server", "http://"+pubAddr, "--self-authored", "--json", mdFile); code != 0 || !strings.Contains(out, "owner_trusted") {
+		t.Fatalf("cli ingest failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Exercise `lectern worker --once` against TLS :8081 (no-op shell harness completes job as noop).
+	if code, out, errOut := execRun(t, "worker",
+		"--server", "https://"+wrkAddr,
+		"--worker-secret", "cli-wrk-sec",
+		"--tls-ca", inst.Config.TLSCertPath,
+		"--harness-cmd", `printf '{"summary":"noop"}' > "$LECTERN_OUTPUT_JSON"`,
+		"--once",
+	); code != 0 || !strings.Contains(out, "handled=true") {
+		t.Fatalf("cli worker --once failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 }

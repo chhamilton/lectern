@@ -1,0 +1,175 @@
+//go:build e2e
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/markdown"
+	"github.com/chhamilton/lectern/internal/worker"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type tokenRT struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *tokenRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	c := req.Clone(req.Context())
+	c.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(c)
+}
+
+func main() {
+	if err := runHarness(); err != nil {
+		fmt.Fprintf(os.Stderr, "e2e-harness error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runHarness() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Verify sandbox isolation: /data must not exist inside the isolated worker container.
+	if _, err := os.Stat("/data/repo"); err == nil {
+		return fmt.Errorf("isolation breach: /data/repo is visible inside worker container")
+	}
+	home := os.Getenv("HOME")
+	if !strings.Contains(home, "lectern-sandbox-") {
+		return fmt.Errorf("expected isolated per-job HOME, got %q", home)
+	}
+
+	mcpURL := os.Getenv("LECTERN_MCP_URL")
+	jobToken := os.Getenv("LECTERN_JOB_TOKEN")
+	caFile := os.Getenv("LECTERN_TLS_CA")
+	role := os.Getenv("LECTERN_ROLE")
+	turn := os.Getenv("LECTERN_ATTEMPT_TURN")
+	outFile := os.Getenv("LECTERN_OUTPUT_JSON")
+
+	tlsClient, err := worker.NewTLSClient(caFile)
+	if err != nil {
+		return err
+	}
+	authed := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &tokenRT{base: tlsClient.Transport, token: jobToken},
+	}
+	cl := mcp.NewClient(&mcp.Implementation{Name: "lectern-e2e-harness", Version: "0.2.0"}, nil)
+	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             mcpURL,
+		HTTPClient:           authed,
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("connect worker MCP %s: %w", mcpURL, err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	if role == "reviewer" {
+		if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_diff", Arguments: map[string]any{}}); err != nil {
+			return err
+		}
+		// Verify reviewer cannot mutate worktree.
+		res, merr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "worktree_write_file",
+			Arguments: map[string]any{"path": "wiki/concepts/evil.md", "content": "nope"},
+		})
+		if merr == nil && (res == nil || !res.IsError) {
+			return fmt.Errorf("reviewer mutating tool was not rejected")
+		}
+		return os.WriteFile(outFile, []byte(`{"verdict":"approve","summary":"E2E Tier B review passed"}`), 0o600)
+	}
+
+	jobRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_get_job", Arguments: map[string]any{}})
+	if err != nil {
+		return err
+	}
+	rawJSON, _ := json.Marshal(jobRes.StructuredContent)
+	var jobInfo struct {
+		Payload map[string]any `json:"payload"`
+	}
+	_ = json.Unmarshal(rawJSON, &jobInfo)
+	rawPath, _ := jobInfo.Payload["raw_path"].(string)
+	if rawPath == "" {
+		return fmt.Errorf("missing raw_path in job payload: %s", rawJSON)
+	}
+
+	// Read raw/ source and verify raw/ is 100% read-only to compiler tools.
+	if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_raw_source", Arguments: map[string]any{"path": rawPath}}); err != nil {
+		return err
+	}
+	rawMutRes, rawMutErr := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "worktree_write_file",
+		Arguments: map[string]any{"path": rawPath, "content": "overwrite attempt"},
+	})
+	if rawMutErr == nil && (rawMutRes == nil || !rawMutRes.IsError) {
+		return fmt.Errorf("expected worktree_write_file on raw/ to be rejected")
+	}
+
+	targetPage := "wiki/sources/distributed-snapshots.md"
+	if turn == "0" {
+		// Turn 0: intentionally emit skipped heading H1 -> H4 so server returns in-place retry_t1!
+		hdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+			Aliases: []string{"chandy-lamport"},
+			Created: "2026-12-30",
+			Sources: []string{"../../" + rawPath},
+			Status:  "active",
+			Summary: "Chandy-Lamport distributed snapshot algorithm.",
+			Tags:    []string{"distributed"},
+			Title:   "Distributed Snapshots",
+			Type:    "source",
+			Updated: "2026-12-30",
+		})
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "worktree_write_file",
+			Arguments: map[string]any{
+				"path":    targetPage,
+				"content": string(hdr) + "# Distributed Snapshots\n\n#### Marker Rule\n\nRecords consistent global state across FIFO channels.\n",
+			},
+		})
+		if err != nil || res.IsError {
+			return fmt.Errorf("turn 0 write failed: err=%v res=%+v", err, res)
+		}
+		return os.WriteFile(outFile, []byte(`{"summary":"initial draft"}`), 0o600)
+	}
+
+	// Turn 1 (in-place retry_t1): repair skipped heading via worktree_edit_file & add tag via worktree_update_frontmatter.
+	resEdit, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "worktree_edit_file",
+		Arguments: map[string]any{
+			"path":     targetPage,
+			"old_text": "#### Marker Rule",
+			"new_text": "## Marker Rule",
+		},
+	})
+	if err != nil || resEdit.IsError {
+		return fmt.Errorf("turn 1 edit failed: err=%v res=%+v", err, resEdit)
+	}
+	resFM, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "worktree_update_frontmatter",
+		Arguments: map[string]any{
+			"path":     targetPage,
+			"add_tags": []string{"algorithms"},
+		},
+	})
+	if err != nil || resFM.IsError {
+		return fmt.Errorf("turn 1 update_frontmatter failed: err=%v res=%+v", err, resFM)
+	}
+	resVal, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "worktree_validate",
+		Arguments: map[string]any{},
+	})
+	if err != nil || resVal.IsError {
+		return fmt.Errorf("turn 1 validate failed: err=%v res=%+v", err, resVal)
+	}
+	return os.WriteFile(outFile, []byte(`{"summary":"compile distributed snapshots source"}`), 0o600)
+}

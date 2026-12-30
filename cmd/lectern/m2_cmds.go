@@ -1,0 +1,307 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/ingest"
+	"github.com/chhamilton/lectern/internal/server"
+	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/worker"
+)
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func cmdToken(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: lectern token <create|list|revoke> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	defaultDB := filepath.Join(envOrDefault("LECTERN_DATA_DIR", "."), "db", "state.db")
+	defaultDB = envOrDefault("LECTERN_STATE_DB", defaultDB)
+
+	switch sub {
+	case "create":
+		fs := flag.NewFlagSet("token create", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dbPath := fs.String("state-db", defaultDB, "path to state.db")
+		label := fs.String("label", "", "unique PAT label")
+		scopes := fs.String("scopes", "wiki:read,wiki:propose,wiki:ingest", "comma-separated scopes")
+		trust := fs.String("trust", auth.TrustExternalUntrusted, "trust level (owner_trusted or external_untrusted)")
+		ttlStr := fs.String("ttl", "", "optional token TTL (e.g. 2160h)")
+		jsonOut := fs.Bool("json", false, "output JSON")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		var ttl time.Duration
+		if strings.TrimSpace(*ttlStr) != "" {
+			var err error
+			ttl, err = time.ParseDuration(strings.TrimSpace(*ttlStr))
+			if err != nil {
+				return fmt.Errorf("invalid --ttl %q: %w", *ttlStr, err)
+			}
+		}
+
+		ctx := context.Background()
+		db, err := state.Open(ctx, *dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
+
+		rawTok, rec, err := db.CreatePAT(ctx, state.CreatePATOpts{
+			Label:      *label,
+			Scopes:     splitCSV(*scopes),
+			TrustLevel: strings.TrimSpace(*trust),
+			TTL:        ttl,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{
+				"token":  rawTok,
+				"record": rec,
+			})
+		}
+		_, _ = fmt.Fprintf(stdout, "token: %s\nid: %s\nlabel: %s\ntrust_level: %s\nscopes: %s\n",
+			rawTok, rec.ID, rec.Label, rec.TrustLevel, strings.Join(rec.Scopes, ","))
+		return nil
+
+	case "list":
+		fs := flag.NewFlagSet("token list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dbPath := fs.String("state-db", defaultDB, "path to state.db")
+		jsonOut := fs.Bool("json", false, "output JSON")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		ctx := context.Background()
+		db, err := state.Open(ctx, *dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
+
+		pats, err := db.ListPATs(ctx)
+		if err != nil {
+			return err
+		}
+		if pats == nil {
+			pats = []state.PATRecord{}
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(pats)
+		}
+		for _, p := range pats {
+			status := "active"
+			if p.RevokedAt != "" {
+				status = "revoked"
+			}
+			_, _ = fmt.Fprintf(stdout, "%s  %s  %s  [%s]  %s\n",
+				p.ID, p.Label, p.TrustLevel, strings.Join(p.Scopes, ","), status)
+		}
+		return nil
+
+	case "revoke":
+		fs := flag.NewFlagSet("token revoke", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dbPath := fs.String("state-db", defaultDB, "path to state.db")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lectern token revoke [--state-db <path>] <id-or-label>")
+		}
+		ctx := context.Background()
+		db, err := state.Open(ctx, *dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = db.Close() }()
+
+		if err := db.RevokePAT(ctx, fs.Arg(0)); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "revoked token %s\n", fs.Arg(0))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown token subcommand %q (expected create, list, or revoke)", sub)
+	}
+}
+
+func cmdIngest(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	serverURL := fs.String("server", envOrDefault("LECTERN_SERVER_URL", "http://127.0.0.1:8080"), "Lectern public server base URL")
+	token := fs.String("token", envOrDefault("LECTERN_PAT", ""), "Personal access token with wiki:ingest scope")
+	title := fs.String("title", "", "source title (defaults to filename stem)")
+	sourceURI := fs.String("uri", "", "canonical upstream source URI")
+	blobPath := fs.String("blob", "", "optional path to archival binary streamed via POST /api/v1/blobs")
+	blobMime := fs.String("blob-mime", "", "optional MIME override for --blob")
+	selfAuthored := fs.Bool("self-authored", false, "mark source as owner self-authored (ignored if --uri is set)")
+	notes := fs.String("notes", "", "optional compilation notes")
+	idemKey := fs.String("idempotency-key", "", "optional idempotency key")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: lectern ingest [flags] <markdown-or-text-path>")
+	}
+
+	res, err := ingest.Run(context.Background(), ingest.Options{
+		ServerURL:      *serverURL,
+		BearerToken:    *token,
+		MarkdownPath:   fs.Arg(0),
+		BlobPath:       *blobPath,
+		BlobMime:       *blobMime,
+		Title:          *title,
+		SourceURI:      *sourceURI,
+		SelfAuthored:   *selfAuthored,
+		Notes:          *notes,
+		IdempotencyKey: *idemKey,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	_, _ = fmt.Fprintf(stdout, "queued change %s (%s, trust=%s, raw=%s)\n",
+		res.ChangeID, res.Status, res.EffectiveTrust, res.RawPath)
+	return nil
+}
+
+func cmdServe(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDir := fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory")
+	pubAddr := fs.String("public-addr", envOrDefault("LECTERN_PUBLIC_ADDR", ":8080"), "public MCP/blobs listen address")
+	wrkAddr := fs.String("worker-addr", envOrDefault("LECTERN_WORKER_ADDR", ":8081"), "TLS worker API/MCP listen address")
+	pubURL := fs.String("public-url", envOrDefault("LECTERN_PUBLIC_URL", "http://localhost:8080"), "canonical public base URL")
+	origins := fs.String("allowed-origins", envOrDefault("LECTERN_ALLOWED_ORIGINS", ""), "comma-separated allowed HTTP Origin values")
+	wrkSecret := fs.String("worker-secret", envOrDefault("LECTERN_WORKER_SECRET", ""), "shared worker control-plane secret")
+	wrkAllowIPs := fs.String("worker-allow-ips", envOrDefault("LECTERN_WORKER_ALLOW_IPS", ""), "comma-separated worker source IPs/CIDRs")
+	tlsCert := fs.String("tls-cert", envOrDefault("LECTERN_TLS_CERT", ""), "TLS certificate path for :8081")
+	tlsKey := fs.String("tls-key", envOrDefault("LECTERN_TLS_KEY", ""), "TLS private key path for :8081")
+	selfTLS := fs.Bool("tls-self-signed", false, "auto-generate self-signed ECDSA TLS keypair for :8081 if absent")
+	sanHosts := fs.String("tls-san-hosts", envOrDefault("LECTERN_TLS_SAN_HOSTS", ""), "comma-separated extra SAN DNS/IPs when generating self-signed TLS")
+	hasRemote := fs.Bool("has-remote", false, "fetch and push origin/main during 4-step Git transactions")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	inst, err := server.New(ctx, server.Config{
+		DataDir:             *dataDir,
+		PublicAddr:          *pubAddr,
+		WorkerAddr:          *wrkAddr,
+		PublicBaseURL:       *pubURL,
+		AllowedOrigins:      splitCSV(*origins),
+		WorkerSecret:        *wrkSecret,
+		WorkerAllowIPs:      splitCSV(*wrkAllowIPs),
+		TLSCertPath:         *tlsCert,
+		TLSKeyPath:          *tlsKey,
+		AutoGenerateSelfTLS: *selfTLS,
+		TLSSANHosts:         splitCSV(*sanHosts),
+		HasRemote:           *hasRemote,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = inst.Close() }()
+
+	_, _ = fmt.Fprintf(stdout, "lectern serving public=%s worker-tls=%s data=%s\n", *pubAddr, *wrkAddr, *dataDir)
+	return inst.Serve(ctx)
+}
+
+func cmdWorker(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	serverURL := fs.String("server", envOrDefault("LECTERN_WORKER_API_URL", "https://127.0.0.1:8081"), "worker TLS base URL")
+	workerID := fs.String("worker-id", envOrDefault("LECTERN_WORKER_ID", ""), "worker identifier")
+	wrkSecret := fs.String("worker-secret", envOrDefault("LECTERN_WORKER_SECRET", ""), "shared worker control-plane secret")
+	tlsCA := fs.String("tls-ca", envOrDefault("LECTERN_TLS_CA", ""), "PEM CA certificate file for :8081 TLS verification")
+	roles := fs.String("roles", envOrDefault("LECTERN_WORKER_ROLES", "compile,review"), "comma-separated worker roles")
+	harnessCmd := fs.String("harness-cmd", envOrDefault("LECTERN_HARNESS_CMD", ""), "sandboxed CLI harness command string")
+	workerModel := fs.String("worker-model", envOrDefault("LECTERN_WORKER_MODEL", "cli-harness"), "Worker-Model Git trailer value")
+	passEnv := fs.String("passthrough-env", envOrDefault("LECTERN_PASSTHROUGH_ENV", ""), "comma-separated host env var names exposed to harness")
+	once := fs.Bool("once", false, "claim and process at most one currently queued job then exit")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	exec := &worker.CommandExecutor{
+		Command:        *harnessCmd,
+		WorkerModel:    *workerModel,
+		PassthroughEnv: splitCSV(*passEnv),
+		TLSCAPath:      *tlsCA,
+	}
+	runner, err := worker.NewRunner(worker.RunnerConfig{
+		ServerBaseURL: *serverURL,
+		WorkerID:      *workerID,
+		WorkerSecret:  *wrkSecret,
+		Roles:         splitCSV(*roles),
+		TLSCAPath:     *tlsCA,
+		Executor:      exec,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *once {
+		handled, err := runner.RunOnce(ctx)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "worker once completed (handled=%v)\n", handled)
+		return nil
+	}
+	_, _ = fmt.Fprintf(stdout, "lectern worker polling %s\n", *serverURL)
+	return runner.Run(ctx)
+}

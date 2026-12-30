@@ -1,0 +1,191 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// JobTokenPrefix identifies ephemeral per-lease worker MCP tokens.
+const JobTokenPrefix = "lectern_job_"
+
+// Worker MCP roles.
+const (
+	RoleCompiler     = "compiler"
+	RoleReviewer     = "reviewer"
+	RoleConsolidator = "consolidator"
+)
+
+// DefaultMaxToolCalls bounds worker MCP tool invocations per leased turn.
+const DefaultMaxToolCalls = 80
+
+// ErrToolBudgetExceeded signals that a leased worker turn exhausted its MCP tool-call budget.
+var ErrToolBudgetExceeded = errors.New("worker tool-call budget exceeded")
+
+// JobSession binds an ephemeral lectern_job_* token to one leased job, role, worktree, and deadline.
+type JobSession struct {
+	TokenHash    string
+	JobID        string
+	WorkerID     string
+	Role         string // "compiler" | "reviewer" | "consolidator"
+	WorktreePath string
+	Deadline     time.Time
+	MaxToolCalls int
+	ToolCalls    atomic.Int32
+}
+
+// CanMutate reports whether the session role is permitted to call mutating worktree tools.
+func (s *JobSession) CanMutate() bool {
+	if s == nil {
+		return false
+	}
+	return s.Role == RoleCompiler || s.Role == RoleConsolidator
+}
+
+// ConsumeToolCall increments the session tool counter and checks the per-lease budget.
+func (s *JobSession) ConsumeToolCall() (remaining int, err error) {
+	maxCalls := s.MaxToolCalls
+	if maxCalls <= 0 {
+		maxCalls = DefaultMaxToolCalls
+	}
+	used := int(s.ToolCalls.Add(1))
+	if used > maxCalls {
+		return 0, ErrToolBudgetExceeded
+	}
+	return maxCalls - used, nil
+}
+
+// RemainingToolCalls returns remaining tool calls without incrementing the counter.
+func (s *JobSession) RemainingToolCalls() int {
+	maxCalls := s.MaxToolCalls
+	if maxCalls <= 0 {
+		maxCalls = DefaultMaxToolCalls
+	}
+	rem := maxCalls - int(s.ToolCalls.Load())
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// JobSessionStore manages active in-memory ephemeral worker MCP tokens.
+type JobSessionStore struct {
+	mu      sync.RWMutex
+	byHash  map[string]*JobSession
+	byJobID map[string]string // jobID -> tokenHash
+}
+
+// NewJobSessionStore creates an empty in-memory ephemeral worker session store.
+func NewJobSessionStore() *JobSessionStore {
+	return &JobSessionStore{
+		byHash:  make(map[string]*JobSession),
+		byJobID: make(map[string]string),
+	}
+}
+
+// Mint issues a fresh 256-bit lectern_job_* token for jobID, atomically revoking any prior token for jobID.
+func (s *JobSessionStore) Mint(jobID, workerID, role, worktreePath string, deadline time.Time, maxToolCalls int) (string, *JobSession, error) {
+	if jobID == "" {
+		return "", nil, errors.New("jobID is required")
+	}
+	if role != RoleCompiler && role != RoleReviewer && role != RoleConsolidator {
+		return "", nil, fmt.Errorf("invalid worker role %q", role)
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", nil, fmt.Errorf("generate job token: %w", err)
+	}
+	token := JobTokenPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
+	hash := hashToken(token)
+	if maxToolCalls <= 0 {
+		maxToolCalls = DefaultMaxToolCalls
+	}
+	sess := &JobSession{
+		TokenHash:    hash,
+		JobID:        jobID,
+		WorkerID:     workerID,
+		Role:         role,
+		WorktreePath: worktreePath,
+		Deadline:     deadline,
+		MaxToolCalls: maxToolCalls,
+	}
+
+	s.mu.Lock()
+	if prevHash, ok := s.byJobID[jobID]; ok {
+		delete(s.byHash, prevHash)
+	}
+	s.byHash[hash] = sess
+	s.byJobID[jobID] = hash
+	s.mu.Unlock()
+
+	return token, sess, nil
+}
+
+// Verify resolves a raw lectern_job_* token to its active JobSession, pruning expired entries.
+func (s *JobSessionStore) Verify(rawToken string) (*JobSession, error) {
+	if !strings.HasPrefix(rawToken, JobTokenPrefix) {
+		return nil, ErrUnauthorized
+	}
+	hash := hashToken(rawToken)
+	now := time.Now()
+
+	s.mu.RLock()
+	sess, ok := s.byHash[hash]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, ErrUnauthorized
+	}
+	if !now.Before(sess.Deadline) {
+		s.RevokeHash(hash)
+		return nil, ErrUnauthorized
+	}
+	return sess, nil
+}
+
+// RevokeForJob immediately invalidates any active ephemeral token bound to jobID.
+func (s *JobSessionStore) RevokeForJob(jobID string) {
+	s.mu.Lock()
+	if h, ok := s.byJobID[jobID]; ok {
+		delete(s.byHash, h)
+		delete(s.byJobID, jobID)
+	}
+	s.mu.Unlock()
+}
+
+// RevokeHash invalidates a specific token hash if still active.
+func (s *JobSessionStore) RevokeHash(hash string) {
+	s.mu.Lock()
+	if sess, ok := s.byHash[hash]; ok {
+		delete(s.byHash, hash)
+		if s.byJobID[sess.JobID] == hash {
+			delete(s.byJobID, sess.JobID)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+type jobSessCtxKey struct{}
+
+// WithJobSession attaches a verified JobSession to ctx.
+func WithJobSession(ctx context.Context, sess *JobSession) context.Context {
+	return context.WithValue(ctx, jobSessCtxKey{}, sess)
+}
+
+// JobSessionFromContext extracts the verified JobSession from ctx, or nil if absent.
+func JobSessionFromContext(ctx context.Context) *JobSession {
+	sess, _ := ctx.Value(jobSessCtxKey{}).(*JobSession)
+	return sess
+}
