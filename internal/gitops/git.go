@@ -1,0 +1,268 @@
+package gitops
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// DefaultRemoteTimeout bounds git fetch/push network operations.
+const DefaultRemoteTimeout = 15 * time.Second
+
+// DiffEntry represents one entry from `git diff --name-status`.
+type DiffEntry struct {
+	Status string // "A", "M", "D"
+	Path   string // canonical POSIX path
+}
+
+// Repo wraps Git CLI operations for a single canonical repository directory.
+type Repo struct {
+	Path          string
+	Remote        string
+	Branch        string
+	RemoteTimeout time.Duration
+	AuthorName    string
+	AuthorEmail   string
+}
+
+// NewRepo constructs a Repo handle targeting branch "main" on remote "origin".
+func NewRepo(path string) *Repo {
+	return &Repo{
+		Path:          path,
+		Remote:        "origin",
+		Branch:        "main",
+		RemoteTimeout: DefaultRemoteTimeout,
+		AuthorName:    "Lectern",
+		AuthorEmail:   "lectern@local",
+	}
+}
+
+func (r *Repo) run(ctx context.Context, dir string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME="+r.AuthorName,
+		"GIT_AUTHOR_EMAIL="+r.AuthorEmail,
+		"GIT_COMMITTER_NAME="+r.AuthorName,
+		"GIT_COMMITTER_EMAIL="+r.AuthorEmail,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func (r *Repo) runRemote(ctx context.Context, dir string, args ...string) (string, string, error) {
+	timeout := r.RemoteTimeout
+	if timeout <= 0 {
+		timeout = DefaultRemoteTimeout
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return r.run(rctx, dir, args...)
+}
+
+// InitRepo initializes a git repository with branch main if .git does not already exist.
+func (r *Repo) InitRepo(ctx context.Context) error {
+	if err := os.MkdirAll(r.Path, 0o755); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(r.Path, ".git")); err == nil {
+		return nil
+	}
+	if _, stderr, err := r.run(ctx, r.Path, "init", "-b", r.Branch); err != nil {
+		return fmt.Errorf("git init: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// HeadSHA returns the full SHA of HEAD.
+func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
+	return r.HeadSHAIn(ctx, r.Path)
+}
+
+// HeadSHAIn returns the full SHA of HEAD inside dir.
+func (r *Repo) HeadSHAIn(ctx context.Context, dir string) (string, error) {
+	out, stderr, err := r.run(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// RefSHA returns the full SHA of ref (e.g. "origin/main"), or "" if missing.
+func (r *Repo) RefSHA(ctx context.Context, ref string) (string, error) {
+	out, _, err := r.run(ctx, r.Path, "rev-parse", "--verify", ref)
+	if err != nil {
+		return "", nil
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// IsAncestor reports whether ancestorSHA is an ancestor of descendantSHA.
+func (r *Repo) IsAncestor(ctx context.Context, ancestorSHA, descendantSHA string) bool {
+	if ancestorSHA == "" || descendantSHA == "" {
+		return false
+	}
+	_, _, err := r.run(ctx, r.Path, "merge-base", "--is-ancestor", ancestorSHA, descendantSHA)
+	return err == nil
+}
+
+// DiffNameStatus returns added, modified, and deleted paths between fromSHA and toSHA.
+// Renames are normalized to delete old + add new using --no-renames.
+func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]DiffEntry, error) {
+	out, stderr, err := r.run(ctx, r.Path, "diff", "--name-status", "--no-renames", fromSHA+".."+toSHA)
+	if err != nil {
+		return nil, fmt.Errorf("git diff --name-status: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	var entries []DiffEntry
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		status := parts[0][:1]
+		entries = append(entries, DiffEntry{
+			Status: status,
+			Path:   filepath.ToSlash(strings.TrimSpace(parts[1])),
+		})
+	}
+	return entries, nil
+}
+
+// ReadBlobAtCommit returns raw file bytes at commit:canonicalPath.
+func (r *Repo) ReadBlobAtCommit(ctx context.Context, commit, canonicalPath string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "blob", commit+":"+canonicalPath)
+	cmd.Dir = r.Path
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git cat-file %s:%s: %w (%s)", commit, canonicalPath, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// MergeFile3Way runs `git merge-file -p` over base, ours, and theirs bytes.
+// It returns merged bytes, conflict=true when exit code > 0, and err on I/O or execution errors.
+func MergeFile3Way(ctx context.Context, base, ours, theirs []byte) (merged []byte, conflict bool, err error) {
+	tmpDir, err := os.MkdirTemp("", "lectern-merge-*")
+	if err != nil {
+		return nil, false, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	writeTmp := func(name string, data []byte) (string, error) {
+		p := filepath.Join(tmpDir, name)
+		return p, os.WriteFile(p, data, 0o600)
+	}
+	oursPath, err := writeTmp("ours.md", ours)
+	if err != nil {
+		return nil, false, err
+	}
+	basePath, err := writeTmp("base.md", base)
+	if err != nil {
+		return nil, false, err
+	}
+	theirsPath, err := writeTmp("theirs.md", theirs)
+	if err != nil {
+		return nil, false, err
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "merge-file", "-p", oursPath, basePath, theirsPath)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr == nil {
+		return stdout.Bytes(), false, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() > 0 && exitErr.ExitCode() < 128 {
+		return stdout.Bytes(), true, nil
+	}
+	return nil, false, fmt.Errorf("git merge-file: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
+}
+
+// CreateWorktree creates a linked worktree at worktreePath on a fresh branch branchName at baseCommit.
+func (r *Repo) CreateWorktree(ctx context.Context, worktreePath, branchName, baseCommit string) error {
+	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
+		return err
+	}
+	// Clean any pre-existing directory/branch with the same name first.
+	_, _, _ = r.run(ctx, r.Path, "worktree", "remove", "--force", worktreePath)
+	_, _, _ = r.run(ctx, r.Path, "branch", "-D", branchName)
+	_, stderr, err := r.run(ctx, r.Path, "worktree", "add", "-b", branchName, worktreePath, baseCommit)
+	if err != nil {
+		return fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveWorktree removes a linked worktree and optionally deletes its temporary branch.
+func (r *Repo) RemoveWorktree(ctx context.Context, worktreePath, branchName string) error {
+	_, stderr, err := r.run(ctx, r.Path, "worktree", "remove", "--force", worktreePath)
+	if err != nil {
+		_ = os.RemoveAll(worktreePath)
+		if serr := r.PruneWorktrees(ctx); serr != nil {
+			return fmt.Errorf("git worktree remove: %w (%s); prune: %v", err, strings.TrimSpace(stderr), serr)
+		}
+	}
+	if branchName != "" {
+		_, _, _ = r.run(ctx, r.Path, "branch", "-D", branchName)
+	}
+	return nil
+}
+
+// PruneWorktrees prunes stale linked worktree metadata.
+func (r *Repo) PruneWorktrees(ctx context.Context) error {
+	_, stderr, err := r.run(ctx, r.Path, "worktree", "prune")
+	if err != nil {
+		return fmt.Errorf("git worktree prune: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// StatusPorcelain returns `git status --porcelain` inside dir.
+func (r *Repo) StatusPorcelain(ctx context.Context, dir string) (string, error) {
+	out, stderr, err := r.run(ctx, dir, "status", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("git status: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// CommitAll stages all changes in dir and commits with message (subject + trailers).
+func (r *Repo) CommitAll(ctx context.Context, dir, message string) (string, error) {
+	if _, stderr, err := r.run(ctx, dir, "add", "-A"); err != nil {
+		return "", fmt.Errorf("git add -A: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	if _, stderr, err := r.run(ctx, dir, "commit", "-m", message); err != nil {
+		return "", fmt.Errorf("git commit: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return r.HeadSHAIn(ctx, dir)
+}
+
+// FormatCommitMessage formats a subject line followed by structured Git trailers.
+func FormatCommitMessage(subject string, trailers map[string]string, order []string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(subject))
+	b.WriteString("\n\n")
+	for _, k := range order {
+		if v, ok := trailers[k]; ok && strings.TrimSpace(v) != "" {
+			fmt.Fprintf(&b, "%s: %s\n", k, strings.TrimSpace(v))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}

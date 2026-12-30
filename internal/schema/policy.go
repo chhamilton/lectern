@@ -1,0 +1,113 @@
+package schema
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"slices"
+
+	"gopkg.in/yaml.v3"
+)
+
+var validDirNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// Policy captures machine-readable Tier 1 validation rules and Tier A/B/C thresholds.
+type Policy struct {
+	ApprovedWikiDirs      []string `yaml:"approved_wiki_dirs"`
+	MaxPageLinesWarn      int      `yaml:"max_page_lines_warn"`
+	MaxPageLinesHard      int      `yaml:"max_page_lines_hard"`
+	SizeExemptTypes       []string `yaml:"size_exempt_types"`
+	TierAMaxPagesModified int      `yaml:"tier_a_max_pages_modified"`
+	TierAMaxDeletionRatio float64  `yaml:"tier_a_max_deletion_ratio"`
+	TierCDeletionRatio    float64  `yaml:"tier_c_deletion_ratio"`
+}
+
+// DefaultPolicy parses and returns the embedded default policy.
+func DefaultPolicy() *Policy {
+	p, err := ParsePolicy(defaultPolicyYAML)
+	if err != nil {
+		panic(fmt.Sprintf("invalid embedded policy.yaml: %v", err))
+	}
+	return p
+}
+
+// ParsePolicy strictly parses YAML policy bytes, rejecting unknown fields.
+func ParsePolicy(data []byte) (*Policy, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+
+	var p Policy
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("decode policy yaml: %w", err)
+	}
+	// Reject trailing YAML documents.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("policy yaml must contain a single document")
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// LoadPolicy reads and strictly parses policy.yaml from disk.
+func LoadPolicy(path string) (*Policy, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read policy file %s: %w", path, err)
+	}
+	return ParsePolicy(data)
+}
+
+// Validate checks internal invariants of the policy.
+func (p *Policy) Validate() error {
+	if p == nil {
+		return errors.New("policy is nil")
+	}
+	if len(p.ApprovedWikiDirs) == 0 {
+		return errors.New("approved_wiki_dirs must not be empty")
+	}
+	seen := make(map[string]struct{}, len(p.ApprovedWikiDirs))
+	for _, d := range p.ApprovedWikiDirs {
+		if !validDirNameRe.MatchString(d) {
+			return fmt.Errorf("invalid approved_wiki_dirs entry %q", d)
+		}
+		if d == "indices" || d == "logs" {
+			return fmt.Errorf("approved_wiki_dirs must not contain server-generated directory %q", d)
+		}
+		if _, dup := seen[d]; dup {
+			return fmt.Errorf("duplicate approved_wiki_dirs entry %q", d)
+		}
+		seen[d] = struct{}{}
+	}
+	if p.MaxPageLinesWarn <= 0 || p.MaxPageLinesHard <= 0 {
+		return errors.New("max_page_lines_warn and max_page_lines_hard must be positive")
+	}
+	if p.MaxPageLinesWarn > p.MaxPageLinesHard {
+		return fmt.Errorf("max_page_lines_warn (%d) must be <= max_page_lines_hard (%d)", p.MaxPageLinesWarn, p.MaxPageLinesHard)
+	}
+	if p.TierAMaxPagesModified <= 0 {
+		return errors.New("tier_a_max_pages_modified must be positive")
+	}
+	if p.TierAMaxDeletionRatio < 0 || p.TierAMaxDeletionRatio > 1 {
+		return errors.New("tier_a_max_deletion_ratio must be in [0, 1]")
+	}
+	if p.TierCDeletionRatio < p.TierAMaxDeletionRatio || p.TierCDeletionRatio > 1 {
+		return errors.New("tier_c_deletion_ratio must be in [tier_a_max_deletion_ratio, 1]")
+	}
+	return nil
+}
+
+// IsApprovedWikiDir reports whether dir is listed in ApprovedWikiDirs.
+func (p *Policy) IsApprovedWikiDir(dir string) bool {
+	return slices.Contains(p.ApprovedWikiDirs, dir)
+}
+
+// IsSizeExemptType reports whether pageType bypasses the hard page line ceiling.
+func (p *Policy) IsSizeExemptType(pageType string) bool {
+	return slices.Contains(p.SizeExemptTypes, pageType)
+}

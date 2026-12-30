@@ -1,0 +1,13 @@
+approved_wiki_dirs:
+  - entities
+  - concepts
+  - sources
+  - syntheses
+  - hubs
+max_page_lines_warn: 350
+max_page_lines_hard: 800
+size_exempt_types:
+  - hub
+tier_a_max_pages_modified: 10
+tier_a_max_deletion_ratio: 0.20
+tier_c_deletion_ratio: 0.30

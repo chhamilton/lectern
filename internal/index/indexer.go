@@ -1,0 +1,507 @@
+package index
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/markdown"
+)
+
+// FileChange describes a single git-diff entry passed to ApplyIncremental.
+type FileChange struct {
+	Status string // "A", "M", "D"
+	Path   string // canonical repo-root POSIX path
+}
+
+// PageRecord holds indexed metadata returned by lookup queries.
+type PageRecord struct {
+	ID         int64    `json:"id"`
+	Path       string   `json:"path"`
+	PageType   string   `json:"page_type"`
+	Status     string   `json:"status"`
+	Title      string   `json:"title"`
+	Summary    string   `json:"summary"`
+	Created    string   `json:"created"`
+	Updated    string   `json:"updated"`
+	FileSHA256 string   `json:"file_sha256"`
+	LineCount  int      `json:"line_count"`
+	WordCount  int      `json:"word_count"`
+	Tags       []string `json:"tags,omitempty"`
+	Aliases    []string `json:"aliases,omitempty"`
+}
+
+// LinkEdge represents a directed edge in the wiki graph.
+type LinkEdge struct {
+	SourcePath string `json:"source_path"`
+	TargetPath string `json:"target_path"`
+	TargetKind string `json:"target_kind"`
+	Fragment   string `json:"fragment,omitempty"`
+	LinkText   string `json:"link_text,omitempty"`
+	Resolved   bool   `json:"resolved"`
+}
+
+// NeighborNode is a node discovered by GetNeighbors.
+type NeighborNode struct {
+	Path      string `json:"path"`
+	Title     string `json:"title"`
+	PageType  string `json:"page_type"`
+	Summary   string `json:"summary"`
+	Depth     int    `json:"depth"`
+	Direction string `json:"direction"`
+}
+
+// ErrNotFound is returned when a requested page or alias does not exist in index.db.
+var ErrNotFound = errors.New("page not found")
+
+// RebuildFull drops all indexed content and rebuilds index.db from repoRoot.
+func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error {
+	wikiFiles, existingTargets, err := scanAllRepoMarkdown(repoRoot)
+	if err != nil {
+		return err
+	}
+
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pages`); err != nil {
+		return fmt.Errorf("clear pages: %w", err)
+	}
+
+	for rel, abs := range wikiFiles {
+		if markdown.IsGeneratedPath(rel) {
+			continue
+		}
+		data, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			return rerr
+		}
+		pg, perr := markdown.ParseWikiPage(rel, data)
+		if perr != nil {
+			return fmt.Errorf("index %s: %w", rel, perr)
+		}
+		if err := upsertPageTx(ctx, tx, pg, existingTargets); err != nil {
+			return err
+		}
+	}
+
+	if err := setMetaTx(ctx, tx, "indexed_commit_sha", commitSHA); err != nil {
+		return err
+	}
+	if err := setMetaTx(ctx, tx, "indexed_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ApplyIncremental updates index.db using ON CONFLICT(path) DO UPDATE (preserving pages.id
+// for external-content FTS5 triggers) plus explicit child-row DELETE + re-insert.
+func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, changes []FileChange) error {
+	_, existingTargets, err := scanAllRepoMarkdown(repoRoot)
+	if err != nil {
+		return err
+	}
+
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	affectedTargets := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		if !strings.HasSuffix(ch.Path, ".md") {
+			continue
+		}
+		if strings.HasPrefix(ch.Path, "raw/") {
+			affectedTargets = append(affectedTargets, ch.Path)
+			continue
+		}
+		if !strings.HasPrefix(ch.Path, "wiki/") || markdown.IsGeneratedPath(ch.Path) {
+			continue
+		}
+		affectedTargets = append(affectedTargets, ch.Path)
+		if ch.Status == "D" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM pages WHERE path = ?`, ch.Path); err != nil {
+				return fmt.Errorf("delete page %s: %w", ch.Path, err)
+			}
+			continue
+		}
+		abs := filepath.Join(repoRoot, filepath.FromSlash(ch.Path))
+		data, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			return fmt.Errorf("read %s: %w", ch.Path, rerr)
+		}
+		pg, perr := markdown.ParseWikiPage(ch.Path, data)
+		if perr != nil {
+			return fmt.Errorf("parse %s: %w", ch.Path, perr)
+		}
+		if err := upsertPageTx(ctx, tx, pg, existingTargets); err != nil {
+			return err
+		}
+	}
+
+	// Recompute resolved flags for existing edges pointing at any added/deleted path.
+	for _, target := range affectedTargets {
+		resolved := 0
+		if _, ok := existingTargets[target]; ok {
+			resolved = 1
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE links SET resolved = ? WHERE target_path = ?`, resolved, target); err != nil {
+			return fmt.Errorf("refresh link resolution for %s: %w", target, err)
+		}
+	}
+
+	if err := setMetaTx(ctx, tx, "indexed_commit_sha", newSHA); err != nil {
+		return err
+	}
+	if err := setMetaTx(ctx, tx, "indexed_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, existingTargets map[string]struct{}) error {
+	aliasKeys := markdown.PageAliases(pg.Path, pg.FM.Title, pg.FM.Aliases)
+	aliasesText := strings.Join(append([]string(nil), pg.FM.Aliases...), " ")
+	tagsText := strings.Join(pg.FM.Tags, " ")
+
+	// Never use INSERT OR REPLACE (rotates pages.id and breaks FTS5 rowid stability).
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO pages (
+			path, page_type, status, title, summary, created, updated,
+			file_sha256, line_count, word_count, aliases_text, tags_text, body_text
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET
+			page_type    = excluded.page_type,
+			status       = excluded.status,
+			title        = excluded.title,
+			summary      = excluded.summary,
+			created      = excluded.created,
+			updated      = excluded.updated,
+			file_sha256  = excluded.file_sha256,
+			line_count   = excluded.line_count,
+			word_count   = excluded.word_count,
+			aliases_text = excluded.aliases_text,
+			tags_text    = excluded.tags_text,
+			body_text    = excluded.body_text
+	`, pg.Path, pg.FM.Type, pg.FM.Status, pg.FM.Title, pg.FM.Summary, pg.FM.Created, pg.FM.Updated,
+		pg.FileSHA256, pg.LineCount, pg.WordCount, aliasesText, tagsText, pg.PlainText)
+	if err != nil {
+		return fmt.Errorf("upsert page %s: %w", pg.Path, err)
+	}
+
+	// DO UPDATE preserves pages.id and does not fire ON DELETE CASCADE; clear child rows explicitly.
+	for _, tbl := range []string{"aliases", "tags", "headings"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE page_path = ?", pg.Path); err != nil {
+			return fmt.Errorf("clear %s for %s: %w", tbl, pg.Path, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM links WHERE source_path = ?`, pg.Path); err != nil {
+		return fmt.Errorf("clear links for %s: %w", pg.Path, err)
+	}
+
+	for _, ak := range aliasKeys {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO aliases(alias_norm, page_path) VALUES(?, ?)`, ak, pg.Path); err != nil {
+			return fmt.Errorf("insert alias %q for %s: %w", ak, pg.Path, err)
+		}
+	}
+	for _, tag := range pg.FM.Tags {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tags(tag, page_path) VALUES(?, ?)`, tag, pg.Path); err != nil {
+			return fmt.Errorf("insert tag %q for %s: %w", tag, pg.Path, err)
+		}
+	}
+	for _, h := range pg.Headings {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO headings(page_path, ordinal, level, slug, text) VALUES(?, ?, ?, ?, ?)`,
+			pg.Path, h.Ordinal, h.Level, h.Slug, h.Text); err != nil {
+			return fmt.Errorf("insert heading for %s: %w", pg.Path, err)
+		}
+	}
+	ord := 0
+	for _, l := range pg.Links {
+		if l.Err != nil || (l.Resolved.Kind != markdown.LinkKindWiki && l.Resolved.Kind != markdown.LinkKindRaw) {
+			continue
+		}
+		resolved := 0
+		if _, ok := existingTargets[l.Resolved.CanonicalPath]; ok {
+			resolved = 1
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO links(source_path, ordinal, target_path, target_kind, fragment, link_text, resolved)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
+		`, pg.Path, ord, l.Resolved.CanonicalPath, string(l.Resolved.Kind), l.Resolved.Fragment, l.Span.Text, resolved); err != nil {
+			return fmt.Errorf("insert link for %s: %w", pg.Path, err)
+		}
+		ord++
+	}
+	return nil
+}
+
+func setMetaTx(ctx context.Context, tx *sql.Tx, key, value string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+// GetIndexedCommitSHA returns the commit SHA recorded in meta.indexed_commit_sha.
+func (db *DB) GetIndexedCommitSHA(ctx context.Context) (string, error) {
+	var sha string
+	err := db.Reader.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'indexed_commit_sha'`).Scan(&sha)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return sha, err
+}
+
+// GetPageByPathOrAlias resolves a page by canonical path or unified normalized alias.
+func (db *DB) GetPageByPathOrAlias(ctx context.Context, pathOrAlias string) (*PageRecord, error) {
+	var rec PageRecord
+	err := db.Reader.QueryRowContext(ctx, `
+		SELECT id, path, page_type, status, title, summary, created, updated, file_sha256, line_count, word_count
+		FROM pages WHERE path = ?
+	`, pathOrAlias).Scan(
+		&rec.ID, &rec.Path, &rec.PageType, &rec.Status, &rec.Title, &rec.Summary,
+		&rec.Created, &rec.Updated, &rec.FileSHA256, &rec.LineCount, &rec.WordCount,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		norm := markdown.NormAlias(pathOrAlias)
+		err = db.Reader.QueryRowContext(ctx, `
+			SELECT p.id, p.path, p.page_type, p.status, p.title, p.summary, p.created, p.updated, p.file_sha256, p.line_count, p.word_count
+			FROM aliases a
+			JOIN pages p ON p.path = a.page_path
+			WHERE a.alias_norm = ?
+		`, norm).Scan(
+			&rec.ID, &rec.Path, &rec.PageType, &rec.Status, &rec.Title, &rec.Summary,
+			&rec.Created, &rec.Updated, &rec.FileSHA256, &rec.LineCount, &rec.WordCount,
+		)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Tags, err = db.queryStrings(ctx, `SELECT tag FROM tags WHERE page_path = ? ORDER BY tag`, rec.Path)
+	if err != nil {
+		return nil, err
+	}
+	rec.Aliases, err = db.queryStrings(ctx, `SELECT alias_norm FROM aliases WHERE page_path = ? ORDER BY alias_norm`, rec.Path)
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// GetBacklinks returns all inbound link edges targeting canonicalPath.
+func (db *DB) GetBacklinks(ctx context.Context, canonicalPath string) ([]LinkEdge, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT source_path, target_path, target_kind, fragment, link_text, resolved
+		FROM links WHERE target_path = ? ORDER BY source_path, ordinal
+	`, canonicalPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLinks(rows)
+}
+
+// GetNeighbors performs a bounded BFS over the wiki graph (depth capped at 2, node cap 40).
+func (db *DB) GetNeighbors(ctx context.Context, canonicalPath string, depth int, direction string) ([]NeighborNode, error) {
+	if depth < 1 {
+		depth = 1
+	}
+	if depth > 2 {
+		depth = 2
+	}
+	if direction == "" {
+		direction = "both"
+	}
+	const maxNodes = 40
+
+	type queueItem struct {
+		path  string
+		depth int
+		dir   string
+	}
+	visited := map[string]struct{}{canonicalPath: {}}
+	queue := []queueItem{{path: canonicalPath, depth: 0}}
+	var out []NeighborNode
+
+	for len(queue) > 0 && len(out) < maxNodes {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth >= depth {
+			continue
+		}
+		var nextItems []queueItem
+		if direction == "out" || direction == "both" {
+			targets, err := db.queryStrings(ctx, `SELECT DISTINCT target_path FROM links WHERE source_path = ? AND target_kind = 'wiki' AND resolved = 1 ORDER BY target_path`, cur.path)
+			if err != nil {
+				return nil, err
+			}
+			for _, t := range targets {
+				nextItems = append(nextItems, queueItem{path: t, depth: cur.depth + 1, dir: "out"})
+			}
+		}
+		if direction == "in" || direction == "both" {
+			sources, err := db.queryStrings(ctx, `SELECT DISTINCT source_path FROM links WHERE target_path = ? ORDER BY source_path`, cur.path)
+			if err != nil {
+				return nil, err
+			}
+			for _, s := range sources {
+				nextItems = append(nextItems, queueItem{path: s, depth: cur.depth + 1, dir: "in"})
+			}
+		}
+		for _, nxt := range nextItems {
+			if _, seen := visited[nxt.path]; seen {
+				continue
+			}
+			visited[nxt.path] = struct{}{}
+			var node NeighborNode
+			err := db.Reader.QueryRowContext(ctx, `SELECT path, title, page_type, summary FROM pages WHERE path = ?`, nxt.path).
+				Scan(&node.Path, &node.Title, &node.PageType, &node.Summary)
+			if err != nil {
+				continue
+			}
+			node.Depth = nxt.depth
+			node.Direction = nxt.dir
+			out = append(out, node)
+			queue = append(queue, nxt)
+			if len(out) >= maxNodes {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// ListUnresolvedLinks returns all wiki red links (resolved = 0).
+func (db *DB) ListUnresolvedLinks(ctx context.Context) ([]LinkEdge, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT source_path, target_path, target_kind, fragment, link_text, resolved
+		FROM links WHERE target_kind = 'wiki' AND resolved = 0 ORDER BY target_path, source_path
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLinks(rows)
+}
+
+// ListOrphans returns indexed wiki pages with zero inbound links.
+func (db *DB) ListOrphans(ctx context.Context) ([]PageRecord, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT p.id, p.path, p.page_type, p.status, p.title, p.summary, p.created, p.updated, p.file_sha256, p.line_count, p.word_count
+		FROM pages p
+		WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.target_path = p.path)
+		ORDER BY p.path
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PageRecord
+	for rows.Next() {
+		var r PageRecord
+		if err := rows.Scan(&r.ID, &r.Path, &r.PageType, &r.Status, &r.Title, &r.Summary,
+			&r.Created, &r.Updated, &r.FileSHA256, &r.LineCount, &r.WordCount); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListAllPages returns all indexed wiki pages sorted by canonical path.
+func (db *DB) ListAllPages(ctx context.Context) ([]PageRecord, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT id, path, page_type, status, title, summary, created, updated, file_sha256, line_count, word_count
+		FROM pages ORDER BY path
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PageRecord
+	for rows.Next() {
+		var r PageRecord
+		if err := rows.Scan(&r.ID, &r.Path, &r.PageType, &r.Status, &r.Title, &r.Summary,
+			&r.Created, &r.Updated, &r.FileSHA256, &r.LineCount, &r.WordCount); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) queryStrings(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := db.Reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func scanLinks(rows *sql.Rows) ([]LinkEdge, error) {
+	var out []LinkEdge
+	for rows.Next() {
+		var e LinkEdge
+		var res int
+		if err := rows.Scan(&e.SourcePath, &e.TargetPath, &e.TargetKind, &e.Fragment, &e.LinkText, &res); err != nil {
+			return nil, err
+		}
+		e.Resolved = res != 0
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func scanAllRepoMarkdown(repoRoot string) (wikiFiles map[string]string, allTargets map[string]struct{}, err error) {
+	wikiFiles = make(map[string]string)
+	allTargets = make(map[string]struct{})
+	for _, sub := range []string{"wiki", "raw"} {
+		dir := filepath.Join(repoRoot, sub)
+		if _, serr := os.Stat(dir); os.IsNotExist(serr) {
+			continue
+		}
+		werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+				return nil
+			}
+			rel, rerr := filepath.Rel(repoRoot, p)
+			if rerr != nil {
+				return rerr
+			}
+			slash := filepath.ToSlash(rel)
+			allTargets[slash] = struct{}{}
+			if sub == "wiki" {
+				wikiFiles[slash] = p
+			}
+			return nil
+		})
+		if werr != nil {
+			return nil, nil, werr
+		}
+	}
+	return wikiFiles, allTargets, nil
+}

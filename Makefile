@@ -1,0 +1,32 @@
+.PHONY: build lint test docker-build test-e2e check-leaks clean
+
+BINARY ?= bin/lectern
+IMAGE  ?= lectern:e2e-test
+
+build:
+	CGO_ENABLED=0 go build -o $(BINARY) ./cmd/lectern
+
+lint:
+	go vet ./...
+
+test:
+	go test -race ./...
+	go test -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out | tail -n 1
+
+docker-build:
+	docker build -t $(IMAGE) .
+
+test-e2e:
+	go test -v -tags=e2e -timeout=5m ./tests/e2e/...
+
+check-leaks:
+	@if git ls-files -z ':!Makefile' ':!.gitignore' | xargs -0 grep -inE 'BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|tskey-[A-Za-z0-9-]+|192\.168\.[0-9]+\.[1-9][0-9]*|\.ts\.net|deployment-homelab|id_ed25519' -- ; then \
+		echo "ERROR: Potential secret or private network leakage detected in tracked files."; \
+		exit 1; \
+	else \
+		echo "check-leaks: clean (0 matches across tracked files)"; \
+	fi
+
+clean:
+	rm -rf bin/ coverage.out coverage.html

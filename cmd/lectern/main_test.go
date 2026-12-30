@@ -1,0 +1,187 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/chhamilton/lectern/internal/index"
+	"github.com/chhamilton/lectern/internal/markdown"
+)
+
+func execRun(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	code := run(args, &out, &errBuf)
+	return code, out.String(), errBuf.String()
+}
+
+func writeWiki(t *testing.T, repo, rel string, fm markdown.WikiFrontmatter, body string) {
+	t.Helper()
+	hdr, err := markdown.CanonicalizeWikiFrontmatter(&fm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(repo, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, append(hdr, []byte(body)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gitCommitAll(t *testing.T, dir, msg string) {
+	t.Helper()
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-m", msg}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestCLILifecycle(t *testing.T) {
+	if code, out, _ := execRun(t, "version"); code != 0 || !strings.Contains(out, "lectern") {
+		t.Fatalf("version failed: %d %q", code, out)
+	}
+	if code, _, _ := execRun(t, "help"); code != 0 {
+		t.Fatalf("help failed: %d", code)
+	}
+	if code, _, _ := execRun(t); code != 2 {
+		t.Fatalf("expected exit 2 with no args, got %d", code)
+	}
+	if code, _, _ := execRun(t, "bogus"); code != 2 {
+		t.Fatalf("expected exit 2 with unknown cmd, got %d", code)
+	}
+
+	repo := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+
+	if code, _, errOut := execRun(t, "init", "--repo", repo); code != 0 {
+		t.Fatalf("init failed: %d %s", code, errOut)
+	}
+	// Seed valid raw + concept + entity.
+	rawAbs := filepath.Join(repo, "raw/2026/12/src--11111111.md")
+	_ = os.MkdirAll(filepath.Dir(rawAbs), 0o755)
+	_ = os.WriteFile(rawAbs, []byte("---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: owner\ntitle: Src\ntrust_level: owner_trusted\n---\nSrc\n"), 0o644)
+
+	writeWiki(t, repo, "wiki/entities/sqlite.md", markdown.WikiFrontmatter{
+		Aliases: []string{"sqlite3"},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Embedded relational DB.",
+		Tags:    []string{"databases"},
+		Title:   "SQLite",
+		Type:    "entity",
+		Updated: "2026-12-30",
+	}, "# SQLite\n\n| Ref | Target |\n| :--- | :--- |\n| FTS | [FTS5](../concepts/fts5.md#bm25) |\n")
+
+	writeWiki(t, repo, "wiki/concepts/fts5.md", markdown.WikiFrontmatter{
+		Aliases: []string{},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Full-text search extension.",
+		Tags:    []string{"databases", "search"},
+		Title:   "FTS5",
+		Type:    "concept",
+		Updated: "2026-12-30",
+	}, "# FTS5\n\nProvides ranked BM25 snippets for markdown wikis.\n")
+
+	if code, out, errOut := execRun(t, "validate", "--repo", repo); code != 0 || !strings.Contains(out, "validation passed") {
+		t.Fatalf("validate failed: %d out=%q err=%q", code, out, errOut)
+	}
+	gitCommitAll(t, repo, "seed")
+
+	if code, out, errOut := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "rebuilt full index") {
+		t.Fatalf("reindex full failed: %d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, _ := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "already up to date") {
+		t.Fatalf("reindex up-to-date failed: %d %q", code, out)
+	}
+
+	// JSON search & text search.
+	code, out, errOut := execRun(t, "search", "--db", dbPath, "--json", "--tag", "search", "snippets")
+	if code != 0 {
+		t.Fatalf("search json failed: %d %s", code, errOut)
+	}
+	var hits []index.SearchHit
+	if err := json.Unmarshal([]byte(out), &hits); err != nil || len(hits) != 1 || hits[0].Path != "wiki/concepts/fts5.md" {
+		t.Fatalf("unexpected search hits: %s (%v)", out, err)
+	}
+	if code, out, _ := execRun(t, "search", "--db", dbPath, "sqlite3"); code != 0 || !strings.Contains(out, "wiki/entities/sqlite.md") {
+		t.Fatalf("text search failed: %d %q", code, out)
+	}
+	if code, _, _ := execRun(t, "search", "--db", dbPath); code == 0 {
+		t.Fatal("expected error with missing query")
+	}
+
+	// Rename across subdirectories + incremental reindex.
+	if code, out, errOut := execRun(t, "rename", "--repo", repo, "wiki/concepts/fts5.md", "wiki/hubs/fts5.md"); code != 0 || !strings.Contains(out, "1 refs rewritten") {
+		t.Fatalf("rename failed: %d out=%q err=%q", code, out, errOut)
+	}
+	gitCommitAll(t, repo, "rename fts5 to hubs")
+	if code, out, errOut := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "incrementally indexed") {
+		t.Fatalf("incremental reindex failed: %d out=%q err=%q", code, out, errOut)
+	}
+
+	// Negative JSON validation check.
+	writeWiki(t, repo, "wiki/concepts/bad.md", markdown.WikiFrontmatter{
+		Aliases: []string{"sqlite3"},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Bad page.",
+		Tags:    []string{"bad"},
+		Title:   "Bad",
+		Type:    "concept",
+		Updated: "2026-12-30",
+	}, "# Bad\n\n![leak](https://attacker.tld/img.png)\n")
+	if code, out, _ := execRun(t, "validate", "--repo", repo, "--json"); code != 1 || !strings.Contains(out, "T1-ALIAS-UNIQ") || !strings.Contains(out, "T1-LINKS") {
+		t.Fatalf("expected exit 1 with T1-ALIAS-UNIQ & T1-LINKS, got %d %s", code, out)
+	}
+
+	// Additional branch coverage for idempotent init, --full, --generate-indices=false, error paths.
+	if e := (&exitCodeError{code: 3, msg: "boom"}); e.Error() != "boom" {
+		t.Fatalf("unexpected exitCodeError.Error: %q", e.Error())
+	}
+	if code, _, _ := execRun(t, "init", "--repo", repo); code != 0 {
+		t.Fatalf("idempotent init failed: %d", code)
+	}
+	if code, _, _ := execRun(t, "reindex", "--repo", repo, "--db", dbPath, "--full", "--generate-indices=false"); code == 0 {
+		t.Fatal("expected error reindexing bad.md")
+	}
+	if code, _, _ := execRun(t, "rename", "--repo", repo, "only-one-arg"); code == 0 {
+		t.Fatal("expected error with wrong rename arg count")
+	}
+	if code, _, _ := execRun(t, "rename", "--repo", repo, "raw/x.md", "wiki/hubs/x.md"); code == 0 {
+		t.Fatal("expected error renaming raw/")
+	}
+	if code, _, _ := execRun(t, "validate", "--unknown-flag"); code == 0 {
+		t.Fatal("expected error on unknown validate flag")
+	}
+	if code, _, _ := execRun(t, "search", "--unknown-flag"); code == 0 {
+		t.Fatal("expected error on unknown search flag")
+	}
+	if code, _, _ := execRun(t, "reindex", "--unknown-flag"); code == 0 {
+		t.Fatal("expected error on unknown reindex flag")
+	}
+	if code, _, _ := execRun(t, "init", "--unknown-flag"); code == 0 {
+		t.Fatal("expected error on unknown init flag")
+	}
+	if code, _, _ := execRun(t, "rename", "--unknown-flag"); code == 0 {
+		t.Fatal("expected error on unknown rename flag")
+	}
+	// Missing policy file falls back cleanly to default.
+	if code, _, _ := execRun(t, "validate", "--repo", t.TempDir()); code != 0 {
+		t.Fatalf("expected exit 0 on empty repo without policy.yaml, got %d", code)
+	}
+}

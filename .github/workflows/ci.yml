@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector and coverage gate
+        run: |
+          go test -race ./...
+          go test -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "Total statement coverage: ${total}%"
+          awk -v t="$total" 'BEGIN { if (t + 0 < 88.0) { printf "Coverage %.1f%% is below 88.0%% threshold\n", t; exit 1 } }'
+      - name: Leakage check
+        run: make check-leaks
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Run Docker E2E suite
+        run: go test -v -tags=e2e -timeout=5m ./tests/e2e/...

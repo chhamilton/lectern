@@ -1,0 +1,91 @@
+package schema
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDefaultPolicyAndSchema(t *testing.T) {
+	p := DefaultPolicy()
+	if err := p.Validate(); err != nil {
+		t.Fatalf("DefaultPolicy().Validate() failed: %v", err)
+	}
+	for _, d := range []string{"entities", "concepts", "sources", "syntheses", "hubs"} {
+		if !p.IsApprovedWikiDir(d) {
+			t.Errorf("expected %q to be an approved wiki dir", d)
+		}
+	}
+	if p.IsApprovedWikiDir("indices") || p.IsApprovedWikiDir("logs") {
+		t.Errorf("server-generated directories must not be approved wiki dirs")
+	}
+	if !p.IsSizeExemptType("hub") || p.IsSizeExemptType("concept") {
+		t.Errorf("unexpected size exemption rules")
+	}
+
+	md := DefaultSchemaMarkdown()
+	if !strings.Contains(string(md), "wiki/hubs/") {
+		t.Errorf("default SCHEMA.md should document wiki/hubs/")
+	}
+	// Mutating returned slice must not mutate embedded bytes.
+	md[0] = 'X'
+	if DefaultSchemaMarkdown()[0] == 'X' {
+		t.Errorf("DefaultSchemaMarkdown must return a copy")
+	}
+
+	yml := DefaultPolicyYAML()
+	yml[0] = 'X'
+	if DefaultPolicyYAML()[0] == 'X' {
+		t.Errorf("DefaultPolicyYAML must return a copy")
+	}
+}
+
+func TestLoadPolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	if err := os.WriteFile(path, DefaultPolicyYAML(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPolicy(path)
+	if err != nil {
+		t.Fatalf("LoadPolicy failed: %v", err)
+	}
+	if p.MaxPageLinesHard != 800 || p.MaxPageLinesWarn != 350 {
+		t.Fatalf("unexpected limits: %+v", p)
+	}
+	if _, err := LoadPolicy(filepath.Join(dir, "missing.yaml")); err == nil {
+		t.Fatalf("expected error on missing policy file")
+	}
+}
+
+func TestParsePolicyErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"unknown field", "unknown_key: 1\napproved_wiki_dirs: [entities]\nmax_page_lines_warn: 1\nmax_page_lines_hard: 2\ntier_a_max_pages_modified: 1\ntier_a_max_deletion_ratio: 0.1\ntier_c_deletion_ratio: 0.2\n"},
+		{"multi doc", string(DefaultPolicyYAML()) + "---\napproved_wiki_dirs: [entities]\n"},
+		{"invalid yaml", ": [\n"},
+		{"empty dirs", "approved_wiki_dirs: []\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"invalid dir name", "approved_wiki_dirs: [Bad_Dir]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"generated dir", "approved_wiki_dirs: [logs]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"dup dir", "approved_wiki_dirs: [entities, entities]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"non-positive lines", "approved_wiki_dirs: [entities]\nmax_page_lines_warn: 0\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"warn gt hard", "approved_wiki_dirs: [entities]\nmax_page_lines_warn: 50\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"bad tier a pages", "approved_wiki_dirs: [entities]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 0\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"},
+		{"bad tier a ratio", "approved_wiki_dirs: [entities]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 1.5\ntier_c_deletion_ratio: 0.3\n"},
+		{"bad tier c ratio", "approved_wiki_dirs: [entities]\nmax_page_lines_warn: 10\nmax_page_lines_hard: 20\ntier_a_max_pages_modified: 5\ntier_a_max_deletion_ratio: 0.4\ntier_c_deletion_ratio: 0.3\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParsePolicy([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+	var nilPol *Policy
+	if err := nilPol.Validate(); err == nil {
+		t.Fatalf("expected error validating nil policy")
+	}
+}

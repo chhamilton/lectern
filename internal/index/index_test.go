@@ -1,0 +1,387 @@
+package index
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/markdown"
+)
+
+func writeMD(t *testing.T, root, rel string, fm markdown.WikiFrontmatter, body string) {
+	t.Helper()
+	hdr, err := markdown.CanonicalizeWikiFrontmatter(&fm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, append(hdr, []byte(body)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIndexLifecycleFTSAndSearch(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "nested", "index.db")
+
+	// Writer-first bootstrap creates missing file & dir before opening mode=ro reader.
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	// Verify reader pool enforces read-only (query_only / mode=ro).
+	if _, err := db.Reader.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('x','y')`); err == nil {
+		t.Fatal("expected reader pool to reject writes")
+	}
+
+	// Seed repo.
+	rawPath := filepath.Join(repo, "raw/2026/12/src--11111111.md")
+	_ = os.MkdirAll(filepath.Dir(rawPath), 0o755)
+	_ = os.WriteFile(rawPath, []byte("---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: owner\ntitle: Src\ntrust_level: owner_trusted\n---\nSource\n"), 0o644)
+
+	writeMD(t, repo, "wiki/entities/postgresql.md", markdown.WikiFrontmatter{
+		Aliases: []string{"postgres", "pg"},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Relational database with MVCC storage.",
+		Tags:    []string{"databases", "sql"},
+		Title:   "PostgreSQL",
+		Type:    "entity",
+		Updated: "2026-12-30",
+	}, "# PostgreSQL\n\nUses [MVCC](../concepts/mvcc.md#intro) and [MVCC again](../concepts/mvcc.md#intro) plus [Red](../concepts/future.md).\n")
+
+	writeMD(t, repo, "wiki/concepts/mvcc.md", markdown.WikiFrontmatter{
+		Aliases: []string{"multi-version"},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Multi-version concurrency control for snapshots.",
+		Tags:    []string{"databases"},
+		Title:   "MVCC",
+		Type:    "concept",
+		Updated: "2026-12-30",
+	}, "# MVCC\n\nPostgreSQL implements multiversion snapshot isolation with vacuum tuning.\n")
+
+	writeMD(t, repo, "wiki/hubs/orphan.md", markdown.WikiFrontmatter{
+		Aliases: []string{},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Isolated hub page.",
+		Tags:    []string{"misc"},
+		Title:   "Orphan Hub",
+		Type:    "hub",
+		Updated: "2026-12-30",
+	}, "# Orphan Hub\n\nUnlinked page discussing caching and eviction.\n")
+
+	if err := db.RebuildFull(ctx, repo, "sha-1"); err != nil {
+		t.Fatalf("RebuildFull failed: %v", err)
+	}
+	if sha, err := db.GetIndexedCommitSHA(ctx); err != nil || sha != "sha-1" {
+		t.Fatalf("GetIndexedCommitSHA = %q, %v", sha, err)
+	}
+
+	// Duplicate links to same target/fragment must both be stored via ordinal PK.
+	backlinks, err := db.GetBacklinks(ctx, "wiki/concepts/mvcc.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backlinks) != 2 {
+		t.Fatalf("expected 2 duplicate-target backlinks, got %d: %+v", len(backlinks), backlinks)
+	}
+
+	// Check alias lookup.
+	pgRec, err := db.GetPageByPathOrAlias(ctx, "PG")
+	if err != nil || pgRec.Path != "wiki/entities/postgresql.md" {
+		t.Fatalf("GetPageByPathOrAlias(PG) = %+v, %v", pgRec, err)
+	}
+	origID := pgRec.ID
+
+	// Incremental update MUST preserve pages.id (ON CONFLICT DO UPDATE, not INSERT OR REPLACE).
+	writeMD(t, repo, "wiki/entities/postgresql.md", markdown.WikiFrontmatter{
+		Aliases: []string{"postgres", "pg-db"},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Relational database with updated WAL notes.",
+		Tags:    []string{"databases"},
+		Title:   "PostgreSQL",
+		Type:    "entity",
+		Updated: "2026-12-30",
+	}, "# PostgreSQL\n\nUpdated body mentioning [MVCC](../concepts/mvcc.md) and [Future](../concepts/future.md).\n")
+
+	// Add the previously unresolved red link target.
+	writeMD(t, repo, "wiki/concepts/future.md", markdown.WikiFrontmatter{
+		Aliases: []string{},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Now resolved page.",
+		Tags:    []string{"databases"},
+		Title:   "Future",
+		Type:    "concept",
+		Updated: "2026-12-30",
+	}, "# Future\n\nNow exists.\n")
+
+	if err := db.ApplyIncremental(ctx, repo, "sha-2", []FileChange{
+		{Status: "M", Path: "wiki/entities/postgresql.md"},
+		{Status: "A", Path: "wiki/concepts/future.md"},
+	}); err != nil {
+		t.Fatalf("ApplyIncremental failed: %v", err)
+	}
+
+	updatedRec, err := db.GetPageByPathOrAlias(ctx, "pg-db")
+	if err != nil {
+		t.Fatalf("expected updated alias pg-db: %v", err)
+	}
+	if updatedRec.ID != origID {
+		t.Fatalf("pages.id rotated on upsert: got %d, want %d", updatedRec.ID, origID)
+	}
+	if _, err := db.GetPageByPathOrAlias(ctx, "pg"); err != ErrNotFound {
+		t.Fatalf("stale alias 'pg' should have been deleted on upsert, got %v", err)
+	}
+	if n, err := db.CountUnresolvedRedLinks(ctx); err != nil || n != 0 {
+		t.Fatalf("expected 0 unresolved red links after adding future.md, got %d (%v)", n, err)
+	}
+
+	// Search: exact, AND with snippet, OR fallback, and FTS5 special-character safety.
+	exact, err := db.Search(ctx, SearchOpts{Query: "pg-db", PageType: "entity", Tags: []string{"databases"}, Limit: 5})
+	if err != nil || len(exact) != 1 || exact[0].MatchTier != "exact" {
+		t.Fatalf("exact search = %+v, %v", exact, err)
+	}
+	ftsHits, err := db.Search(ctx, SearchOpts{Query: `snapshot: "vacuum" AND NOT * (tuning)^`, Limit: 5})
+	if err != nil || len(ftsHits) == 0 || !strings.Contains(ftsHits[0].Snippet, "[vacuum]") {
+		t.Fatalf("sanitized FTS snippet search = %+v, %v", ftsHits, err)
+	}
+	orHits, err := db.Search(ctx, SearchOpts{Query: "eviction nonexistentword", Limit: 5})
+	if err != nil || len(orHits) == 0 || orHits[0].MatchTier != "or" {
+		t.Fatalf("OR fallback search = %+v, %v", orHits, err)
+	}
+
+	// Graph queries: neighbors, orphans, unresolved links.
+	neighbors, err := db.GetNeighbors(ctx, "wiki/entities/postgresql.md", 2, "both")
+	if err != nil || len(neighbors) < 2 {
+		t.Fatalf("GetNeighbors = %+v, %v", neighbors, err)
+	}
+	orphans, err := db.ListOrphans(ctx)
+	if err != nil || len(orphans) != 2 {
+		t.Fatalf("ListOrphans = %+v, %v", orphans, err)
+	}
+	allPages, err := db.ListAllPages(ctx)
+	if err != nil || len(allPages) != 4 {
+		t.Fatalf("ListAllPages = %d, %v", len(allPages), err)
+	}
+
+	// Incremental delete MUST trigger pages_ad cleanly on external-content FTS5.
+	if err := os.Remove(filepath.Join(repo, "wiki/hubs/orphan.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ApplyIncremental(ctx, repo, "sha-3", []FileChange{{Status: "D", Path: "wiki/hubs/orphan.md"}}); err != nil {
+		t.Fatalf("incremental delete failed: %v", err)
+	}
+	afterDel, err := db.Search(ctx, SearchOpts{Query: "eviction", Limit: 5})
+	if err != nil || len(afterDel) != 0 {
+		t.Fatalf("deleted page should vanish from FTS5, got %+v, %v", afterDel, err)
+	}
+	unresolved, err := db.ListUnresolvedLinks(ctx)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("ListUnresolvedLinks = %+v, %v", unresolved, err)
+	}
+}
+
+func TestGenerateIndicesAndMonthlyLog(t *testing.T) {
+	repo := t.TempDir()
+	rawPath := filepath.Join(repo, "raw/2026/12/src--11111111.md")
+	_ = os.MkdirAll(filepath.Dir(rawPath), 0o755)
+	_ = os.WriteFile(rawPath, []byte("---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: owner\ntitle: Src\ntrust_level: owner_trusted\n---\nSource\n"), 0o644)
+	writeMD(t, repo, "wiki/hubs/db.md", markdown.WikiFrontmatter{
+		Aliases: []string{},
+		Created: "2026-12-30",
+		Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status:  "active",
+		Summary: "Databases | hub.",
+		Tags:    []string{"db"},
+		Title:   "DB Hub",
+		Type:    "hub",
+		Updated: "2026-12-30",
+	}, "# DB Hub\n\nLink to [Missing](../concepts/missing.md).\n")
+
+	changed, err := GenerateIndices(repo)
+	if err != nil {
+		t.Fatalf("GenerateIndices failed: %v", err)
+	}
+	if len(changed) != 6 { // wiki/index.md + 5 category indices (incl. hubs.md)
+		t.Fatalf("expected 6 generated files, got %v", changed)
+	}
+	// Second run is idempotent.
+	changed2, err := GenerateIndices(repo)
+	if err != nil || len(changed2) != 0 {
+		t.Fatalf("expected idempotent 0 changes, got %v (%v)", changed2, err)
+	}
+	hubsIdx, err := os.ReadFile(filepath.Join(repo, "wiki/indices/hubs.md"))
+	if err != nil || !strings.Contains(string(hubsIdx), `Databases \| hub.`) {
+		t.Fatalf("expected escaped table cell in hubs.md, got %s (%v)", hubsIdx, err)
+	}
+	topIdx, err := os.ReadFile(filepath.Join(repo, "wiki/index.md"))
+	if err != nil || !strings.Contains(string(topIdx), "Unresolved wiki red links:** 1") {
+		t.Fatalf("unexpected top index:\n%s", topIdx)
+	}
+
+	ts := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	rel, err := AppendMonthlyLog(repo, LogEntry{
+		Timestamp:   ts,
+		ChangeID:    "cid-1",
+		SubmittedBy: "owner",
+		ReviewTier:  "A",
+		Summary:     "Initial hub",
+		Paths:       []string{"wiki/hubs/db.md"},
+	})
+	if err != nil || rel != "wiki/logs/2026-12.md" {
+		t.Fatalf("AppendMonthlyLog = %q, %v", rel, err)
+	}
+	if _, err := AppendMonthlyLog(repo, LogEntry{
+		Timestamp:   ts,
+		ChangeID:    "cid-2",
+		SubmittedBy: "owner",
+		ReviewTier:  "B",
+		Summary:     "Second entry",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	logBytes, err := os.ReadFile(filepath.Join(repo, rel))
+	if err != nil || !strings.Contains(string(logBytes), "cid-1") || !strings.Contains(string(logBytes), "cid-2") {
+		t.Fatalf("unexpected monthly log:\n%s", logBytes)
+	}
+}
+
+func TestIndexEdgeCasesAndErrors(t *testing.T) {
+	ctx := context.Background()
+	// Opening a directory as DB path fails.
+	if _, err := Open(ctx, t.TempDir()); err == nil {
+		t.Fatal("expected Open error when path is a directory")
+	}
+
+	repo := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "edge.db")
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Empty repo index generation writes empty category placeholders.
+	if _, err := GenerateIndices(repo); err != nil {
+		t.Fatalf("empty GenerateIndices failed: %v", err)
+	}
+	if _, err := db.GetIndexedCommitSHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := db.Search(ctx, SearchOpts{Query: "!!!", Limit: 500}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected 0 hits on empty punctuation query, got %+v %v", hits, err)
+	}
+	if _, err := db.GetPageByPathOrAlias(ctx, "missing"); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// Incremental skip non-md, raw, generated paths.
+	if err := db.ApplyIncremental(ctx, repo, "s1", []FileChange{
+		{Status: "A", Path: "README.txt"},
+		{Status: "A", Path: "raw/2026/12/x.md"},
+		{Status: "M", Path: "wiki/index.md"},
+	}); err != nil {
+		t.Fatalf("ApplyIncremental skips failed: %v", err)
+	}
+
+	// Seed two mutually linked pages (after GenerateIndices exists on disk) to exercise cycle BFS,
+	// generated-file skip in RebuildFull, canonical-path lookup, search limit/dedup, and red-link transition on delete.
+	writeMD(t, repo, "wiki/entities/a.md", markdown.WikiFrontmatter{
+		Aliases: []string{"alphaalias"}, Created: "2026-12-30", Sources: []string{}, Status: "stub",
+		Summary: "Alpha sharedterm", Tags: []string{"t1"}, Title: "Alpha", Type: "entity", Updated: "2026-12-30",
+	}, "# Alpha\n\nTo [Beta](../concepts/b.md) with alphaalias sharedterm.\n")
+	writeMD(t, repo, "wiki/concepts/b.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{}, Status: "stub",
+		Summary: "Beta sharedterm", Tags: []string{"t2"}, Title: "Beta", Type: "concept", Updated: "2026-12-30",
+	}, "# Beta\n\nBack to [A](../entities/a.md) uniqueorword.\n")
+	if _, err := GenerateIndices(repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RebuildFull(ctx, repo, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := db.GetPageByPathOrAlias(ctx, "wiki/entities/a.md"); err != nil || rec.Title != "Alpha" {
+		t.Fatalf("canonical path lookup failed: %+v %v", rec, err)
+	}
+	outN, err := db.GetNeighbors(ctx, "wiki/entities/a.md", 0, "out")
+	if err != nil || len(outN) != 1 || outN[0].Direction != "out" {
+		t.Fatalf("GetNeighbors out = %+v %v", outN, err)
+	}
+	inN, err := db.GetNeighbors(ctx, "wiki/concepts/b.md", 5, "in")
+	if err != nil || len(inN) != 1 || inN[0].Direction != "in" {
+		t.Fatalf("GetNeighbors in = %+v %v", inN, err)
+	}
+	bothN, err := db.GetNeighbors(ctx, "wiki/entities/a.md", 2, "")
+	if err != nil || len(bothN) != 1 {
+		t.Fatalf("GetNeighbors cycle default direction = %+v %v", bothN, err)
+	}
+	// Search limit=1 on exact hit, AND hit, OR fallback, and exact+FTS dedup.
+	if h, err := db.Search(ctx, SearchOpts{Query: "alphaalias", Limit: 1}); err != nil || len(h) != 1 || h[0].MatchTier != "exact" {
+		t.Fatalf("exact limit=1 = %+v %v", h, err)
+	}
+	if h, err := db.Search(ctx, SearchOpts{Query: "alphaalias", Limit: 5}); err != nil || len(h) != 1 {
+		t.Fatalf("exact+FTS dedup should return 1 hit, got %+v %v", h, err)
+	}
+	if h, err := db.Search(ctx, SearchOpts{Query: "sharedterm", Limit: 1}); err != nil || len(h) != 1 || h[0].MatchTier != "and" {
+		t.Fatalf("AND limit=1 = %+v %v", h, err)
+	}
+	if h, err := db.Search(ctx, SearchOpts{Query: "sharedterm uniqueorword missingtoken", Limit: 1}); err != nil || len(h) != 1 || h[0].MatchTier != "or" {
+		t.Fatalf("OR limit=1 = %+v %v", h, err)
+	}
+	// Exact match filtered out by tag mismatch and type mismatch.
+	hits, err := db.Search(ctx, SearchOpts{Query: "alpha", PageType: "concept", Tags: []string{"t2"}})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("expected filtered 0 hits, got %+v %v", hits, err)
+	}
+	hits2, err := db.Search(ctx, SearchOpts{Query: "alpha", Tags: []string{"t2"}})
+	if err != nil || len(hits2) != 0 {
+		t.Fatalf("expected tag-filtered 0 hits, got %+v %v", hits2, err)
+	}
+	// Deleting b.md flips a.md -> b.md link to unresolved red link.
+	_ = os.Remove(filepath.Join(repo, "wiki/concepts/b.md"))
+	if err := db.ApplyIncremental(ctx, repo, "s2b", []FileChange{{Status: "D", Path: "wiki/concepts/b.md"}}); err != nil {
+		t.Fatal(err)
+	}
+	if red, err := db.ListUnresolvedLinks(ctx); err != nil || len(red) != 1 || red[0].TargetPath != "wiki/concepts/b.md" {
+		t.Fatalf("expected 1 unresolved red link after deleting target, got %+v %v", red, err)
+	}
+
+	// Corrupt wiki file returns error in RebuildFull, ApplyIncremental, and GenerateIndices.
+	corrupt := filepath.Join(repo, "wiki/concepts/bad.md")
+	_ = os.WriteFile(corrupt, []byte("no frontmatter\n"), 0o644)
+	if err := db.RebuildFull(ctx, repo, "s3"); err == nil {
+		t.Fatal("expected RebuildFull error on corrupt file")
+	}
+	if err := db.ApplyIncremental(ctx, repo, "s3", []FileChange{{Status: "A", Path: "wiki/concepts/bad.md"}}); err == nil {
+		t.Fatal("expected ApplyIncremental error on corrupt file")
+	}
+	if _, err := GenerateIndices(repo); err == nil {
+		t.Fatal("expected GenerateIndices error on corrupt file")
+	}
+
+	// AppendMonthlyLog with zero timestamp and pre-existing file missing trailing newline.
+	logAbs := filepath.Join(repo, "wiki/logs", time.Now().UTC().Format("2006-01")+".md")
+	_ = os.MkdirAll(filepath.Dir(logAbs), 0o755)
+	_ = os.WriteFile(logAbs, []byte("# Log"), 0o644)
+	if _, err := AppendMonthlyLog(repo, LogEntry{ChangeID: "z", SubmittedBy: "owner", ReviewTier: "A", Summary: "No NL"}); err != nil {
+		t.Fatal(err)
+	}
+}
