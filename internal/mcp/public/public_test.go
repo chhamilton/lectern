@@ -59,7 +59,7 @@ func (a *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	return http.DefaultTransport.RoundTrip(c)
 }
 
-func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
+func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	repo := gitops.NewRepo(repoDir)
@@ -73,11 +73,12 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(repoDir, "schema/policy.yaml"), schema.DefaultPolicyYAML(), 0o644)
 	_ = os.WriteFile(filepath.Join(repoDir, "raw/2026/12/src--11111111.md"), []byte("---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: owner\ntitle: Src\ntrust_level: owner_trusted\n---\nRaw\n"), 0o644)
 
+	// postgres.md links BOTH to an existing page (mvcc.md -> resolved=true) AND an unresolved red link (future-sharding.md -> resolved=false)!
 	pgHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
 		Aliases: []string{"pg"}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/src--11111111.md"},
 		Status: "active", Summary: "PostgreSQL database.", Tags: []string{"databases"}, Title: "PostgreSQL", Type: "entity", Updated: "2026-12-30",
 	})
-	_ = os.WriteFile(filepath.Join(repoDir, "wiki/entities/postgres.md"), append(pgHdr, []byte("# PostgreSQL\n\nUses [MVCC](../concepts/mvcc.md).\n")...), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "wiki/entities/postgres.md"), append(pgHdr, []byte("# PostgreSQL\n\nUses [MVCC](../concepts/mvcc.md) and planned [Sharding](../concepts/future-sharding.md).\n")...), 0o644)
 
 	mvccHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
 		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/src--11111111.md"},
@@ -125,13 +126,14 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Enqueue one pending job targeting wiki/entities/postgres.md so include_pending surfaces it.
+	// Enqueue one pending job targeting wiki/entities/postgres.md so include_pending surfaces it via lightweight summary column.
 	pendingJob, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
 		JobType:     state.JobTypeProposeKnowledge,
 		SubmittedBy: "pat:owner-all",
 		Provider:    "pat:owner-all",
 		AuthMethod:  "pat",
 		TrustLevel:  auth.TrustOwnerTrusted,
+		Summary:     "PostgreSQL vacuum improvements",
 		PayloadJSON: `{"summary":"PostgreSQL vacuum improvements"}`,
 		TargetPaths: []string{"wiki/entities/postgres.md"},
 		BaseCommit:  headSHA,
@@ -139,6 +141,22 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Also create a job with internal host path / stderr errors to verify M2-P1-1 sanitization in wiki_get_change_status!
+	failedJob, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType:     state.JobTypeIngestSource,
+		SubmittedBy: "pat:owner-all",
+		Provider:    "pat:owner-all",
+		AuthMethod:  "pat",
+		TrustLevel:  auth.TrustExternalUntrusted,
+		Summary:     "Sanitized Error Check",
+		PayloadJSON: `{}`,
+		MaxAttempts: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = stDB.FailOrRequeueLease(ctx, failedJob.ID, "internal-vm-host-4242", "open /srv/lectern/worktrees/secret-host-dir/file.md: permission denied", false)
 
 	mux := http.NewServeMux()
 	ts := httptest.NewServer(mux)
@@ -211,14 +229,12 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 	if _, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "wiki://page/wiki/entities/missing.md"}); err == nil {
 		t.Fatal("expected not-found error on missing resource page")
 	}
-	// Short relative resource path (without leading wiki/) works; traversal path fails.
 	if res, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "wiki://page/entities/postgres.md"}); err != nil || len(res.Contents) == 0 {
 		t.Fatalf("short wiki://page/ read failed: %v", err)
 	}
 	if _, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "wiki://page/../../schema/SCHEMA.md"}); err == nil {
 		t.Fatal("expected traversal resource URI to fail")
 	}
-	// POST to /.well-known/oauth-protected-resource returns 405.
 	postMeta, err := http.Post(ts.URL+"/.well-known/oauth-protected-resource", "application/json", nil)
 	if err != nil || postMeta.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on POST metadata, got %v %v", postMeta, err)
@@ -238,7 +254,7 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 		return string(raw)
 	}
 
-	if out := callJSON(sess, "wiki_get_index", map[string]any{}); !strings.Contains(out, `"total_pages":2`) {
+	if out := callJSON(sess, "wiki_get_index", map[string]any{}); !strings.Contains(out, `"total_pages":2`) || !strings.Contains(out, `"unresolved_red_links":1`) {
 		t.Fatalf("wiki_get_index = %s", out)
 	}
 	if out := callJSON(sess, "wiki_get_schema", map[string]any{}); !strings.Contains(out, "hubs") {
@@ -247,12 +263,50 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 	if out := callJSON(sess, "wiki_search", map[string]any{"query": "postgresql"}); !strings.Contains(out, pendingJob.ID) {
 		t.Fatalf("wiki_search should include pending job %s, got %s", pendingJob.ID, out)
 	}
-	if out := callJSON(sess, "wiki_get_page", map[string]any{"path_or_alias": "pg"}); !strings.Contains(out, "wiki/entities/postgres.md") || !strings.Contains(out, pendingJob.ID) {
-		t.Fatalf("wiki_get_page = %s", out)
+
+	// M2-P0-3 Regression: verify wiki_get_page reports Resolved=true for mvcc.md AND Resolved=false for unresolved red link future-sharding.md!
+	pageJSON := callJSON(sess, "wiki_get_page", map[string]any{"path_or_alias": "pg"})
+	var pageOut GetPageOutput
+	if err := json.Unmarshal([]byte(pageJSON), &pageOut); err != nil {
+		t.Fatal(err)
 	}
+	if pageOut.Path != "wiki/entities/postgres.md" || len(pageOut.PendingChanges) == 0 {
+		t.Fatalf("unexpected GetPageOutput: %+v", pageOut)
+	}
+	foundMVCC, foundRed := false, false
+	for _, edge := range pageOut.OutgoingLinks {
+		switch edge.TargetPath {
+		case "wiki/concepts/mvcc.md":
+			foundMVCC = true
+			if !edge.Resolved {
+				t.Fatalf("expected mvcc.md outgoing link Resolved=true, got %+v", edge)
+			}
+		case "wiki/concepts/future-sharding.md":
+			foundRed = true
+			if edge.Resolved {
+				t.Fatalf("M2-P0-3 regression: expected unresolved red link future-sharding.md to report Resolved=false, got %+v", edge)
+			}
+		}
+	}
+	if !foundMVCC || !foundRed {
+		t.Fatalf("missing expected outgoing links in %+v", pageOut.OutgoingLinks)
+	}
+
 	if out := callJSON(sess, "wiki_get_neighbors", map[string]any{"path": "wiki/entities/postgres.md", "depth": 1}); !strings.Contains(out, "wiki/concepts/mvcc.md") {
 		t.Fatalf("wiki_get_neighbors = %s", out)
 	}
+
+	// M2-P1-1 Regression: verify wiki_get_change_status strips internal host paths & worker hostnames!
+	roSess := connectClient(readOnlyPAT)
+	defer roSess.Close()
+	failedStatusJSON := callJSON(roSess, "wiki_get_change_status", map[string]any{"change_id": failedJob.ID})
+	if strings.Contains(failedStatusJSON, "/srv/lectern/worktrees") || strings.Contains(failedStatusJSON, "internal-vm-host-4242") || strings.Contains(failedStatusJSON, "pat:owner-all") {
+		t.Fatalf("M2-P1-1 leak: internal host path or worker/actor ID exposed in wiki_get_change_status: %s", failedStatusJSON)
+	}
+	if !strings.Contains(failedStatusJSON, "[redacted-path]") {
+		t.Fatalf("expected [redacted-path] in sanitized LastError, got %s", failedStatusJSON)
+	}
+
 	if out := callJSON(sess, "wiki_get_change_status", map[string]any{"change_id": pendingJob.ID}); !strings.Contains(out, `"status":"queued"`) {
 		t.Fatalf("wiki_get_change_status = %s", out)
 	}
@@ -268,9 +322,7 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 		t.Fatalf("wiki_propose_patch = %s", out)
 	}
 
-	// 3. Scope enforcement: read-only PAT must fail wiki_submit_source and wiki_propose_knowledge.
-	roSess := connectClient(readOnlyPAT)
-	defer roSess.Close()
+	// 3. Scope enforcement: read-only PAT must fail write tools.
 	for _, writeTool := range []struct {
 		name string
 		args map[string]any
@@ -285,5 +337,26 @@ func TestPublicMCPToolsResourcesAndRFC9728(t *testing.T) {
 		if err != nil || !res.IsError {
 			t.Fatalf("expected tool error for %s, got res=%+v err=%v", writeTool.name, res, err)
 		}
+	}
+
+	// 4. Direct unit tests for sanitizePublicError & sanitizePublicEvents branches.
+	if got := sanitizePublicError(""); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+	if got := sanitizePublicError("harness failed: exit 1 (stderr: secret)"); got != "worker execution failed" {
+		t.Fatalf("expected worker execution failed, got %q", got)
+	}
+	if got := sanitizePublicError("git push origin: remote failure"); got != "transient remote git synchronization failure" {
+		t.Fatalf("expected git sync failure summary, got %q", got)
+	}
+	longErr := strings.Repeat("x", 300) + "\nsecond line"
+	if got := sanitizePublicError(longErr); len(got) != 240 || strings.Contains(got, "second line") {
+		t.Fatalf("expected single-line 240-char cap, got len=%d %q", len(got), got)
+	}
+	sanEvents := sanitizePublicEvents([]state.JobEvent{
+		{ID: 1, JobID: "j1", EventType: "retry_t1", Actor: "server", Detail: `[{"rule_id":"T1-FM","path":"wiki/concepts/a.md","severity":"error","message":"bad /tmp/secret/file.md"}]`},
+	})
+	if len(sanEvents) != 1 || sanEvents[0].Actor != "system" || strings.Contains(sanEvents[0].Detail, "/tmp/secret") {
+		t.Fatalf("unexpected sanitized retry_t1 event: %+v", sanEvents)
 	}
 }

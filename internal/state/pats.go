@@ -3,10 +3,8 @@ package state
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +13,14 @@ import (
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/markdown"
 )
 
 // PATPrefix identifies Lectern personal access tokens.
 const PATPrefix = "lectern_pat_"
+
+// PATLastUsedThrottle bounds how frequently VerifyBearer writes last_used_at to the synchronous=FULL writer pool.
+const PATLastUsedThrottle = 5 * time.Minute
 
 // ErrNotFound is returned when a requested PAT or job record does not exist.
 var ErrNotFound = errors.New("record not found")
@@ -86,9 +88,9 @@ func (db *DB) CreatePAT(ctx context.Context, opts CreatePATOpts) (string, *PATRe
 	}
 	rawToken := PATPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
 	tokenPrefix := rawToken[:20]
-	tokenHash := sha256Hex(rawToken)
+	tokenHash := markdown.SHA256Hex([]byte(rawToken))
 
-	now := time.Now().UTC()
+	now := db.nowUTC()
 	createdAt := now.Format(time.RFC3339Nano)
 	var expiresAt sql.NullString
 	var expiresOut string
@@ -118,20 +120,22 @@ func (db *DB) CreatePAT(ctx context.Context, opts CreatePATOpts) (string, *PATRe
 }
 
 // VerifyBearer validates a lectern_pat_* token against state.db and implements auth.Verifier.
+// Writes to pat_tokens.last_used_at are throttled to at most once per PATLastUsedThrottle (5 minutes)
+// so read-only MCP calls run purely on the concurrent mode=ro reader pool without disk fsyncs.
 func (db *DB) VerifyBearer(ctx context.Context, rawToken string) (*auth.Principal, time.Time, error) {
 	if !strings.HasPrefix(rawToken, PATPrefix) {
 		return nil, time.Time{}, auth.ErrUnauthorized
 	}
-	tokenHash := sha256Hex(rawToken)
+	tokenHash := markdown.SHA256Hex([]byte(rawToken))
 
 	var (
 		id, label, scopesJSON, trustLevel string
-		expiresAt, revokedAt              sql.NullString
+		expiresAt, lastUsedAt, revokedAt  sql.NullString
 	)
 	err := db.Reader.QueryRowContext(ctx, `
-		SELECT id, label, scopes_json, trust_level, expires_at, revoked_at
+		SELECT id, label, scopes_json, trust_level, expires_at, last_used_at, revoked_at
 		FROM pat_tokens WHERE token_hash = ?
-	`, tokenHash).Scan(&id, &label, &scopesJSON, &trustLevel, &expiresAt, &revokedAt)
+	`, tokenHash).Scan(&id, &label, &scopesJSON, &trustLevel, &expiresAt, &lastUsedAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, auth.ErrUnauthorized
 	}
@@ -143,7 +147,7 @@ func (db *DB) VerifyBearer(ctx context.Context, rawToken string) (*auth.Principa
 	}
 
 	var expTime time.Time
-	now := time.Now().UTC()
+	now := db.nowUTC()
 	if expiresAt.Valid && expiresAt.String != "" {
 		parsed, perr := parseTimestamp(expiresAt.String)
 		if perr != nil || !now.Before(parsed) {
@@ -157,8 +161,15 @@ func (db *DB) VerifyBearer(ctx context.Context, rawToken string) (*auth.Principa
 		return nil, time.Time{}, auth.ErrUnauthorized
 	}
 
-	// Record last_used_at best-effort on writer pool.
-	_, _ = db.Writer.ExecContext(ctx, `UPDATE pat_tokens SET last_used_at = ? WHERE id = ?`, now.Format(time.RFC3339Nano), id)
+	shouldTouch := !lastUsedAt.Valid || lastUsedAt.String == ""
+	if !shouldTouch {
+		if prevUsed, perr := parseTimestamp(lastUsedAt.String); perr != nil || now.Sub(prevUsed) >= PATLastUsedThrottle {
+			shouldTouch = true
+		}
+	}
+	if shouldTouch {
+		_, _ = db.Writer.ExecContext(ctx, `UPDATE pat_tokens SET last_used_at = ? WHERE id = ?`, now.Format(time.RFC3339Nano), id)
+	}
 
 	return &auth.Principal{
 		ActorID:    "pat:" + label,
@@ -202,7 +213,7 @@ func (db *DB) ListPATs(ctx context.Context) ([]PATRecord, error) {
 
 // RevokePAT marks a PAT revoked by ID or label.
 func (db *DB) RevokePAT(ctx context.Context, idOrLabel string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := db.nowUTC().Format(time.RFC3339Nano)
 	res, err := db.Writer.ExecContext(ctx, `
 		UPDATE pat_tokens SET revoked_at = COALESCE(revoked_at, ?)
 		WHERE id = ? OR label = ?
@@ -218,11 +229,6 @@ func (db *DB) RevokePAT(ctx context.Context, idOrLabel string) error {
 		return ErrNotFound
 	}
 	return nil
-}
-
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
 }
 
 func parseTimestamp(s string) (time.Time, error) {

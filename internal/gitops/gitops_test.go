@@ -578,3 +578,58 @@ func TestM1P04LaggingZeroChangeAndM1P05GenerateResetOnRetry(t *testing.T) {
 		t.Fatalf("expected cid-hotspot exactly once in monthly-log.md across 3 GenerateFn runs, got %d:\n%s", count, logData)
 	}
 }
+
+func TestResolveCommitSHABranchHelpersAndFlagGuards(t *testing.T) {
+	ctx := context.Background()
+	repo, _, workDir := setupRepoWithRemote(t)
+	head, err := repo.HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !IsHexCommitSHA(head) || !IsHexCommitSHA(head[:8]) || IsHexCommitSHA("--flag") || IsHexCommitSHA("HEAD~1") {
+		t.Fatal("IsHexCommitSHA classification mismatch")
+	}
+	resolved, err := repo.ResolveCommitSHA(ctx, strings.ToUpper(head[:10]))
+	if err != nil || resolved != head {
+		t.Fatalf("ResolveCommitSHA short upper = %q, %v (want %q)", resolved, err, head)
+	}
+	for _, bad := range []string{"", "--output=/tmp/x", "HEAD", strings.Repeat("deadbeef", 5)} {
+		if _, err := repo.ResolveCommitSHA(ctx, bad); err == nil {
+			t.Fatalf("expected ResolveCommitSHA(%q) to fail", bad)
+		}
+	}
+	if _, err := repo.ReadBlobAtCommit(ctx, "--flag", "a.md"); err == nil {
+		t.Fatal("expected ReadBlobAtCommit flag rejection")
+	}
+	if _, err := repo.DiffNameStatus(ctx, "--flag", head); err == nil {
+		t.Fatal("expected DiffNameStatus flag rejection")
+	}
+	if _, err := repo.RevListCount(ctx, workDir, "--flag"); err == nil {
+		t.Fatal("expected RevListCount flag rejection")
+	}
+	if cnt, err := repo.RevListCount(ctx, workDir, "HEAD"); err != nil || cnt < 1 {
+		t.Fatalf("RevListCount HEAD = %d, %v", cnt, err)
+	}
+	if sha, err := repo.RefSHA(ctx, "-bad"); err != nil || sha != "" {
+		t.Fatalf("expected empty RefSHA for flag, got %q %v", sha, err)
+	}
+	if repo.IsAncestor(ctx, "-bad", head) {
+		t.Fatal("expected false IsAncestor for flag")
+	}
+
+	wt := filepath.Join(t.TempDir(), "wt-branch")
+	if err := repo.CreateWorktree(ctx, wt, "job/br1", head); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CheckoutBranchInWorktree(ctx, wt, "review/br1"); err != nil {
+		t.Fatalf("CheckoutBranchInWorktree failed: %v", err)
+	}
+	_ = repo.DeleteBranch(ctx, "job/br1")
+	_ = repo.DeleteBranch(ctx, "-ignored")
+	revs, err := repo.ListBranches(ctx, "review/*")
+	if err != nil || len(revs) != 1 || revs[0] != "review/br1" {
+		t.Fatalf("ListBranches review/* = %v, %v", revs, err)
+	}
+	_ = repo.RemoveWorktree(ctx, wt, "review/br1")
+}

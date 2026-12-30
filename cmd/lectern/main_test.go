@@ -5,13 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
@@ -254,13 +252,19 @@ func TestM2CLITokenIngestAndWorkerOnce(t *testing.T) {
 		t.Fatal("expected worker error without worker secret")
 	}
 
-	// Start in-process server.Instance and exercise `lectern ingest` + `lectern worker --once` end-to-end via CLI run()!
-	ln1, _ := net.Listen("tcp", "127.0.0.1:0")
-	pubAddr := ln1.Addr().String()
-	_ = ln1.Close()
-	ln2, _ := net.Listen("tcp", "127.0.0.1:0")
-	wrkAddr := ln2.Addr().String()
-	_ = ln2.Close()
+	// Start in-process server.Instance with pre-bound TCP listeners (zero close-then-rebind race or sleep loop)
+	// and exercise `lectern ingest` + `lectern worker --once` end-to-end via CLI run()!
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatal(err)
+	}
+	pubAddr := pubLn.Addr().String()
+	wrkAddr := wrkLn.Addr().String()
 
 	srvData := t.TempDir()
 	inst, err := server.New(context.Background(), server.Config{
@@ -272,26 +276,19 @@ func TestM2CLITokenIngestAndWorkerOnce(t *testing.T) {
 		AutoGenerateSelfTLS: true,
 	})
 	if err != nil {
+		_ = pubLn.Close()
+		_ = wrkLn.Close()
 		t.Fatal(err)
 	}
 	defer inst.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- inst.Serve(ctx) }()
+	go func() { done <- inst.ServeListeners(ctx, pubLn, wrkLn) }()
 	defer func() {
 		cancel()
 		<-done
 	}()
-	for i := 0; i < 50; i++ {
-		if r, err := http.Get("http://" + pubAddr + "/healthz"); err == nil {
-			_ = r.Body.Close()
-			if r.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 
 	// Mint PAT directly in srvData's state.db using `lectern token create`.
 	_, patJSON, _ := execRun(t, "token", "create", "--state-db", inst.Config.StateDBPath, "--label", "live-cli", "--trust", "owner_trusted", "--json")

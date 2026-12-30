@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,10 +11,50 @@ import (
 	"github.com/chhamilton/lectern/internal/markdown"
 )
 
-// searchWithWorktreeOverlay executes sanitized search against indexDB and overlays
-// all non-generated wiki/ files currently present in worktreePath (adding/replacing
-// dirty pages and filtering out pages deleted in the worktree).
-func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreePath string, opts index.SearchOpts) ([]index.SearchHit, error) {
+type worktreeOverlay struct {
+	dirtyPages   map[string]*markdown.ParsedPage
+	deletedPaths map[string]struct{}
+}
+
+// loadWorktreeWikiOverlay inspects ONLY O(|dirty|) git-changed/untracked paths in worktreePath
+// relative to baseCommit, avoiding full-repository directory walks and AST parses.
+func loadWorktreeWikiOverlay(ctx context.Context, worktreePath, baseCommit string) (*worktreeOverlay, error) {
+	seen, err := inspectDirtyWorktreePaths(ctx, worktreePath, baseCommit)
+	if err != nil {
+		return nil, err
+	}
+	ov := &worktreeOverlay{
+		dirtyPages:   make(map[string]*markdown.ParsedPage),
+		deletedPaths: make(map[string]struct{}),
+	}
+	for path, st := range seen {
+		if !strings.HasPrefix(path, "wiki/") || !strings.HasSuffix(path, ".md") || markdown.IsGeneratedPath(path) {
+			continue
+		}
+		if st == "D" {
+			ov.deletedPaths[path] = struct{}{}
+			continue
+		}
+		abs := filepath.Join(worktreePath, filepath.FromSlash(path))
+		data, rerr := markdown.ReadRegularFile(abs, path)
+		if rerr != nil {
+			ov.deletedPaths[path] = struct{}{}
+			continue
+		}
+		pg, perr := markdown.ParseWikiPage(path, data)
+		if perr != nil {
+			// Unparseable dirty file hides stale index.db entry until repaired.
+			ov.deletedPaths[path] = struct{}{}
+			continue
+		}
+		ov.dirtyPages[path] = pg
+	}
+	return ov, nil
+}
+
+// searchWithWorktreeOverlay executes sanitized search against indexDB and overlays O(|dirty|)
+// uncommitted/modified wiki/ pages from worktreePath while suppressing deleted pages.
+func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreePath, baseCommit string, opts index.SearchOpts) ([]index.SearchHit, error) {
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 10
@@ -24,43 +63,37 @@ func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreeP
 		limit = 100
 	}
 
-	wtPages, err := loadWorktreeWikiPages(worktreePath)
+	ov, err := loadWorktreeWikiOverlay(ctx, worktreePath, baseCommit)
 	if err != nil {
 		return nil, err
 	}
 
+	dbLimit := min(100, limit+len(ov.dirtyPages)+len(ov.deletedPaths)+5)
 	dbHits, err := indexDB.Search(ctx, index.SearchOpts{
 		Query:    opts.Query,
 		PageType: opts.PageType,
 		Tags:     opts.Tags,
-		Limit:    limit * 2,
+		Limit:    dbLimit,
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	merged := make(map[string]index.SearchHit, len(dbHits)+len(ov.dirtyPages))
+	for _, h := range dbHits {
+		if _, deleted := ov.deletedPaths[h.Path]; deleted {
+			continue
+		}
+		if _, dirty := ov.dirtyPages[h.Path]; dirty {
+			continue // recomputed against dirty worktree page below
+		}
+		merged[h.Path] = h
+	}
+
 	tokens := index.SanitizeFTSTokens(opts.Query)
 	normQuery := markdown.NormAlias(opts.Query)
 
-	merged := make(map[string]index.SearchHit)
-	// First seed DB hits whose file still exists in the worktree with identical SHA-256.
-	for _, h := range dbHits {
-		pg, existsInWT := wtPages[h.Path]
-		if !existsInWT {
-			continue // deleted in worktree
-		}
-		// If modified in worktree, we recompute match against the live worktree page below.
-		rec, rerr := indexDB.GetPageByPathOrAlias(ctx, h.Path)
-		if rerr == nil && rec.FileSHA256 == pg.FileSHA256 {
-			merged[h.Path] = h
-		}
-	}
-
-	// Evaluate live worktree pages so newly created or modified pages appear immediately.
-	for path, pg := range wtPages {
-		if _, alreadyExactFromUnchangedDB := merged[path]; alreadyExactFromUnchangedDB {
-			continue
-		}
+	for path, pg := range ov.dirtyPages {
 		if !matchesTypeAndTags(pg.FM.Type, pg.FM.Tags, opts.PageType, opts.Tags) {
 			continue
 		}
@@ -131,9 +164,9 @@ func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreeP
 	return out, nil
 }
 
-// neighborsWithWorktreeOverlay traverses the live worktree link graph (depth <= 2, node cap 40)
-// so uncommitted pages, renames, and link edits inside the job worktree are immediately reflected.
-func neighborsWithWorktreeOverlay(worktreePath, startPath string, depth int, direction string) ([]index.NeighborNode, error) {
+// neighborsWithWorktreeOverlay traverses the N-hop link graph (depth <= 2, node cap 40)
+// overlaying O(|dirty|) uncommitted worktree edits and deletions onto indexDB.
+func neighborsWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreePath, baseCommit, startPath string, depth int, direction string) ([]index.NeighborNode, error) {
 	if depth < 1 {
 		depth = 1
 	}
@@ -145,23 +178,94 @@ func neighborsWithWorktreeOverlay(worktreePath, startPath string, depth int, dir
 	}
 	const maxNodes = 40
 
-	wtPages, err := loadWorktreeWikiPages(worktreePath)
+	ov, err := loadWorktreeWikiOverlay(ctx, worktreePath, baseCommit)
 	if err != nil {
 		return nil, err
 	}
+	if _, startDeleted := ov.deletedPaths[startPath]; startDeleted {
+		return []index.NeighborNode{}, nil
+	}
 
-	outEdges := make(map[string][]string, len(wtPages))
-	inEdges := make(map[string][]string, len(wtPages))
-	for src, pg := range wtPages {
+	pageExists := func(p string) bool {
+		if _, del := ov.deletedPaths[p]; del {
+			return false
+		}
+		if _, dirty := ov.dirtyPages[p]; dirty {
+			return true
+		}
+		fi, serr := os.Lstat(filepath.Join(worktreePath, filepath.FromSlash(p)))
+		return serr == nil && fi.Mode().IsRegular() && !markdown.IsGeneratedPath(p)
+	}
+
+	// Precompute inbound edges originating from dirty pages in O(|dirty_links|).
+	dirtyOut := make(map[string][]string, len(ov.dirtyPages))
+	dirtyIn := make(map[string][]string)
+	for src, pg := range ov.dirtyPages {
 		for _, l := range pg.Links {
 			if l.Err == nil && l.Resolved.Kind == markdown.LinkKindWiki {
 				tgt := l.Resolved.CanonicalPath
-				if _, ok := wtPages[tgt]; ok {
-					outEdges[src] = appendUniqueSorted(outEdges[src], tgt)
-					inEdges[tgt] = appendUniqueSorted(inEdges[tgt], src)
+				if pageExists(tgt) {
+					dirtyOut[src] = appendUniqueSorted(dirtyOut[src], tgt)
+					dirtyIn[tgt] = appendUniqueSorted(dirtyIn[tgt], src)
 				}
 			}
 		}
+	}
+
+	getOutTargets := func(src string) []string {
+		if _, isDirty := ov.dirtyPages[src]; isDirty {
+			return dirtyOut[src]
+		}
+		edges, err := indexDB.GetOutgoingLinks(ctx, src)
+		if err != nil {
+			return nil
+		}
+		var targets []string
+		for _, e := range edges {
+			if e.TargetKind != "wiki" {
+				continue
+			}
+			if _, del := ov.deletedPaths[e.TargetPath]; del {
+				continue
+			}
+			if e.Resolved || pageExists(e.TargetPath) {
+				targets = appendUniqueSorted(targets, e.TargetPath)
+			}
+		}
+		return targets
+	}
+
+	getInSources := func(tgt string) []string {
+		var sources []string
+		if edges, err := indexDB.GetBacklinks(ctx, tgt); err == nil {
+			for _, e := range edges {
+				if _, del := ov.deletedPaths[e.SourcePath]; del {
+					continue
+				}
+				if _, dirty := ov.dirtyPages[e.SourcePath]; dirty {
+					continue // dirty pages' outbound links are represented accurately by dirtyIn
+				}
+				sources = appendUniqueSorted(sources, e.SourcePath)
+			}
+		}
+		for _, s := range dirtyIn[tgt] {
+			sources = appendUniqueSorted(sources, s)
+		}
+		return sources
+	}
+
+	lookupNodeMeta := func(p string) (title, pageType, summary string, ok bool) {
+		if _, del := ov.deletedPaths[p]; del {
+			return "", "", "", false
+		}
+		if pg, dirty := ov.dirtyPages[p]; dirty {
+			return pg.FM.Title, pg.FM.Type, pg.FM.Summary, true
+		}
+		rec, err := indexDB.GetPageByPathOrAlias(ctx, p)
+		if err != nil {
+			return "", "", "", false
+		}
+		return rec.Title, rec.PageType, rec.Summary, true
 	}
 
 	type qItem struct {
@@ -181,12 +285,12 @@ func neighborsWithWorktreeOverlay(worktreePath, startPath string, depth int, dir
 		}
 		var next []qItem
 		if direction == "out" || direction == "both" {
-			for _, t := range outEdges[cur.path] {
+			for _, t := range getOutTargets(cur.path) {
 				next = append(next, qItem{path: t, depth: cur.depth + 1, dir: "out"})
 			}
 		}
 		if direction == "in" || direction == "both" {
-			for _, s := range inEdges[cur.path] {
+			for _, s := range getInSources(cur.path) {
 				next = append(next, qItem{path: s, depth: cur.depth + 1, dir: "in"})
 			}
 		}
@@ -195,15 +299,15 @@ func neighborsWithWorktreeOverlay(worktreePath, startPath string, depth int, dir
 				continue
 			}
 			visited[nxt.path] = struct{}{}
-			pg, ok := wtPages[nxt.path]
+			title, pageType, summary, ok := lookupNodeMeta(nxt.path)
 			if !ok {
 				continue
 			}
 			nodes = append(nodes, index.NeighborNode{
-				Path:      pg.Path,
-				Title:     pg.FM.Title,
-				PageType:  pg.FM.Type,
-				Summary:   pg.FM.Summary,
+				Path:      nxt.path,
+				Title:     title,
+				PageType:  pageType,
+				Summary:   summary,
 				Depth:     nxt.depth,
 				Direction: nxt.dir,
 			})
@@ -217,41 +321,6 @@ func neighborsWithWorktreeOverlay(worktreePath, startPath string, depth int, dir
 		nodes = []index.NeighborNode{}
 	}
 	return nodes, nil
-}
-
-func loadWorktreeWikiPages(worktreePath string) (map[string]*markdown.ParsedPage, error) {
-	pages := make(map[string]*markdown.ParsedPage)
-	wikiDir := filepath.Join(worktreePath, "wiki")
-	if _, err := os.Lstat(wikiDir); os.IsNotExist(err) {
-		return pages, nil
-	}
-	err := filepath.WalkDir(wikiDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.Type()&fs.ModeSymlink != 0 || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
-			return nil
-		}
-		rel, rerr := filepath.Rel(worktreePath, p)
-		if rerr != nil {
-			return rerr
-		}
-		slash := filepath.ToSlash(rel)
-		if markdown.IsGeneratedPath(slash) {
-			return nil
-		}
-		data, rerr := markdown.ReadRegularFile(p, slash)
-		if rerr != nil {
-			return nil
-		}
-		pg, perr := markdown.ParseWikiPage(slash, data)
-		if perr != nil {
-			return nil
-		}
-		pages[slash] = pg
-		return nil
-	})
-	return pages, err
 }
 
 func matchesTypeAndTags(pageType string, pageTags []string, wantType string, wantTags []string) bool {

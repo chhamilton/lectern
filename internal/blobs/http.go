@@ -15,17 +15,19 @@ func NewUploadHandler(store *Store) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, store.MaxBlobBytes)
 		defer func() { _ = r.Body.Close() }()
 
 		res, err := store.PutStream(r.Context(), r.Body, r.Header.Get("Content-Type"))
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
 			switch {
 			case errors.Is(err, ErrUnsupportedMIME):
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})
 			case errors.Is(err, ErrEmptyBlob):
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			case errors.Is(err, ErrBlobTooLarge):
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+			case errors.Is(err, ErrBlobTooLarge) || errors.As(err, &maxBytesErr):
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": ErrBlobTooLarge.Error()})
 			case errors.Is(err, ErrQuotaExceeded):
 				writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": err.Error()})
 			default:

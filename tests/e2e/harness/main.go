@@ -102,8 +102,18 @@ func runHarness() error {
 	if rawPath == "" {
 		return fmt.Errorf("missing raw_path in job payload: %s", rawJSON)
 	}
+	if _, leaked := jobInfo.Payload["raw_markdown"]; leaked {
+		return fmt.Errorf("M2-P0-1 violation: worktree_get_job leaked unframed raw_markdown")
+	}
 
-	// Read raw/ source and verify raw/ is 100% read-only to compiler tools.
+	// Verify worktree_read_file rejects raw/** (M2-P0-1), read_raw_source frames raw/, and raw/** is 100% read-only.
+	rawUnframedRes, rawUnframedErr := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "worktree_read_file",
+		Arguments: map[string]any{"path": rawPath},
+	})
+	if rawUnframedErr == nil && (rawUnframedRes == nil || !rawUnframedRes.IsError) {
+		return fmt.Errorf("M2-P0-1 violation: expected worktree_read_file on raw/ to be rejected")
+	}
 	if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_raw_source", Arguments: map[string]any{"path": rawPath}}); err != nil {
 		return err
 	}

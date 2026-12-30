@@ -3,15 +3,15 @@ package auth
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chhamilton/lectern/internal/markdown"
 )
 
 // JobTokenPrefix identifies ephemeral per-lease worker MCP tokens.
@@ -78,6 +78,7 @@ func (s *JobSession) RemainingToolCalls() int {
 
 // JobSessionStore manages active in-memory ephemeral worker MCP tokens.
 type JobSessionStore struct {
+	Now     func() time.Time
 	mu      sync.RWMutex
 	byHash  map[string]*JobSession
 	byJobID map[string]string // jobID -> tokenHash
@@ -86,9 +87,17 @@ type JobSessionStore struct {
 // NewJobSessionStore creates an empty in-memory ephemeral worker session store.
 func NewJobSessionStore() *JobSessionStore {
 	return &JobSessionStore{
+		Now:     time.Now,
 		byHash:  make(map[string]*JobSession),
 		byJobID: make(map[string]string),
 	}
+}
+
+func (s *JobSessionStore) now() time.Time {
+	if s != nil && s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 // Mint issues a fresh 256-bit lectern_job_* token for jobID, atomically revoking any prior token for jobID.
@@ -104,7 +113,7 @@ func (s *JobSessionStore) Mint(jobID, workerID, role, worktreePath string, deadl
 		return "", nil, fmt.Errorf("generate job token: %w", err)
 	}
 	token := JobTokenPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
-	hash := hashToken(token)
+	hash := markdown.SHA256Hex([]byte(token))
 	if maxToolCalls <= 0 {
 		maxToolCalls = DefaultMaxToolCalls
 	}
@@ -134,8 +143,8 @@ func (s *JobSessionStore) Verify(rawToken string) (*JobSession, error) {
 	if !strings.HasPrefix(rawToken, JobTokenPrefix) {
 		return nil, ErrUnauthorized
 	}
-	hash := hashToken(rawToken)
-	now := time.Now()
+	hash := markdown.SHA256Hex([]byte(rawToken))
+	now := s.now()
 
 	s.mu.RLock()
 	sess, ok := s.byHash[hash]
@@ -170,11 +179,6 @@ func (s *JobSessionStore) RevokeHash(hash string) {
 		}
 	}
 	s.mu.Unlock()
-}
-
-func hashToken(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
 }
 
 type jobSessCtxKey struct{}

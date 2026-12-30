@@ -443,4 +443,52 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 			t.Fatal("expected GenerateIndices to reject symlink")
 		}
 	}
+
+	// BootstrapRepo (commitIfEmpty=false and true), Reconcile (full / up_to_date / incremental / forceFull), CountPages, GetOutgoingLinks.
+	bootNoCommit := t.TempDir()
+	if _, err := BootstrapRepo(ctx, bootNoCommit, false); err != nil {
+		t.Fatalf("BootstrapRepo(false) failed: %v", err)
+	}
+	bootDir := t.TempDir()
+	gitRepo, err := BootstrapRepo(ctx, bootDir, true)
+	if err != nil {
+		t.Fatalf("BootstrapRepo(true) failed: %v", err)
+	}
+	// Calling BootstrapRepo a second time is idempotent.
+	if _, err := BootstrapRepo(ctx, bootDir, true); err != nil {
+		t.Fatalf("BootstrapRepo second call failed: %v", err)
+	}
+	bootDB, err := Open(ctx, filepath.Join(t.TempDir(), "boot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bootDB.Close()
+
+	mode, _, sha1, err := bootDB.Reconcile(ctx, nil, bootDir, false)
+	if err != nil || mode != ReconcileFull || sha1 == "" {
+		t.Fatalf("initial Reconcile = %s, %s, %v", mode, sha1, err)
+	}
+	if mode, _, _, err := bootDB.Reconcile(ctx, gitRepo, bootDir, false); err != nil || mode != ReconcileUpToDate {
+		t.Fatalf("up-to-date Reconcile = %s, %v", mode, err)
+	}
+
+	writeMD(t, bootDir, "wiki/concepts/c1.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{}, Status: "stub",
+		Summary: "Concept 1.", Tags: []string{"t"}, Title: "Concept 1", Type: "concept", Updated: "2026-12-30",
+	}, "# Concept 1\n\nLinks to [Missing](../concepts/c2.md).\n")
+	if _, err := gitRepo.CommitAll(ctx, bootDir, "add c1"); err != nil {
+		t.Fatal(err)
+	}
+	if mode, cnt, _, err := bootDB.Reconcile(ctx, gitRepo, bootDir, false); err != nil || mode != ReconcileIncremental || cnt != 1 {
+		t.Fatalf("incremental Reconcile = %s, cnt=%d, err=%v", mode, cnt, err)
+	}
+	if mode, _, _, err := bootDB.Reconcile(ctx, gitRepo, bootDir, true); err != nil || mode != ReconcileFull {
+		t.Fatalf("forceFull Reconcile = %s, %v", mode, err)
+	}
+	if total, err := bootDB.CountPages(ctx); err != nil || total != 1 {
+		t.Fatalf("CountPages = %d, %v", total, err)
+	}
+	if outEdges, err := bootDB.GetOutgoingLinks(ctx, "wiki/concepts/c1.md"); err != nil || len(outEdges) != 1 || outEdges[0].Resolved {
+		t.Fatalf("GetOutgoingLinks = %+v, %v", outEdges, err)
+	}
 }

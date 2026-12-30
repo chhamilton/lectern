@@ -3,15 +3,15 @@ package ingest
 import (
 	"context"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/server"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
@@ -28,12 +28,17 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 		t.Fatal("expected missing markdown path error")
 	}
 
-	ln1, _ := net.Listen("tcp", "127.0.0.1:0")
-	pubAddr := ln1.Addr().String()
-	_ = ln1.Close()
-	ln2, _ := net.Listen("tcp", "127.0.0.1:0")
-	wrkAddr := ln2.Addr().String()
-	_ = ln2.Close()
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatal(err)
+	}
+	pubAddr := pubLn.Addr().String()
+	wrkAddr := wrkLn.Addr().String()
 
 	inst, err := server.New(ctx, server.Config{
 		DataDir:             t.TempDir(),
@@ -44,27 +49,19 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 		AutoGenerateSelfTLS: true,
 	})
 	if err != nil {
+		_ = pubLn.Close()
+		_ = wrkLn.Close()
 		t.Fatal(err)
 	}
 	defer inst.Close()
 
 	srvCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- inst.Serve(srvCtx) }()
+	go func() { done <- inst.ServeListeners(srvCtx, pubLn, wrkLn) }()
 	defer func() {
 		cancel()
 		<-done
 	}()
-
-	for i := 0; i < 50; i++ {
-		if resp, err := http.Get("http://" + pubAddr + "/healthz"); err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 
 	pat, _, err := inst.StateDB.CreatePAT(ctx, state.CreatePATOpts{
 		Label:      "ingest-cli",
@@ -115,7 +112,7 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 		t.Fatalf("expected deduplicated blob & job on replay, got %+v", res2)
 	}
 
-	// Error & MIME helper branches: read-only PAT fails blob upload / wiki_submit_source; empty markdown rejected.
+	// Error & MIME helper branches: read-only PAT fails blob upload / wiki_submit_source; empty markdown rejected; symlink/missing blob rejected.
 	roPAT, _, _ := inst.StateDB.CreatePAT(ctx, state.CreatePATOpts{
 		Label: "ro", Scopes: []string{auth.ScopeRead}, TrustLevel: auth.TrustExternalUntrusted,
 	})
@@ -124,6 +121,14 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 	}
 	if _, err := Run(ctx, Options{ServerURL: "http://" + pubAddr, BearerToken: roPAT, MarkdownPath: mdPath, BlobPath: pdfPath}); err == nil {
 		t.Fatal("expected blob upload 403 failure")
+	}
+	if _, err := Run(ctx, Options{ServerURL: "http://" + pubAddr, BearerToken: pat, MarkdownPath: mdPath, BlobPath: filepath.Join(tmpDir, "missing.pdf")}); err == nil {
+		t.Fatal("expected missing blob error")
+	}
+	symBlob := filepath.Join(tmpDir, "sym.pdf")
+	_ = os.Symlink(pdfPath, symBlob)
+	if _, err := Run(ctx, Options{ServerURL: "http://" + pubAddr, BearerToken: pat, MarkdownPath: mdPath, BlobPath: symBlob}); err == nil {
+		t.Fatal("expected symlink blob rejection")
 	}
 	emptyMD := filepath.Join(tmpDir, "empty.md")
 	_ = os.WriteFile(emptyMD, []byte("   \n"), 0o644)
@@ -135,9 +140,24 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 		"a.pdf": "application/pdf", "a.md": "text/markdown", "a.txt": "text/plain",
 		"a.html": "text/html", "a.csv": "text/csv", "a.json": "application/json",
 		"a.epub": "application/epub+zip", "a.png": "image/png", "a.jpg": "image/jpeg", "a.webp": "image/webp",
+		"a.unknownbinext99": "application/octet-stream",
 	} {
 		if got := detectMimeFromExt(ext); got != want {
 			t.Fatalf("detectMimeFromExt(%s) = %q, want %q", ext, got, want)
 		}
+	}
+
+	// Direct unit tests for decodeCallToolOutput & extractToolErrorText fallback branches.
+	var decoded public.EnqueueOutput
+	if err := decodeCallToolOutput(&mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: `{"change_id":"c1","status":"queued"}`}},
+	}, &decoded); err != nil || decoded.ChangeID != "c1" {
+		t.Fatalf("decodeCallToolOutput text fallback = %+v, %v", decoded, err)
+	}
+	if err := decodeCallToolOutput(&mcp.CallToolResult{}, &decoded); err == nil {
+		t.Fatal("expected error on empty CallToolResult")
+	}
+	if msg := extractToolErrorText(&mcp.CallToolResult{}); msg != "tool call failed" {
+		t.Fatalf("extractToolErrorText empty = %q", msg)
 	}
 }

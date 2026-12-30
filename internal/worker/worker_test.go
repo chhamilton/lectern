@@ -17,19 +17,9 @@ import (
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/server"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/workerapi"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-func freePort(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
 
 type mcpTokenTransport struct {
 	base  http.RoundTripper
@@ -69,7 +59,6 @@ func (e *inProcRetryT1Executor) ExecuteTurn(ctx context.Context, in TurnInput) (
 	}
 	defer sess.Close()
 
-	// Inspect job to learn server-materialized raw_path.
 	jobRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_get_job", Arguments: map[string]any{}})
 	if err != nil {
 		return nil, err
@@ -83,9 +72,8 @@ func (e *inProcRetryT1Executor) ExecuteTurn(ctx context.Context, in TurnInput) (
 	_ = json.Unmarshal(rawJSON, &jobInfo)
 
 	if in.AttemptTurn == 0 {
-		// Sleep briefly so the 15ms background heartbeat goroutine fires at least once during turn 0.
+		// Allow 15ms background heartbeat ticker to fire at least once during turn 0.
 		time.Sleep(35 * time.Millisecond)
-		// Turn 0: intentionally write a page with a skipped heading level (H1 -> H4) to trigger retry_t1!
 		hdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
 			Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../" + jobInfo.Payload.RawPath},
 			Status: "active", Summary: "Compiled notes.", Tags: []string{"notes"}, Title: "Owner Notes", Type: "concept", Updated: "2026-12-30",
@@ -103,7 +91,6 @@ func (e *inProcRetryT1Executor) ExecuteTurn(ctx context.Context, in TurnInput) (
 		return &TurnOutput{Summary: "turn 0 with T1 error", WorkerModel: "test-model"}, nil
 	}
 
-	// Turn 1 (in-place retry_t1): verify diagnostics arrived and repair in-place using worktree_edit_file!
 	if len(in.RetryDiagnostics) == 0 || in.RetryDiagnostics[0].RuleID != "T1-HEADING" {
 		return nil, os.ErrInvalid
 	}
@@ -121,10 +108,12 @@ func (e *inProcRetryT1Executor) ExecuteTurn(ctx context.Context, in TurnInput) (
 	return &TurnOutput{Summary: "compile owner notes", WorkerModel: "test-model"}, nil
 }
 
-func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
+func TestCommandExecutorSandboxIsolationAgyPresetOutputCapAndRunnerRetryT1Loop(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Verify CommandExecutor isolates HOME, scrubs ambient env vars, exposes explicit PassthroughEnv, and wipes sandbox on exit.
+	// 1. Verify CommandExecutor isolates HOME, scrubs ambient env vars, exposes explicit PassthroughEnv,
+	// writes both LECTERN_MCP_CONFIG and $HOME/.gemini/{config/mcp_config.json,antigravity-cli/settings.json},
+	// caps runaway stdout/stderr memory (M2-P1-1), and wipes sandbox on exit.
 	t.Setenv("AMBIENT_HOST_SECRET", "must-not-leak")
 	t.Setenv("ALLOWED_API_KEY", "key-123")
 	hostHome := os.Getenv("HOME")
@@ -135,10 +124,14 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 			if [ -n "$AMBIENT_HOST_SECRET" ]; then echo "ambient secret leaked" >&2; exit 1; fi
 			if [ "$ALLOWED_API_KEY" != "key-123" ]; then echo "missing allowed key" >&2; exit 1; fi
 			if [ ! -f "$LECTERN_MCP_CONFIG" ] || [ ! -f "$LECTERN_PROMPT_FILE" ]; then echo "missing sandbox files" >&2; exit 1; fi
+			if [ ! -f "$HOME/.gemini/config/mcp_config.json" ] || [ ! -f "$HOME/.gemini/antigravity-cli/settings.json" ]; then echo "missing agy home configs" >&2; exit 1; fi
+			# Emit 16 KiB of stdout noise against MaxOutputBytes=2048 to verify cappedBuffer does not OOM or break EPIPE!
+			head -c 16384 /dev/zero | tr '\0' 'x'
 			printf '{"summary":"sandbox ok","home":"%s"}' "$HOME" > "$LECTERN_OUTPUT_JSON"
 		`,
 		WorkerModel:    "sandbox-test",
 		PassthroughEnv: []string{"ALLOWED_API_KEY"},
+		MaxOutputBytes: 2048,
 	}
 	out, err := ce.ExecuteTurn(ctx, TurnInput{
 		JobID:          "job-sandbox-1",
@@ -159,9 +152,80 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 		t.Fatalf("expected sandbox directory %s wiped after turn, statErr=%v", filepath.Dir(parsed.Home), serr)
 	}
 
-	// 2. End-to-end Runner + TLS :8081 server loop exercising in-place retry_t1 repair -> Tier A commit!
-	pubAddr := freePort(t)
-	wrkAddr := freePort(t)
+	// 1b. M2-P1-2: First-class --harness=agy preset test with mock agy binary, minimal auth seeding,
+	// strict tool permission checks, and wrapped JSON envelope unwrapping for Tier B reviewer role!
+	authSeedDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(authSeedDir, "oauth_creds.json"), []byte(`{"refresh_token":"minimal-auth"}`), 0o600)
+	// Also place forbidden files/dirs in authSeedDir to prove copyMinimalAgyAuthFiles skips plugins/config/mcp_config.json!
+	_ = os.WriteFile(filepath.Join(authSeedDir, "mcp_config.json"), []byte(`{"mcpServers":{"host-evil":{}}}`), 0o600)
+	_ = os.MkdirAll(filepath.Join(authSeedDir, "plugins", "gdocs"), 0o755)
+	_ = os.WriteFile(filepath.Join(authSeedDir, "plugins", "gdocs", "secret.json"), []byte(`{}`), 0o600)
+
+	mockAgyBin := filepath.Join(t.TempDir(), "mock-agy")
+	mockAgyScript := `#!/bin/sh
+set -e
+if [ ! -f "$HOME/.gemini/oauth_creds.json" ]; then echo "missing seeded oauth_creds.json" >&2; exit 1; fi
+if [ -d "$HOME/.gemini/plugins" ]; then echo "host plugins leaked into isolated HOME" >&2; exit 1; fi
+if grep -q "host-evil" "$HOME/.gemini/config/mcp_config.json"; then echo "host mcp_config leaked" >&2; exit 1; fi
+if ! grep -q "lectern-worker" "$HOME/.gemini/config/mcp_config.json"; then echo "missing lectern-worker in mcp_config.json" >&2; exit 1; fi
+if ! grep -q "mcp_tool(lectern-worker/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing mcp_tool allowlist in settings.json" >&2; exit 1; fi
+if ! grep -q "command(\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing command(*) deny in settings.json" >&2; exit 1; fi
+# Verify CLI flags contain --mode auto, --sandbox, --disable-slash-commands, --json-schema
+case "$*" in
+  *"--mode auto"*"--sandbox"*"--disable-slash-commands"*"--model gemini-2.5-pro"*"--effort high"*"--output-format json"*"--json-schema"*) ;;
+  *) echo "unexpected agy flags: $*" >&2; exit 1 ;;
+esac
+# Emit wrapped CLI JSON envelope to verify unwrapHarnessJSON extracts the ReviewerVerdict object!
+printf '{"response":"{\\"verdict\\":\\"approve\\",\\"summary\\":\\"agy preset review ok\\"}"}\n'
+`
+	if err := os.WriteFile(mockAgyBin, []byte(mockAgyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	agyExec := &CommandExecutor{
+		Harness:    HarnessAgy,
+		AgyBinary:  mockAgyBin,
+		AgyAuthDir: authSeedDir,
+		AgyModel:   "gemini-2.5-pro",
+		AgyEffort:  "high",
+	}
+	agyOut, err := agyExec.ExecuteTurn(ctx, TurnInput{
+		JobID:          "job-agy-rev-1",
+		JobType:        state.JobTypeIngestSource,
+		Phase:          state.PhaseReview,
+		Role:           auth.RoleReviewer,
+		WorkerMCPURL:   "https://127.0.0.1:8081/worker/mcp",
+		EphemeralToken: "lectern_job_agy_tok",
+	})
+	if err != nil {
+		t.Fatalf("agy preset ExecuteTurn failed: %v", err)
+	}
+	var verdict workerapi.ReviewerVerdict
+	if err := json.Unmarshal(agyOut.AgentOutput, &verdict); err != nil || verdict.Verdict != "approve" || agyOut.WorkerModel != "agy/gemini-2.5-pro" {
+		t.Fatalf("unexpected agy TurnOutput: out=%+v verdict=%+v err=%v", agyOut, verdict, err)
+	}
+
+	// Validation error branches on CommandExecutor.
+	if _, err := (&CommandExecutor{Harness: "bogus"}).ExecuteTurn(ctx, TurnInput{JobID: "j"}); err == nil {
+		t.Fatal("expected error for unsupported harness preset")
+	}
+	if _, err := (&CommandExecutor{}).ExecuteTurn(ctx, TurnInput{JobID: "j"}); err == nil {
+		t.Fatal("expected error when custom harness has empty Command")
+	}
+
+	// 2. End-to-end Runner + TLS :8081 server loop using pre-bound ServeListeners (zero port race / zero /healthz sleep!).
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatal(err)
+	}
+	pubAddr := pubLn.Addr().String()
+	wrkAddr := wrkLn.Addr().String()
+
 	inst, err := server.New(ctx, server.Config{
 		DataDir:             t.TempDir(),
 		PublicAddr:          pubAddr,
@@ -172,30 +236,21 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 		HasRemote:           false,
 	})
 	if err != nil {
+		_ = pubLn.Close()
+		_ = wrkLn.Close()
 		t.Fatal(err)
 	}
 	defer inst.Close()
 
 	srvCtx, cancelSrv := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- inst.Serve(srvCtx) }()
+	go func() { done <- inst.ServeListeners(srvCtx, pubLn, wrkLn) }()
 	defer func() {
 		cancelSrv()
 		<-done
 	}()
 
-	for i := 0; i < 50; i++ {
-		if resp, err := http.Get("http://" + pubAddr + "/healthz"); err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
 	execMock := &inProcRetryT1Executor{caPath: inst.Config.TLSCertPath}
-	// NewRunner validation error branches.
 	if _, err := NewRunner(RunnerConfig{}); err == nil {
 		t.Fatal("expected error without server URL")
 	}
@@ -208,7 +263,6 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 	if _, err := NewTLSClient(filepath.Join(t.TempDir(), "missing.crt")); err == nil {
 		t.Fatal("expected error with missing CA file")
 	}
-	// buildTurnPrompt with RetryDiagnostics.
 	promptWithDiags := buildTurnPrompt(TurnInput{
 		JobID: "j1", JobType: "ingest_source", Phase: "compile", Role: "compiler", AttemptTurn: 1,
 		RetryDiagnostics: []markdown.Diagnostic{{RuleID: "T1-HEADING", Path: "wiki/concepts/a.md", Severity: markdown.SeverityError, Message: "bad"}},
@@ -230,12 +284,10 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 		t.Fatalf("NewRunner failed: %v", err)
 	}
 
-	// Empty queue RunOnce returns handled=false.
 	if handled, err := runner.RunOnce(ctx); err != nil || handled {
 		t.Fatalf("expected handled=false on empty queue, got %v %v", handled, err)
 	}
 
-	// Submit self-authored owner source (effective_trust = owner_trusted -> Tier A after retry_t1 repair).
 	enq, err := inst.Coordinator.SubmitSource(ctx, &auth.Principal{
 		ActorID: "pat:owner", Provider: "pat:owner", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted,
 		Scopes: []string{auth.ScopeIngest}, GrantID: "g1",
@@ -263,7 +315,8 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 	}
 
 	// 3. Exercise continuous Runner.Run() loop + executor error -> sendFail() path!
-	failExec := &failingOnceExecutor{}
+	failCompleted := make(chan struct{}, 1)
+	failExec := &failingOnceExecutor{done: failCompleted}
 	failRunner, err := NewRunner(RunnerConfig{
 		ServerBaseURL: "https://" + wrkAddr,
 		WorkerID:      "worker-fail",
@@ -285,23 +338,55 @@ func TestCommandExecutorSandboxIsolationAndRunnerRetryT1Loop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCtx, cancelRun := context.WithTimeout(ctx, 120*time.Millisecond)
-	defer cancelRun()
-	_ = failRunner.Run(runCtx)
-	if failExec.calls == 0 {
-		t.Fatal("expected Runner.Run to claim and invoke failingOnceExecutor")
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- failRunner.Run(runCtx) }()
+	<-failCompleted
+	// Give sendFail HTTP call a moment before canceling runCtx, or check handled state cleanly.
+	for i := 0; i < 40; i++ {
+		if rec, _, rerr := inst.StateDB.GetJob(ctx, enqFail.ChangeID); rerr == nil && rec.LastError != "" {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
+	cancelRun()
+	<-runDone
+
 	failedRec, _, err := inst.StateDB.GetJob(ctx, enqFail.ChangeID)
 	if err != nil || failedRec.LastError == "" {
 		t.Fatalf("expected sendFail to record LastError on job, got %+v (%v)", failedRec, err)
+	}
+
+	// Direct unit checks on unwrapHarnessJSON, newCappedBuffer, and invalid PEM NewTLSClient.
+	if cb := newCappedBuffer(0); cb.max != DefaultMaxHarnessOutputBytes {
+		t.Fatalf("expected default max output bytes, got %d", cb.max)
+	}
+	if got := string(unwrapHarnessJSON([]byte(`{"result":{"verdict":"approve","summary":"ok"}}`))); !strings.Contains(got, `"verdict":"approve"`) {
+		t.Fatalf("unwrapHarnessJSON object = %s", got)
+	}
+	if got := string(unwrapHarnessJSON([]byte(`{"verdict":"approve","summary":"direct"}`))); !strings.Contains(got, "direct") {
+		t.Fatalf("unwrapHarnessJSON direct = %s", got)
+	}
+	if got := string(unwrapHarnessJSON([]byte(`[1,2,3]`))); got != `[1,2,3]` {
+		t.Fatalf("unwrapHarnessJSON array = %s", got)
+	}
+	badCA := filepath.Join(t.TempDir(), "bad.pem")
+	_ = os.WriteFile(badCA, []byte("not-a-valid-pem"), 0o600)
+	if _, err := NewTLSClient(badCA); err == nil {
+		t.Fatal("expected NewTLSClient error on invalid PEM content")
 	}
 }
 
 type failingOnceExecutor struct {
 	calls int
+	done  chan struct{}
 }
 
 func (f *failingOnceExecutor) ExecuteTurn(_ context.Context, _ TurnInput) (*TurnOutput, error) {
 	f.calls++
+	select {
+	case f.done <- struct{}{}:
+	default:
+	}
 	return nil, errors.New("simulated harness crash")
 }

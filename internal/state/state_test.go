@@ -2,15 +2,20 @@ package state
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
 )
 
-func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
+func TestStateDBPoolsPATsThrottlingExpiryAndJobsLifecycle(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "sub", "state.db")
 	db, err := Open(ctx, dbPath)
@@ -18,6 +23,10 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 	defer db.Close()
+
+	// Injectable deterministic clock (zero wall-clock time.Sleep!).
+	curTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	db.Now = func() time.Time { return curTime }
 
 	// Reader pool must reject writes (mode=ro, query_only=1).
 	if _, err := db.Reader.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('x', 'y')`); err == nil {
@@ -49,7 +58,7 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 		t.Fatal("expected invalid scope error")
 	}
 
-	// Mint owner PAT + expiring PAT, verify, list, revoke.
+	// Mint owner PAT with 1h TTL, verify 5-minute last_used_at write throttling, expiry, and revocation.
 	rawPAT, patRec, err := db.CreatePAT(ctx, CreatePATOpts{
 		Label:      "laptop-cli",
 		Scopes:     []string{auth.ScopeIngest, auth.ScopeRead, auth.ScopeIngest},
@@ -59,7 +68,6 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 	if err != nil || !strings.HasPrefix(rawPAT, PATPrefix) || len(patRec.Scopes) != 2 {
 		t.Fatalf("CreatePAT failed: %v %+v", err, patRec)
 	}
-	// Duplicate label fails.
 	if _, _, err := db.CreatePAT(ctx, CreatePATOpts{Label: "laptop-cli", TrustLevel: auth.TrustOwnerTrusted, Scopes: []string{auth.ScopeRead}}); err == nil {
 		t.Fatal("expected duplicate label error")
 	}
@@ -68,16 +76,48 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 	if err != nil || p.TrustLevel != auth.TrustOwnerTrusted || exp.IsZero() || !p.HasScope(auth.ScopeIngest) {
 		t.Fatalf("VerifyBearer = %+v, exp=%v, err=%v", p, exp, err)
 	}
+	pats0, _ := db.ListPATs(ctx)
+	firstUsed := pats0[0].LastUsedAt
+	if firstUsed == "" {
+		t.Fatal("expected initial last_used_at populated on first VerifyBearer")
+	}
+
+	// Advance clock by +2 minutes (< 5m PATLastUsedThrottle) -> VerifyBearer MUST NOT write to pat_tokens!
+	curTime = curTime.Add(2 * time.Minute)
+	if _, _, err := db.VerifyBearer(ctx, rawPAT); err != nil {
+		t.Fatalf("VerifyBearer +2m failed: %v", err)
+	}
+	pats2m, _ := db.ListPATs(ctx)
+	if pats2m[0].LastUsedAt != firstUsed {
+		t.Fatalf("expected last_used_at throttled (<5m), got %q != %q", pats2m[0].LastUsedAt, firstUsed)
+	}
+
+	// Advance clock by another +4 minutes (total +6m >= 5m) -> VerifyBearer updates last_used_at!
+	curTime = curTime.Add(4 * time.Minute)
+	if _, _, err := db.VerifyBearer(ctx, rawPAT); err != nil {
+		t.Fatalf("VerifyBearer +6m failed: %v", err)
+	}
+	pats6m, _ := db.ListPATs(ctx)
+	if pats6m[0].LastUsedAt == firstUsed {
+		t.Fatalf("expected last_used_at refreshed after >=5m, still %q", pats6m[0].LastUsedAt)
+	}
+
+	// Advance clock past 1h TTL (+60m) -> VerifyBearer MUST reject expired PAT with auth.ErrUnauthorized!
+	curTime = curTime.Add(60 * time.Minute)
+	if _, _, err := db.VerifyBearer(ctx, rawPAT); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on expired PAT, got %v", err)
+	}
+	// Rewind clock back into valid window to test explicit revocation as well.
+	curTime = curTime.Add(-55 * time.Minute)
+	if _, _, err := db.VerifyBearer(ctx, rawPAT); err != nil {
+		t.Fatalf("VerifyBearer after clock rewind failed: %v", err)
+	}
+
 	if _, _, err := db.VerifyBearer(ctx, "bad_prefix"); err == nil {
 		t.Fatal("expected bad prefix error")
 	}
 	if _, _, err := db.VerifyBearer(ctx, PATPrefix+"nonexistent"); err == nil {
 		t.Fatal("expected nonexistent token error")
-	}
-
-	pats, err := db.ListPATs(ctx)
-	if err != nil || len(pats) != 1 || pats[0].LastUsedAt == "" {
-		t.Fatalf("ListPATs = %+v, %v", pats, err)
 	}
 	if err := db.RevokePAT(ctx, "laptop-cli"); err != nil {
 		t.Fatalf("RevokePAT failed: %v", err)
@@ -85,8 +125,8 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 	if err := db.RevokePAT(ctx, "does-not-exist"); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
-	if _, _, err := db.VerifyBearer(ctx, rawPAT); err == nil {
-		t.Fatal("revoked PAT should fail verification")
+	if _, _, err := db.VerifyBearer(ctx, rawPAT); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("revoked PAT should fail verification, got %v", err)
 	}
 
 	// Scoped idempotency: same (submitted_by, provider, idempotency_key) deduplicates; different actor creates distinct job.
@@ -100,7 +140,7 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 		PayloadJSON:    `{"title":"One"}`,
 		TargetPaths:    []string{"raw/2026/12/one--11111111.md"},
 	})
-	if err != nil || dedup1 {
+	if err != nil || dedup1 || j1.Summary != "One" {
 		t.Fatalf("EnqueueJob 1 = %+v, dedup=%v, err=%v", j1, dedup1, err)
 	}
 	j1Dup, dedup2, err := db.EnqueueJob(ctx, EnqueueJobOpts{
@@ -128,28 +168,84 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 		PayloadJSON:    `{"summary":"Two"}`,
 		MaxAttempts:    2,
 	})
-	if err != nil || dedup3 || j2.ID == j1.ID {
+	if err != nil || dedup3 || j2.ID == j1.ID || j2.Summary != "Two" {
 		t.Fatalf("different actor should not collide on idempotency_key: %+v dedup=%v err=%v", j2, dedup3, err)
 	}
 
-	// Fast-path committed job is excluded from ListActivePendingJobs (idx_jobs_status).
-	fastJob, err := db.RecordFastPathCommittedJob(ctx, FastPathCommitOpts{
+	// Fast-path reservation, promotion, deletion, and committed job exclusion from ListActivePendingSummaries.
+	resFast, resDedup, err := db.ReserveFastPathJob(ctx, FastPathCommitOpts{
 		IdempotencyKey: "fast-1",
 		SubmittedBy:    "pat:a",
 		Provider:       "pat:a",
 		AuthMethod:     "pat",
 		TrustLevel:     auth.TrustOwnerTrusted,
-		PayloadJSON:    `{}`,
+		Summary:        "Fast patch",
+		PayloadJSON:    `{"reason":"Fast patch"}`,
+		TargetPaths:    []string{"wiki/entities/pg.md"},
+		BaseCommit:     "sha-0",
+	})
+	if err != nil || resDedup || resFast.Status != StatusReserving {
+		t.Fatalf("ReserveFastPathJob = %+v, dedup=%v, err=%v", resFast, resDedup, err)
+	}
+	// Duplicate ReserveFastPathJob returns existing reservation.
+	if dupRes, isDup, err := db.ReserveFastPathJob(ctx, FastPathCommitOpts{
+		IdempotencyKey: "fast-1", SubmittedBy: "pat:a", Provider: "pat:a",
+	}); err != nil || !isDup || dupRes.ID != resFast.ID {
+		t.Fatalf("expected duplicate ReserveFastPathJob, got %+v %v %v", dupRes, isDup, err)
+	}
+	// Finalize reserved row as committed.
+	fastJob, err := db.RecordFastPathCommittedJob(ctx, FastPathCommitOpts{
+		ID:             resFast.ID,
+		IdempotencyKey: "fast-1",
+		SubmittedBy:    "pat:a",
+		Provider:       "pat:a",
+		AuthMethod:     "pat",
+		TrustLevel:     auth.TrustOwnerTrusted,
+		Summary:        "Fast patch",
+		PayloadJSON:    `{"reason":"Fast patch"}`,
 		TargetPaths:    []string{"wiki/entities/pg.md"},
 		BaseCommit:     "sha-0",
 		ResultCommit:   "sha-1",
 	})
-	if err != nil || fastJob.Status != StatusCommitted {
+	if err != nil || fastJob.Status != StatusCommitted || fastJob.ID != resFast.ID {
 		t.Fatalf("RecordFastPathCommittedJob = %+v, %v", fastJob, err)
+	}
+
+	// Also test ReserveFastPathJob -> DeleteReservedJob and ReserveFastPathJob -> PromoteReservedJobToQueued + DeleteStaleReservations.
+	resDel, _, _ := db.ReserveFastPathJob(ctx, FastPathCommitOpts{
+		IdempotencyKey: "fast-del", SubmittedBy: "pat:a", Provider: "pat:a", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{}`,
+	})
+	if err := db.DeleteReservedJob(ctx, resDel.ID); err != nil {
+		t.Fatal(err)
+	}
+	resProm, _, _ := db.ReserveFastPathJob(ctx, FastPathCommitOpts{
+		IdempotencyKey: "fast-prom", SubmittedBy: "pat:a", Provider: "pat:a", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{"reason":"promoted"}`,
+	})
+	promJob, err := db.PromoteReservedJobToQueued(ctx, resProm.ID, EnqueueJobOpts{
+		JobType: JobTypePatchPage, SubmittedBy: "pat:a", PayloadJSON: `{"reason":"promoted"}`, TargetPaths: []string{"wiki/entities/pg.md"}, BaseCommit: "sha-1", EscalateTierB: true,
+	})
+	if err != nil || promJob.Status != StatusQueued || !promJob.EscalateTierB {
+		t.Fatalf("PromoteReservedJobToQueued = %+v, %v", promJob, err)
+	}
+	_, _ = db.Writer.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, promJob.ID)
+
+	resStale, _, _ := db.ReserveFastPathJob(ctx, FastPathCommitOpts{
+		IdempotencyKey: "fast-stale", SubmittedBy: "pat:a", Provider: "pat:a", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{}`,
+	})
+	if err := db.DeleteStaleReservations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.GetJob(ctx, resStale.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected stale reservation deleted, got %v", err)
+	}
+
+	summaries, err := db.ListActivePendingSummaries(ctx)
+	if err != nil || len(summaries) != 2 {
+		t.Fatalf("expected 2 active pending job summaries (excluding committed fastJob), got %+v (%v)", summaries, err)
 	}
 	pending, err := db.ListActivePendingJobs(ctx)
 	if err != nil || len(pending) != 2 {
-		t.Fatalf("expected 2 active pending jobs (excluding committed fastJob), got %d (%v)", len(pending), err)
+		t.Fatalf("expected 2 active pending jobs, got %d (%v)", len(pending), err)
 	}
 
 	// Claim enforces max_concurrent_mutators = 1!
@@ -162,34 +258,48 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 		t.Fatalf("expected nil claim while mutator slot busy, got %+v, %v", blocked, err)
 	}
 
-	// Heartbeat, T1 retry, UpdateJobBaseAndPayload, CommitReady, Committed.
+	// Heartbeat, T1 retry (including non-JSON detail fallback), UpdateJobBaseAndPayload, CommitReady, Committed.
 	if err := db.UpdateJobBaseAndPayload(ctx, j1.ID, "base-sha", `{"title":"OneUpdated"}`, []string{"wiki/sources/one.md"}); err != nil {
 		t.Fatal(err)
 	}
-	nextExp, cancel, err := db.HeartbeatJob(ctx, j1.ID, "w1", 30*time.Second, time.Now().Add(5*time.Minute))
+	nextExp, cancel, err := db.HeartbeatJob(ctx, j1.ID, "w1", 30*time.Second, curTime.Add(5*time.Minute))
 	if err != nil || cancel || nextExp.IsZero() {
 		t.Fatalf("HeartbeatJob = %v, cancel=%v, err=%v", nextExp, cancel, err)
 	}
 	if _, cancelWrong, err := db.HeartbeatJob(ctx, j1.ID, "wrong-worker", 30*time.Second, time.Time{}); err != nil || !cancelWrong {
 		t.Fatalf("expected cancel=true for wrong worker, got %v %v", cancelWrong, err)
 	}
-	retries, err := db.RecordT1Retry(ctx, j1.ID, "w1", `{"diags":1}`, time.Now().Add(time.Minute))
+	retries, err := db.RecordT1Retry(ctx, j1.ID, "w1", "non-json control \x07\x0b string", curTime.Add(time.Minute))
 	if err != nil || retries != 1 {
 		t.Fatalf("RecordT1Retry = %d, %v", retries, err)
 	}
-	if err := db.MarkJobCommitReady(ctx, j1.ID, "w1", "A", "", "temp push err"); err != nil {
+	if err := db.MarkJobCommitReady(ctx, j1.ID, "w1", "A", "notes", "temp push err \x07\x0b\"quote\""); err != nil {
 		t.Fatal(err)
+	}
+	holders, err := db.ListWorktreeHoldingJobIDs(ctx)
+	if err != nil || len(holders) == 0 {
+		t.Fatalf("ListWorktreeHoldingJobIDs = %+v, %v", holders, err)
 	}
 	crList, err := db.ListCommitReadyJobs(ctx)
 	if err != nil || len(crList) != 1 || crList[0].ID != j1.ID {
 		t.Fatalf("ListCommitReadyJobs = %+v, %v", crList, err)
 	}
-	if err := db.MarkJobCommitted(ctx, j1.ID, "server", "A", "commit-sha-99", []string{"wiki/sources/one.md"}); err != nil {
+	if err := db.MarkJobCommitted(ctx, j1.ID, "server", "A", "commit-sha-99", nil); err != nil {
 		t.Fatal(err)
 	}
+	// Verify every recorded job_event detail for j1 is strictly valid RFC 8259 JSON even with control characters!
+	_, j1Events, err := db.GetJob(ctx, j1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range j1Events {
+		if !json.Valid([]byte(ev.Detail)) {
+			t.Fatalf("invalid RFC 8259 JSON in job_events.detail for %s: %q", ev.EventType, ev.Detail)
+		}
+	}
 
-	// Now mutator slot is free -> claim j2, transition through rebase conflict -> review_queued -> review_leased -> expiry preserving review_queued!
-	claimed2, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: 10 * time.Millisecond})
+	// Claim j2 (MaxAttempts=2), exercise rebase conflict -> review_queued -> review_leased expiry (1/2) -> review_queued -> review_leased failure (2/2) -> awaiting_human (Tier C)!
+	claimed2, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: time.Minute})
 	if err != nil || claimed2 == nil || claimed2.ID != j2.ID {
 		t.Fatalf("ClaimNextJob j2 = %+v, %v", claimed2, err)
 	}
@@ -203,39 +313,55 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 	if err := db.MarkJobReviewQueued(ctx, j2.ID, "w1", "external_untrusted requires Tier B"); err != nil {
 		t.Fatal(err)
 	}
-	revClaim, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w-rev", Roles: []string{"review"}, LeaseDuration: 1 * time.Millisecond})
-	if err != nil || revClaim == nil || revClaim.Status != StatusReviewLeased {
-		t.Fatalf("expected review_leased claim, got %+v (%v)", revClaim, err)
+
+	// Review attempt 1 of 2: lease for 10s, advance injected clock by 15s (zero time.Sleep!), reap -> returns to review_queued.
+	revClaim1, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w-rev", Roles: []string{"review"}, LeaseDuration: 10 * time.Second})
+	if err != nil || revClaim1 == nil || revClaim1.Status != StatusReviewLeased || revClaim1.ReviewAttempts != 1 {
+		t.Fatalf("expected review_leased attempt 1, got %+v (%v)", revClaim1, err)
 	}
-	time.Sleep(5 * time.Millisecond)
-	expired, err := db.ListExpiredLeases(ctx, time.Now().UTC())
+	curTime = curTime.Add(15 * time.Second)
+	expired, err := db.ListExpiredLeases(ctx, curTime)
 	if err != nil || len(expired) != 1 || expired[0].ID != j2.ID {
 		t.Fatalf("ListExpiredLeases = %+v, %v", expired, err)
 	}
-	// Phase-aware expiry on review_leased requeues to review_queued (preserving worktree!).
 	newSt, ph, err := db.FailOrRequeueLease(ctx, j2.ID, "reaper", "lease expired", true)
 	if err != nil || newSt != StatusReviewQueued || ph != PhaseReview {
-		t.Fatalf("FailOrRequeueLease review = %s, %s, %v", newSt, ph, err)
+		t.Fatalf("FailOrRequeueLease review attempt 1 = %s, %s, %v", newSt, ph, err)
+	}
+
+	// Review attempt 2 of 2 (== MaxAttempts): failure exhausts review_attempts and escalates to awaiting_human (Tier C)!
+	revClaim2, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w-rev", Roles: []string{"review"}, LeaseDuration: 10 * time.Second})
+	if err != nil || revClaim2 == nil || revClaim2.ReviewAttempts != 2 {
+		t.Fatalf("expected review_leased attempt 2, got %+v (%v)", revClaim2, err)
+	}
+	newSt2, ph2, err := db.FailOrRequeueLease(ctx, j2.ID, "w-rev", "reviewer timeout\x07\x0b", true)
+	if err != nil || newSt2 != StatusAwaitingHuman || ph2 != PhaseReview {
+		t.Fatalf("expected review exhaustion -> awaiting_human, got %s, %s, %v", newSt2, ph2, err)
+	}
+	gotJ2, events2, err := db.GetJob(ctx, j2.ID)
+	if err != nil || gotJ2.Status != StatusAwaitingHuman || gotJ2.ReviewTier != "C" || gotJ2.PRBranch != "review/"+j2.ID {
+		t.Fatalf("GetJob(j2) after review exhaustion = %+v, err=%v", gotJ2, err)
+	}
+	for _, ev := range events2 {
+		if !json.Valid([]byte(ev.Detail)) {
+			t.Fatalf("invalid JSON in j2 event detail: %q", ev.Detail)
+		}
 	}
 	if err := db.MarkJobAwaitingHuman(ctx, j2.ID, "w-rev", "review/"+j2.ID, "https://github.com/example/pr/1", 1, "escalated"); err != nil {
 		t.Fatal(err)
 	}
-	gotJ2, events, err := db.GetJob(ctx, j2.ID)
-	if err != nil || gotJ2.Status != StatusAwaitingHuman || gotJ2.PRNumber != 1 || len(events) < 4 {
-		t.Fatalf("GetJob(j2) = %+v, events=%d, err=%v", gotJ2, len(events), err)
-	}
 
-	// RecordCommitReadyFastPathJob + FailOrRequeueLease compile retry & exhaustion + review exhaustion.
+	// RecordCommitReadyFastPathJob + FailOrRequeueLease compile retry & exhaustion.
 	crFast, err := db.RecordCommitReadyFastPathJob(ctx, FastPathCommitOpts{
 		IdempotencyKey: "cr-fast-1",
 		SubmittedBy:    "pat:a",
 		Provider:       "pat:a",
 		AuthMethod:     "pat",
 		TrustLevel:     auth.TrustOwnerTrusted,
-		PayloadJSON:    `{}`,
+		PayloadJSON:    `{"reason":"push deferred"}`,
 		TargetPaths:    []string{"wiki/concepts/x.md"},
 		BaseCommit:     "b0",
-	}, "push timeout")
+	}, "push timeout\x0b")
 	if err != nil || crFast.Status != StatusCommitReady {
 		t.Fatalf("RecordCommitReadyFastPathJob = %+v, %v", crFast, err)
 	}
@@ -250,21 +376,134 @@ func TestStateDBPoolsPATsAndJobsLifecycle(t *testing.T) {
 	if _, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}}); err != nil {
 		t.Fatal(err)
 	}
-	// Attempt 1 < MaxAttempts(2) -> requeues to 'queued'.
 	if st, ph, err := db.FailOrRequeueLease(ctx, j3.ID, "w1", "crash 1", true); err != nil || st != StatusQueued || ph != PhaseCompile {
 		t.Fatalf("compile fail 1 = %s, %s, %v", st, ph, err)
 	}
 	if _, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}}); err != nil {
 		t.Fatal(err)
 	}
-	// Attempt 2 == MaxAttempts(2) -> transitions to 'failed'.
 	if st, _, err := db.FailOrRequeueLease(ctx, j3.ID, "w1", "crash 2", true); err != nil || st != StatusFailed {
 		t.Fatalf("compile fail 2 = %s, %v", st, err)
 	}
 	if _, _, err := db.FailOrRequeueLease(ctx, "missing-job", "w1", "err", true); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
+
+	// Additional edge branches: unreserved fast-path INSERT, MarkJobCommitted with targetPaths,
+	// empty LookupIdempotentJob/ReserveFastPathJob/DeleteReservedJob, HeartbeatJob past capDeadline,
+	// nil clock fallback, marshalDetail(nil), and RFC3339 (no-nano) parseTimestamp.
+	db.Now = nil
+	directFast, err := db.RecordFastPathCommittedJob(ctx, FastPathCommitOpts{
+		SubmittedBy: "pat:a", Provider: "pat:a", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted,
+		PayloadJSON: `{"reason":"direct"}`, TargetPaths: []string{"wiki/concepts/d.md"}, BaseCommit: "b0", ResultCommit: "b1",
+	})
+	if err != nil || directFast.Status != StatusCommitted {
+		t.Fatalf("direct RecordFastPathCommittedJob = %+v, %v", directFast, err)
+	}
+	if err := db.MarkJobCommitted(ctx, directFast.ID, "server", "A", "b2", []string{"wiki/concepts/d.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if look, err := db.LookupIdempotentJob(ctx, "pat:a", "pat:a", "   "); err != nil || look != nil {
+		t.Fatalf("expected nil on empty idempotency key, got %+v %v", look, err)
+	}
+	if res, dup, err := db.ReserveFastPathJob(ctx, FastPathCommitOpts{}); err != nil || dup || res != nil {
+		t.Fatalf("expected nil on empty ReserveFastPathJob key, got %+v %v %v", res, dup, err)
+	}
+	if err := db.DeleteReservedJob(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	jHB, _, _ := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeIngestSource, SubmittedBy: "pat:a", Provider: "pat:a", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{}`,
+	})
+	_, _ = db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w-hb", Roles: []string{"compile"}})
+	if _, cancelCap, err := db.HeartbeatJob(ctx, jHB.ID, "w-hb", time.Minute, time.Now().UTC().Add(-time.Second)); err != nil || !cancelCap {
+		t.Fatalf("expected cancel=true when capDeadline is in the past, got %v %v", cancelCap, err)
+	}
+	if _, _, err := db.HeartbeatJob(ctx, "missing-hb", "w-hb", time.Minute, time.Time{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing HeartbeatJob, got %v", err)
+	}
+	if marshalDetail(nil) != "{}" {
+		t.Fatal("expected {} for empty detail map")
+	}
+	if ts, err := parseTimestamp("2026-12-30T12:00:00Z"); err != nil || ts.IsZero() {
+		t.Fatalf("parseTimestamp RFC3339 = %v, %v", ts, err)
+	}
+
 	if _, err := Open(ctx, t.TempDir()); err == nil {
 		t.Fatal("expected Open error when path is a directory")
+	}
+}
+
+func TestStateDBSummaryColumnMigrationAndParallelClaimConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Pre-create a legacy jobs table WITHOUT the `summary` column, then call state.Open to verify PostMigrate adds it!
+	migPath := filepath.Join(t.TempDir(), "legacy.db")
+	db0, err := Open(ctx, migPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db0.Writer.ExecContext(ctx, `DROP TABLE jobs; CREATE TABLE jobs (
+		id TEXT PRIMARY KEY, idempotency_key TEXT, batch_id TEXT, job_type TEXT NOT NULL,
+		phase TEXT NOT NULL DEFAULT 'compile', status TEXT NOT NULL,
+		submitted_by TEXT NOT NULL, provider TEXT NOT NULL, auth_method TEXT NOT NULL, trust_level TEXT NOT NULL,
+		payload_json TEXT NOT NULL, target_paths TEXT NOT NULL DEFAULT '[]',
+		base_commit TEXT, result_commit TEXT, review_tier TEXT, escalate_tier_b INTEGER NOT NULL DEFAULT 0,
+		review_notes TEXT, pr_number INTEGER, pr_branch TEXT, pr_url TEXT,
+		pr_revision_count INTEGER NOT NULL DEFAULT 0, last_pr_review_id INTEGER NOT NULL DEFAULT 0, last_pr_comment_id INTEGER NOT NULL DEFAULT 0,
+		t1_retries INTEGER NOT NULL DEFAULT 0, review_attempts INTEGER NOT NULL DEFAULT 0,
+		attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+		lease_owner TEXT, lease_expires TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+	);`)
+	_ = db0.Close()
+
+	db, err := Open(ctx, migPath)
+	if err != nil {
+		t.Fatalf("Open with legacy jobs schema migration failed: %v", err)
+	}
+	defer db.Close()
+
+	// Enqueue 5 compile jobs concurrently, then race 12 goroutines calling ClaimNextJob with MaxConcurrentMutators=1!
+	for i := 0; i < 5; i++ {
+		if _, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+			JobType:     JobTypeIngestSource,
+			SubmittedBy: "pat:race",
+			Provider:    "pat:race",
+			AuthMethod:  "pat",
+			TrustLevel:  auth.TrustOwnerTrusted,
+			Summary:     fmt.Sprintf("Race Job %d", i),
+			PayloadJSON: `{}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var winners atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rec, cerr := db.ClaimNextJob(ctx, ClaimOpts{
+				WorkerID:              fmt.Sprintf("w-%d", idx),
+				Roles:                 []string{"compile"},
+				MaxConcurrentMutators: 1,
+			})
+			if cerr != nil {
+				t.Errorf("ClaimNextJob goroutine %d err: %v", idx, cerr)
+				return
+			}
+			if rec != nil {
+				winners.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := winners.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 mutator claim winner under parallel race, got %d", got)
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/schema"
@@ -108,42 +107,7 @@ func cmdInit(args []string, stdout io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
-	policy := schema.DefaultPolicy()
-	dirs := []string{
-		"schema",
-		"raw",
-		"wiki/indices",
-		"wiki/logs",
-	}
-	for _, d := range policy.ApprovedWikiDirs {
-		dirs = append(dirs, filepath.Join("wiki", d))
-	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(filepath.Join(*repoPath, d), 0o755); err != nil {
-			return fmt.Errorf("create %s: %w", d, err)
-		}
-	}
-
-	writeIfAbsent := func(rel string, content []byte) error {
-		abs := filepath.Join(*repoPath, rel)
-		if _, err := os.Stat(abs); err == nil {
-			return nil
-		}
-		return os.WriteFile(abs, content, 0o644)
-	}
-	if err := writeIfAbsent("schema/SCHEMA.md", schema.DefaultSchemaMarkdown()); err != nil {
-		return err
-	}
-	if err := writeIfAbsent("schema/policy.yaml", schema.DefaultPolicyYAML()); err != nil {
-		return err
-	}
-	if _, err := index.GenerateIndices(*repoPath); err != nil {
-		return err
-	}
-
-	repo := gitops.NewRepo(*repoPath)
-	if err := repo.InitRepo(context.Background()); err != nil {
+	if _, err := index.BootstrapRepo(context.Background(), *repoPath, false); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "initialized lectern repository at %s\n", *repoPath)
@@ -206,42 +170,24 @@ func cmdReindex(args []string, stdout io.Writer) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	repo := gitops.NewRepo(*repoPath)
-	headSHA, _ := repo.HeadSHA(ctx)
-
 	if *genIndices {
 		if _, err := index.GenerateIndices(*repoPath); err != nil {
 			return err
 		}
 	}
 
-	indexedSHA, err := db.GetIndexedCommitSHA(ctx)
+	mode, count, headSHA, err := db.Reconcile(ctx, nil, *repoPath, *full)
 	if err != nil {
 		return err
 	}
-	if !*full && indexedSHA != "" && headSHA != "" && indexedSHA == headSHA {
+	switch mode {
+	case index.ReconcileUpToDate:
 		_, _ = fmt.Fprintf(stdout, "index already up to date at %s\n", headSHA)
-		return nil
+	case index.ReconcileIncremental:
+		_, _ = fmt.Fprintf(stdout, "incrementally indexed %d changes -> %s\n", count, headSHA)
+	default:
+		_, _ = fmt.Fprintf(stdout, "rebuilt full index at %s\n", headSHA)
 	}
-	if !*full && indexedSHA != "" && headSHA != "" && repo.IsAncestor(ctx, indexedSHA, headSHA) {
-		diffEntries, derr := repo.DiffNameStatus(ctx, indexedSHA, headSHA)
-		if derr == nil {
-			changes := make([]index.FileChange, len(diffEntries))
-			for i, e := range diffEntries {
-				changes[i] = index.FileChange{Status: e.Status, Path: e.Path}
-			}
-			if err := db.ApplyIncremental(ctx, *repoPath, headSHA, changes); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintf(stdout, "incrementally indexed %d changes -> %s\n", len(changes), headSHA)
-			return nil
-		}
-	}
-
-	if err := db.RebuildFull(ctx, *repoPath, headSHA); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(stdout, "rebuilt full index at %s\n", headSHA)
 	return nil
 }
 

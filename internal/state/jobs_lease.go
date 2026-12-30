@@ -1,0 +1,477 @@
+package state
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+)
+
+// ClaimOpts configures work-conserving phase-aware job leasing.
+type ClaimOpts struct {
+	WorkerID               string
+	Roles                  []string // e.g. ["compile", "review"] or ["compiler", "reviewer"]
+	LeaseDuration          time.Duration
+	MaxConcurrentMutators  int // defaults to 1
+	MaxConcurrentReviewers int // defaults to 2
+}
+
+// ClaimNextJob atomically leases the next eligible job while enforcing max_concurrent_mutators (default 1)
+// and max_concurrent_reviewers (default 2). Returns nil, nil when no eligible job can be leased.
+func (db *DB) ClaimNextJob(ctx context.Context, opts ClaimOpts) (*JobRecord, error) {
+	maxMut := opts.MaxConcurrentMutators
+	if maxMut <= 0 {
+		maxMut = 1
+	}
+	maxRev := opts.MaxConcurrentReviewers
+	if maxRev <= 0 {
+		maxRev = 2
+	}
+	leaseDur := opts.LeaseDuration
+	if leaseDur <= 0 {
+		leaseDur = 90 * time.Second
+	}
+	wantCompile := len(opts.Roles) == 0 || slices.Contains(opts.Roles, "compile") || slices.Contains(opts.Roles, "compiler")
+	wantReview := slices.Contains(opts.Roles, "review") || slices.Contains(opts.Roles, "reviewer")
+
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	expStr := now.Add(leaseDur).Format(time.RFC3339Nano)
+
+	// Prefer draining review_queued first (work-conserving; finishes already-compiled jobs).
+	if wantReview {
+		var activeReviewers int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'review_leased'`).Scan(&activeReviewers); err != nil {
+			return nil, err
+		}
+		if activeReviewers < maxRev {
+			var revID string
+			qerr := tx.QueryRowContext(ctx, `
+				SELECT id FROM jobs WHERE status = 'review_queued' ORDER BY created_at ASC LIMIT 1
+			`).Scan(&revID)
+			if qerr == nil {
+				_, err = tx.ExecContext(ctx, `
+					UPDATE jobs
+					SET status = 'review_leased', phase = 'review',
+					    review_attempts = review_attempts + 1,
+					    lease_owner = ?, lease_expires = ?, updated_at = ?
+					WHERE id = ?
+				`, opts.WorkerID, expStr, nowStr, revID)
+				if err != nil {
+					return nil, err
+				}
+				if err := insertEventTx(ctx, tx, revID, "review_leased", opts.WorkerID, "{}", nowStr); err != nil {
+					return nil, err
+				}
+				rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, revID))
+				if err != nil {
+					return nil, err
+				}
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return rec, nil
+			}
+			if !errors.Is(qerr, sql.ErrNoRows) {
+				return nil, qerr
+			}
+		}
+	}
+
+	if wantCompile {
+		var activeMutators int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'leased'`).Scan(&activeMutators); err != nil {
+			return nil, err
+		}
+		if activeMutators < maxMut {
+			var compID string
+			qerr := tx.QueryRowContext(ctx, `
+				SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1
+			`).Scan(&compID)
+			if qerr == nil {
+				_, err = tx.ExecContext(ctx, `
+					UPDATE jobs
+					SET status = 'leased', phase = 'compile',
+					    attempts = attempts + 1,
+					    lease_owner = ?, lease_expires = ?, updated_at = ?
+					WHERE id = ?
+				`, opts.WorkerID, expStr, nowStr, compID)
+				if err != nil {
+					return nil, err
+				}
+				if err := insertEventTx(ctx, tx, compID, "leased", opts.WorkerID, "{}", nowStr); err != nil {
+					return nil, err
+				}
+				rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, compID))
+				if err != nil {
+					return nil, err
+				}
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return rec, nil
+			}
+			if !errors.Is(qerr, sql.ErrNoRows) {
+				return nil, qerr
+			}
+		}
+	}
+
+	return nil, nil
+}
+
+// UpdateJobBaseAndPayload updates base_commit, payload_json, and target_paths on an active job.
+func (db *DB) UpdateJobBaseAndPayload(ctx context.Context, jobID, baseCommit, payloadJSON string, targetPaths []string) error {
+	if targetPaths == nil {
+		targetPaths = []string{}
+	}
+	targetsJSON, _ := json.Marshal(targetPaths)
+	summary := resolveSummary("", payloadJSON)
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	_, err := db.Writer.ExecContext(ctx, `
+		UPDATE jobs
+		SET base_commit = ?, payload_json = ?, target_paths = ?,
+		    summary = CASE WHEN ? != '' THEN ? ELSE summary END,
+		    updated_at = ?
+		WHERE id = ?
+	`, baseCommit, payloadJSON, string(targetsJSON), summary, summary, now, jobID)
+	return err
+}
+
+// HeartbeatJob extends lease_expires on an actively leased job owned by workerID.
+func (db *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, extend time.Duration, capDeadline time.Time) (time.Time, bool, error) {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, jobID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, true, ErrNotFound
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if (rec.Status != StatusLeased && rec.Status != StatusReviewLeased) || rec.LeaseOwner != workerID {
+		return time.Time{}, true, nil
+	}
+
+	now := db.nowUTC()
+	next := now.Add(extend)
+	if !capDeadline.IsZero() && next.After(capDeadline) {
+		next = capDeadline
+	}
+	if !now.Before(next) {
+		return next, true, nil
+	}
+	nextStr := next.Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?`, nextStr, now.Format(time.RFC3339Nano), jobID)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, false, err
+	}
+	return next, false, nil
+}
+
+// RecordT1Retry increments t1_retries on an active compile lease, preserving status='leased'.
+func (db *DB) RecordT1Retry(ctx context.Context, jobID, workerID, detailJSON string, nextExpires time.Time) (int, error) {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	expStr := nextExpires.UTC().Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET t1_retries = t1_retries + 1, lease_expires = ?, last_error = ?, updated_at = ?
+		WHERE id = ? AND status = 'leased' AND lease_owner = ?
+	`, expStr, "tier 1 validation diagnostics pending repair", now, jobID, workerID)
+	if err != nil {
+		return 0, err
+	}
+	var retries int
+	if err := tx.QueryRowContext(ctx, `SELECT t1_retries FROM jobs WHERE id = ?`, jobID).Scan(&retries); err != nil {
+		return 0, err
+	}
+	if !json.Valid([]byte(detailJSON)) {
+		detailJSON = marshalDetail(map[string]any{"raw": detailJSON})
+	}
+	if err := insertEventTx(ctx, tx, jobID, "retry_t1", workerID, detailJSON, now); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return retries, nil
+}
+
+// MarkJobCommitReady transitions a validated job to phase='commit_ready', status='commit_ready'.
+func (db *DB) MarkJobCommitReady(ctx context.Context, jobID, actor, reviewTier, reviewNotes, lastErr string) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	var notesNull, errNull sql.NullString
+	if reviewNotes != "" {
+		notesNull = sql.NullString{String: reviewNotes, Valid: true}
+	}
+	if lastErr != "" {
+		errNull = sql.NullString{String: lastErr, Valid: true}
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET phase = 'commit_ready', status = 'commit_ready', review_tier = ?,
+		    review_notes = COALESCE(?, review_notes),
+		    lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`, reviewTier, notesNull, errNull, now, jobID)
+	if err != nil {
+		return err
+	}
+	detail := map[string]any{"review_tier": reviewTier}
+	if lastErr != "" {
+		detail["error"] = lastErr
+	}
+	if err := insertEventTx(ctx, tx, jobID, "commit_ready", actor, marshalDetail(detail), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkJobCommitted records final commit completion on main.
+func (db *DB) MarkJobCommitted(ctx context.Context, jobID, actor, reviewTier, resultCommit string, targetPaths []string) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	if len(targetPaths) > 0 {
+		tJSON, _ := json.Marshal(targetPaths)
+		_, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET phase = 'commit_ready', status = 'committed', review_tier = ?, result_commit = ?,
+			    target_paths = ?, lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+			WHERE id = ?
+		`, reviewTier, resultCommit, string(tJSON), now, jobID)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET phase = 'commit_ready', status = 'committed', review_tier = ?, result_commit = ?,
+			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+			WHERE id = ?
+		`, reviewTier, resultCommit, now, jobID)
+	}
+	if err != nil {
+		return err
+	}
+	if err := insertEventTx(ctx, tx, jobID, "committed", actor, marshalDetail(map[string]any{
+		"result_commit": resultCommit,
+		"review_tier":   reviewTier,
+	}), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkJobReviewQueued transitions a compiled worktree to Tier B review_queued without touching the worktree.
+func (db *DB) MarkJobReviewQueued(ctx context.Context, jobID, actor, reason string) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET phase = 'review', status = 'review_queued', review_tier = 'B',
+		    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+		WHERE id = ?
+	`, now, jobID)
+	if err != nil {
+		return err
+	}
+	if err := insertEventTx(ctx, tx, jobID, "review_queued", actor, marshalDetail(map[string]any{"reason": reason}), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkJobAwaitingHuman transitions a job to Tier C awaiting_human.
+func (db *DB) MarkJobAwaitingHuman(ctx context.Context, jobID, actor, prBranch, prURL string, prNumber int, reason string) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	var prNumNull sql.NullInt64
+	if prNumber > 0 {
+		prNumNull = sql.NullInt64{Int64: int64(prNumber), Valid: true}
+	}
+	var branchNull, urlNull sql.NullString
+	if prBranch != "" {
+		branchNull = sql.NullString{String: prBranch, Valid: true}
+	}
+	if prURL != "" {
+		urlNull = sql.NullString{String: prURL, Valid: true}
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'awaiting_human', review_tier = 'C',
+		    pr_number = COALESCE(?, pr_number),
+		    pr_branch = COALESCE(?, pr_branch),
+		    pr_url = COALESCE(?, pr_url),
+		    review_notes = ?, lease_owner = NULL, lease_expires = NULL, updated_at = ?
+		WHERE id = ?
+	`, prNumNull, branchNull, urlNull, reason, now, jobID)
+	if err != nil {
+		return err
+	}
+	if err := insertEventTx(ctx, tx, jobID, "awaiting_human", actor, marshalDetail(map[string]any{"reason": reason}), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RequeueJobAfterRebaseConflict advances jobs.base_commit to newBaseCommit and resets the job
+// to phase='compile', status='queued', escalate_tier_b=1 to avoid stale-ancestor loops.
+func (db *DB) RequeueJobAfterRebaseConflict(ctx context.Context, jobID, newBaseCommit, reason string) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET phase = 'compile', status = 'queued', base_commit = ?,
+		    escalate_tier_b = 1, t1_retries = 0,
+		    lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`, newBaseCommit, reason, now, jobID)
+	if err != nil {
+		return err
+	}
+	if err := insertEventTx(ctx, tx, jobID, "rebase_conflict_requeued", "server", marshalDetail(map[string]any{"new_base_commit": newBaseCommit}), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FailOrRequeueLease performs phase-aware failure/lease-expiry transitions:
+//   - compile ('leased'): requeues to 'queued' while attempts < max_attempts (else 'failed')
+//   - review ('review_leased'): requeues to 'review_queued' preserving worktree while review_attempts < max_attempts (else 'awaiting_human' Tier C)
+func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg string, retryable bool) (newStatus, phase string, err error) {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, jobID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+
+	now := db.nowUTC().Format(time.RFC3339Nano)
+	phase = rec.Phase
+
+	if rec.Phase == PhaseReview || rec.Status == StatusReviewLeased {
+		if retryable && rec.ReviewAttempts < rec.MaxAttempts {
+			newStatus = StatusReviewQueued
+		} else {
+			newStatus = StatusAwaitingHuman
+		}
+		tier := rec.ReviewTier
+		var prBranch sql.NullString
+		if newStatus == StatusAwaitingHuman {
+			tier = "C"
+			prBranch = sql.NullString{String: "review/" + jobID, Valid: true}
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, review_tier = ?, pr_branch = COALESCE(?, pr_branch),
+			    lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
+			WHERE id = ?
+		`, newStatus, tier, prBranch, errMsg, now, jobID)
+	} else {
+		if retryable && rec.Attempts < rec.MaxAttempts {
+			newStatus = StatusQueued
+		} else {
+			newStatus = StatusFailed
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, t1_retries = 0, lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
+			WHERE id = ?
+		`, newStatus, errMsg, now, jobID)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := insertEventTx(ctx, tx, jobID, "lease_"+newStatus, actor, marshalDetail(map[string]any{"error": errMsg}), now); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return newStatus, phase, nil
+}
+
+// ListInFlightLeases returns all currently active 'leased' and 'review_leased' jobs regardless of lease_expires
+// (used during server startup recovery when in-memory ephemeral tokens have been wiped).
+func (db *DB) ListInFlightLeases(ctx context.Context) ([]JobRecord, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT `+jobSelectCols+`
+		FROM jobs
+		WHERE status IN ('leased', 'review_leased')
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanJobRows(rows)
+}
+
+// ListExpiredLeases finds active 'leased' and 'review_leased' jobs whose lease_expires <= now.
+func (db *DB) ListExpiredLeases(ctx context.Context, now time.Time) ([]JobRecord, error) {
+	all, err := db.ListInFlightLeases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var expired []JobRecord
+	for _, j := range all {
+		if j.LeaseExpires == "" {
+			continue
+		}
+		if exp, perr := parseTimestamp(j.LeaseExpires); perr == nil && !now.Before(exp) {
+			expired = append(expired, j)
+		}
+	}
+	return expired, nil
+}

@@ -5,12 +5,12 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
+	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/chhamilton/lectern/internal/sqliteutil"
 )
 
 const stateSchemaDDL = `
@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     provider           TEXT NOT NULL,
     auth_method        TEXT NOT NULL,
     trust_level        TEXT NOT NULL,
+    summary            TEXT NOT NULL DEFAULT '',
     payload_json       TEXT NOT NULL,
     target_paths       TEXT NOT NULL DEFAULT '[]',
     base_commit        TEXT,
@@ -167,76 +168,73 @@ type DB struct {
 	Path   string
 	Writer *sql.DB
 	Reader *sql.DB
+	Now    func() time.Time
 }
 
 // Open performs writer-first bootstrap on state.db before opening the mode=ro reader pool.
 func Open(ctx context.Context, dbPath string) (*DB, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create state db dir: %w", err)
-	}
-	absPath, err := filepath.Abs(dbPath)
+	absPath, writer, reader, err := sqliteutil.OpenPools(ctx, sqliteutil.PoolOpts{
+		Path:          dbPath,
+		Synchronous:   "FULL",
+		ReaderMaxOpen: 4,
+		ReaderMaxIdle: 2,
+		SchemaDDL:     stateSchemaDDL,
+		SchemaVersion: "1",
+		PostMigrate:   ensureJobsSummaryColumn,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("abs state db path: %w", err)
+		return nil, err
 	}
-	slashPath := filepath.ToSlash(absPath)
-
-	writerDSN := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate", slashPath)
-	writer, err := sql.Open("sqlite", writerDSN)
-	if err != nil {
-		return nil, fmt.Errorf("open state writer pool: %w", err)
-	}
-	writer.SetMaxOpenConns(1)
-	writer.SetMaxIdleConns(1)
-
-	if err := writer.PingContext(ctx); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("ping state writer pool: %w", err)
-	}
-	if _, err := writer.ExecContext(ctx, stateSchemaDDL); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("apply state schema: %w", err)
-	}
-	if _, err := writer.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('schema_version', '1') ON CONFLICT(key) DO NOTHING`); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("seed state schema_version: %w", err)
-	}
-
-	readerDSN := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)", slashPath)
-	reader, err := sql.Open("sqlite", readerDSN)
-	if err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("open state reader pool: %w", err)
-	}
-	reader.SetMaxOpenConns(4)
-	reader.SetMaxIdleConns(2)
-
-	if err := reader.PingContext(ctx); err != nil {
-		_ = reader.Close()
-		_ = writer.Close()
-		return nil, fmt.Errorf("ping state reader pool: %w", err)
-	}
-
 	return &DB{
 		Path:   absPath,
 		Writer: writer,
 		Reader: reader,
+		Now:    time.Now,
 	}, nil
+}
+
+func ensureJobsSummaryColumn(ctx context.Context, writer *sql.DB) error {
+	rows, err := writer.QueryContext(ctx, `PRAGMA table_info('jobs')`)
+	if err != nil {
+		return err
+	}
+	hasSummary := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if strings.EqualFold(name, "summary") {
+			hasSummary = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !hasSummary {
+		_, err := writer.ExecContext(ctx, `ALTER TABLE jobs ADD COLUMN summary TEXT NOT NULL DEFAULT ''`)
+		return err
+	}
+	return nil
+}
+
+func (db *DB) nowUTC() time.Time {
+	if db != nil && db.Now != nil {
+		return db.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Close closes both reader and writer SQLite connection pools.
 func (db *DB) Close() error {
-	var firstErr error
-	if db.Reader != nil {
-		if err := db.Reader.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if db.Writer != nil {
-		if err := db.Writer.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return sqliteutil.ClosePools(db.Reader, db.Writer)
 }
 
 // NewUUIDv7 generates an RFC 9562 time-ordered UUIDv7 string (xxxxxxxx-xxxx-7xxx-yxxx-xxxxxxxxxxxx).
@@ -251,4 +249,15 @@ func NewUUIDv7() string {
 	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122/9562 variant 10
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func marshalDetail(kv map[string]any) string {
+	if len(kv) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(kv)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }

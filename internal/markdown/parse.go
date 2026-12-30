@@ -228,3 +228,34 @@ func countLines(data []byte) int {
 	}
 	return n
 }
+
+// ComputeLineDeletionRatio computes the fraction of non-empty trimmed lines in oldBytes
+// that are no longer present in newBytes (in [0.0, 1.0]), used for Tier A/B/C deletion thresholds.
+func ComputeLineDeletionRatio(oldBytes, newBytes []byte) float64 {
+	oldLines := strings.Split(string(oldBytes), "\n")
+	newSet := make(map[string]int, len(oldLines))
+	for _, l := range strings.Split(string(newBytes), "\n") {
+		t := strings.TrimSpace(l)
+		if t != "" {
+			newSet[t]++
+		}
+	}
+	total := 0
+	removed := 0
+	for _, l := range oldLines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		total++
+		if newSet[t] > 0 {
+			newSet[t]--
+		} else {
+			removed++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(removed) / float64(total)
+}

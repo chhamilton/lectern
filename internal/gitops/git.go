@@ -8,12 +8,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 // DefaultRemoteTimeout bounds git fetch/push network operations.
 const DefaultRemoteTimeout = 15 * time.Second
+
+var hexCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+
+// IsHexCommitSHA reports whether s is a syntactic 7–64 character hexadecimal Git commit SHA.
+func IsHexCommitSHA(s string) bool {
+	return hexCommitRe.MatchString(strings.TrimSpace(s))
+}
 
 // DiffEntry represents one entry from `git diff --name-status`.
 type DiffEntry struct {
@@ -101,9 +109,28 @@ func (r *Repo) HeadSHAIn(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ResolveCommitSHA strictly validates rev as a 7–64 character hexadecimal SHA (rejecting CLI flags
+// and arbitrary revspecs) and verifies that the commit object exists in the repository, returning
+// its canonical 40-character lowercase SHA.
+func (r *Repo) ResolveCommitSHA(ctx context.Context, rev string) (string, error) {
+	trimmed := strings.TrimSpace(rev)
+	if !hexCommitRe.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid commit SHA %q: must be 7-64 hexadecimal characters", rev)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "rev-parse", "--verify", "--quiet", "--end-of-options", trimmed+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("commit %q not found: %w (%s)", trimmed, err, strings.TrimSpace(stderr))
+	}
+	return strings.ToLower(strings.TrimSpace(out)), nil
+}
+
 // RefSHA returns the full SHA of ref (e.g. "origin/main"), or "" if missing.
 func (r *Repo) RefSHA(ctx context.Context, ref string) (string, error) {
-	out, _, err := r.run(ctx, r.Path, "rev-parse", "--verify", ref)
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return "", nil
+	}
+	out, _, err := r.run(ctx, r.Path, "rev-parse", "--verify", "--quiet", "--end-of-options", trimmed)
 	if err != nil {
 		return "", nil
 	}
@@ -112,16 +139,19 @@ func (r *Repo) RefSHA(ctx context.Context, ref string) (string, error) {
 
 // IsAncestor reports whether ancestorSHA is an ancestor of descendantSHA.
 func (r *Repo) IsAncestor(ctx context.Context, ancestorSHA, descendantSHA string) bool {
-	if ancestorSHA == "" || descendantSHA == "" {
+	if ancestorSHA == "" || descendantSHA == "" || strings.HasPrefix(ancestorSHA, "-") || strings.HasPrefix(descendantSHA, "-") {
 		return false
 	}
-	_, _, err := r.run(ctx, r.Path, "merge-base", "--is-ancestor", ancestorSHA, descendantSHA)
+	_, _, err := r.run(ctx, r.Path, "merge-base", "--is-ancestor", "--end-of-options", ancestorSHA, descendantSHA)
 	return err == nil
 }
 
-// RevListCount returns `git rev-list --count <revRange>` inside dir.
+// RevListCount returns `git rev-list --count --end-of-options <revRange>` inside dir.
 func (r *Repo) RevListCount(ctx context.Context, dir, revRange string) (int, error) {
-	out, stderr, err := r.run(ctx, dir, "rev-list", "--count", revRange)
+	if strings.HasPrefix(strings.TrimSpace(revRange), "-") {
+		return 0, fmt.Errorf("invalid revision range %q", revRange)
+	}
+	out, stderr, err := r.run(ctx, dir, "rev-list", "--count", "--end-of-options", revRange)
 	if err != nil {
 		return 0, fmt.Errorf("git rev-list --count %s: %w (%s)", revRange, err, strings.TrimSpace(stderr))
 	}
@@ -135,7 +165,10 @@ func (r *Repo) RevListCount(ctx context.Context, dir, revRange string) (int, err
 // DiffNameStatus returns added, modified, and deleted paths between fromSHA and toSHA.
 // Renames are normalized to delete old + add new using --no-renames.
 func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]DiffEntry, error) {
-	out, stderr, err := r.run(ctx, r.Path, "diff", "--name-status", "--no-renames", fromSHA+".."+toSHA)
+	if !hexCommitRe.MatchString(fromSHA) || !hexCommitRe.MatchString(toSHA) {
+		return nil, fmt.Errorf("invalid diff commit SHAs %q..%q", fromSHA, toSHA)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "diff", "--name-status", "--no-renames", "--end-of-options", fromSHA+".."+toSHA)
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-status: %w (%s)", err, strings.TrimSpace(stderr))
 	}
@@ -159,7 +192,10 @@ func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]Dif
 
 // ReadBlobAtCommit returns raw file bytes at commit:canonicalPath.
 func (r *Repo) ReadBlobAtCommit(ctx context.Context, commit, canonicalPath string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "blob", commit+":"+canonicalPath)
+	if !hexCommitRe.MatchString(strings.TrimSpace(commit)) {
+		return nil, fmt.Errorf("invalid commit SHA %q", commit)
+	}
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "blob", "--end-of-options", strings.TrimSpace(commit)+":"+canonicalPath)
 	cmd.Dir = r.Path
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -226,6 +262,15 @@ func (r *Repo) CreateWorktree(ctx context.Context, worktreePath, branchName, bas
 	return nil
 }
 
+// CheckoutBranchInWorktree creates or resets branchName inside an existing linked worktree directory.
+func (r *Repo) CheckoutBranchInWorktree(ctx context.Context, worktreePath, branchName string) error {
+	_, stderr, err := r.run(ctx, worktreePath, "checkout", "-B", branchName)
+	if err != nil {
+		return fmt.Errorf("git checkout -B %s: %w (%s)", branchName, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 // RemoveWorktree removes a linked worktree and optionally deletes its temporary branch.
 func (r *Repo) RemoveWorktree(ctx context.Context, worktreePath, branchName string) error {
 	_, stderr, err := r.run(ctx, r.Path, "worktree", "remove", "--force", worktreePath)
@@ -236,7 +281,7 @@ func (r *Repo) RemoveWorktree(ctx context.Context, worktreePath, branchName stri
 		}
 	}
 	if branchName != "" {
-		_, _, _ = r.run(ctx, r.Path, "branch", "-D", branchName)
+		_ = r.DeleteBranch(ctx, branchName)
 	}
 	return nil
 }
@@ -248,6 +293,31 @@ func (r *Repo) PruneWorktrees(ctx context.Context) error {
 		return fmt.Errorf("git worktree prune: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 	return nil
+}
+
+// ListBranches returns local branch short names matching pattern (e.g. "job/*").
+func (r *Repo) ListBranches(ctx context.Context, pattern string) ([]string, error) {
+	refPattern := "refs/heads/" + strings.TrimLeft(pattern, "/")
+	out, stderr, err := r.run(ctx, r.Path, "for-each-ref", "--format=%(refname:short)", refPattern)
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref %s: %w (%s)", refPattern, err, strings.TrimSpace(stderr))
+	}
+	var branches []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			branches = append(branches, s)
+		}
+	}
+	return branches, nil
+}
+
+// DeleteBranch force-deletes a local branch if it exists.
+func (r *Repo) DeleteBranch(ctx context.Context, branchName string) error {
+	if strings.TrimSpace(branchName) == "" || strings.HasPrefix(branchName, "-") {
+		return nil
+	}
+	_, _, err := r.run(ctx, r.Path, "branch", "-D", branchName)
+	return err
 }
 
 // StatusPorcelain returns `git status --porcelain` inside dir.

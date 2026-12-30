@@ -265,7 +265,12 @@ func cmdWorker(args []string, stdout io.Writer) error {
 	wrkSecret := fs.String("worker-secret", envOrDefault("LECTERN_WORKER_SECRET", ""), "shared worker control-plane secret")
 	tlsCA := fs.String("tls-ca", envOrDefault("LECTERN_TLS_CA", ""), "PEM CA certificate file for :8081 TLS verification")
 	roles := fs.String("roles", envOrDefault("LECTERN_WORKER_ROLES", "compile,review"), "comma-separated worker roles")
-	harnessCmd := fs.String("harness-cmd", envOrDefault("LECTERN_HARNESS_CMD", ""), "sandboxed CLI harness command string")
+	harness := fs.String("harness", envOrDefault("LECTERN_HARNESS", worker.HarnessCustom), "harness preset: custom or agy")
+	harnessCmd := fs.String("harness-cmd", envOrDefault("LECTERN_HARNESS_CMD", ""), "sandboxed CLI harness command string (when --harness=custom)")
+	agyBin := fs.String("agy-bin", envOrDefault("LECTERN_AGY_BIN", "agy"), "agy CLI executable path (when --harness=agy)")
+	agyAuthDir := fs.String("agy-auth-dir", envOrDefault("LECTERN_AGY_AUTH_DIR", ""), "optional directory of minimal .gemini auth credential files")
+	agyModel := fs.String("agy-model", envOrDefault("LECTERN_AGY_MODEL", ""), "optional --model flag passed to agy")
+	agyEffort := fs.String("agy-effort", envOrDefault("LECTERN_AGY_EFFORT", ""), "optional --effort flag passed to agy")
 	workerModel := fs.String("worker-model", envOrDefault("LECTERN_WORKER_MODEL", "cli-harness"), "Worker-Model Git trailer value")
 	passEnv := fs.String("passthrough-env", envOrDefault("LECTERN_PASSTHROUGH_ENV", ""), "comma-separated host env var names exposed to harness")
 	once := fs.Bool("once", false, "claim and process at most one currently queued job then exit")
@@ -274,7 +279,12 @@ func cmdWorker(args []string, stdout io.Writer) error {
 	}
 
 	exec := &worker.CommandExecutor{
+		Harness:        *harness,
 		Command:        *harnessCmd,
+		AgyBinary:      *agyBin,
+		AgyAuthDir:     *agyAuthDir,
+		AgyModel:       *agyModel,
+		AgyEffort:      *agyEffort,
 		WorkerModel:    *workerModel,
 		PassthroughEnv: splitCSV(*passEnv),
 		TLSCAPath:      *tlsCA,

@@ -2,11 +2,16 @@ package blobs
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,8 +20,9 @@ func TestBlobStoreStreamingDedupMtimeAndHTTP(t *testing.T) {
 	if _, err := NewStore(Opts{}); err == nil {
 		t.Fatal("expected error with empty root")
 	}
+	root := t.TempDir()
 	store, err := NewStore(Opts{
-		Root:          t.TempDir(),
+		Root:          root,
 		MaxBlobBytes:  64,
 		MaxTotalBytes: 100,
 	})
@@ -51,7 +57,7 @@ func TestBlobStoreStreamingDedupMtimeAndHTTP(t *testing.T) {
 		t.Fatalf("expected 400, got %d", wEmpty.Code)
 	}
 
-	// 413 when payload exceeds MaxBlobBytes (64).
+	// 413 when payload exceeds MaxBlobBytes (64) enforced by http.MaxBytesReader.
 	rBig := httptest.NewRequest(http.MethodPost, "/api/v1/blobs", bytes.NewReader(bytes.Repeat([]byte("a"), 65)))
 	rBig.Header.Set("Content-Type", "application/pdf")
 	wBig := httptest.NewRecorder()
@@ -77,7 +83,16 @@ func TestBlobStoreStreamingDedupMtimeAndHTTP(t *testing.T) {
 		t.Fatal("store.Has mismatch")
 	}
 
-	// Backdate mtime by 10 days, re-upload identical bytes, and verify deduplication refreshes mtime!
+	// Re-opening store on existing directory seeds atomic usedBytes accurately!
+	reopened, err := NewStore(Opts{Root: root, MaxBlobBytes: 64, MaxTotalBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := reopened.TotalBytes(); used != int64(len(payload1)) {
+		t.Fatalf("expected reopened TotalBytes=%d, got %d", len(payload1), used)
+	}
+
+	// Backdate mtime by 10 days, re-upload identical bytes, and verify deduplication refreshes mtime without double-counting bytes!
 	blobPath, err := store.PathFor(res1.BlobSHA256)
 	if err != nil {
 		t.Fatal(err)
@@ -109,5 +124,78 @@ func TestBlobStoreStreamingDedupMtimeAndHTTP(t *testing.T) {
 	h.ServeHTTP(w2, r2)
 	if w2.Code != http.StatusInsufficientStorage {
 		t.Fatalf("expected 507 quota exceeded, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestBlobStoreParallelDeduplicationAndQuotaEnforcement(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewStore(Opts{
+		Root:          t.TempDir(),
+		MaxBlobBytes:  1024,
+		MaxTotalBytes: 100, // Room for at most 2 distinct 40-byte blobs (80 <= 100 < 120)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 1: 10 goroutines concurrently upload the EXACT same 40-byte payload -> 1 created, 9 deduplicated, 40 bytes used.
+	samePayload := bytes.Repeat([]byte("S"), 40)
+	var wg sync.WaitGroup
+	var createdCount, dedupCount atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, perr := store.PutStream(ctx, bytes.NewReader(samePayload), "text/plain")
+			if perr != nil {
+				t.Errorf("concurrent dedup PutStream failed: %v", perr)
+				return
+			}
+			if res.Deduplicated {
+				dedupCount.Add(1)
+			} else {
+				createdCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if createdCount.Load() != 1 || dedupCount.Load() != 9 {
+		t.Fatalf("expected 1 created and 9 deduplicated, got created=%d dedup=%d", createdCount.Load(), dedupCount.Load())
+	}
+	if used, _ := store.TotalBytes(); used != 40 {
+		t.Fatalf("expected TotalBytes=40, got %d", used)
+	}
+
+	// Phase 2: 8 goroutines concurrently upload distinct 40-byte blobs against remaining 60-byte quota -> strictly 1 succeeds, 7 fail ErrQuotaExceeded!
+	var quotaWins, quotaRejects atomic.Int32
+	start2 := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start2
+			unique := fmt.Sprintf("%-40s", fmt.Sprintf("distinct-blob-%d", idx))
+			_, perr := store.PutStream(ctx, strings.NewReader(unique), "text/plain")
+			if perr == nil {
+				quotaWins.Add(1)
+			} else if errors.Is(perr, ErrQuotaExceeded) {
+				quotaRejects.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", perr)
+			}
+		}(i)
+	}
+	close(start2)
+	wg.Wait()
+
+	if quotaWins.Load() != 1 || quotaRejects.Load() != 7 {
+		t.Fatalf("expected 1 quota win and 7 ErrQuotaExceeded, got wins=%d rejects=%d", quotaWins.Load(), quotaRejects.Load())
+	}
+	if used, _ := store.TotalBytes(); used != 80 {
+		t.Fatalf("expected TotalBytes=80 (<= MaxTotalBytes 100), got %d", used)
 	}
 }

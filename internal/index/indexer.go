@@ -347,6 +347,19 @@ func (db *DB) GetPageByPathOrAlias(ctx context.Context, pathOrAlias string) (*Pa
 	return &rec, nil
 }
 
+// GetOutgoingLinks returns all outbound link edges originating from canonicalPath in ordinal order.
+func (db *DB) GetOutgoingLinks(ctx context.Context, canonicalPath string) ([]LinkEdge, error) {
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT source_path, target_path, target_kind, fragment, link_text, resolved
+		FROM links WHERE source_path = ? ORDER BY ordinal ASC
+	`, canonicalPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanLinks(rows)
+}
+
 // GetBacklinks returns all inbound link edges targeting canonicalPath.
 func (db *DB) GetBacklinks(ctx context.Context, canonicalPath string) ([]LinkEdge, error) {
 	rows, err := db.Reader.QueryContext(ctx, `
@@ -428,6 +441,13 @@ func (db *DB) GetNeighbors(ctx context.Context, canonicalPath string, depth int,
 		}
 	}
 	return out, nil
+}
+
+// CountPages returns the total number of indexed wiki pages in index.db.
+func (db *DB) CountPages(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&n)
+	return n, err
 }
 
 // CountUnresolvedRedLinks returns the total number of unresolved wiki red links in index.db.

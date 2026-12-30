@@ -20,6 +20,7 @@ credentials.*
 # Build & test artifacts
 /bin/
 /lectern
-coverage.out
+coverage*.out
+coverage*.txt
 coverage.html
 *.test

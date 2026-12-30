@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,68 +18,23 @@ import (
 	"github.com/chhamilton/lectern/internal/mcp/worker"
 	"github.com/chhamilton/lectern/internal/schema"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/workerapi"
 )
 
-// ClaimRequest is sent by lectern worker to POST /internal/jobs/claim.
-type ClaimRequest struct {
-	WorkerID string   `json:"worker_id"`
-	Roles    []string `json:"roles,omitempty"`
-}
+// Type aliases re-exporting leaf workerapi wire DTOs for backwards compatibility.
+type (
+	ClaimRequest      = workerapi.ClaimRequest
+	ClaimResponse     = workerapi.ClaimResponse
+	HeartbeatRequest  = workerapi.HeartbeatRequest
+	HeartbeatResponse = workerapi.HeartbeatResponse
+	CompleteRequest   = workerapi.CompleteRequest
+	CompleteResponse  = workerapi.CompleteResponse
+	FailRequest       = workerapi.FailRequest
+	ReviewerVerdict   = workerapi.ReviewerVerdict
+)
 
-// ClaimResponse is returned by POST /internal/jobs/claim when a job is leased (200 OK; 204 No Content when idle).
-type ClaimResponse struct {
-	JobID          string `json:"job_id"`
-	JobType        string `json:"job_type"`
-	Phase          string `json:"phase"`
-	Role           string `json:"role"`
-	EphemeralToken string `json:"ephemeral_token"`
-	LeaseExpires   string `json:"lease_expires"`
-	Deadline       string `json:"deadline"`
-}
-
-// HeartbeatRequest is sent to POST /internal/jobs/{id}/heartbeat.
-type HeartbeatRequest struct {
-	WorkerID string `json:"worker_id"`
-}
-
-// HeartbeatResponse is returned by POST /internal/jobs/{id}/heartbeat.
-type HeartbeatResponse struct {
-	LeaseExpires string `json:"lease_expires"`
-	Cancel       bool   `json:"cancel"`
-}
-
-// CompleteRequest is sent to POST /internal/jobs/{id}/complete.
-type CompleteRequest struct {
-	WorkerID        string          `json:"worker_id"`
-	WorkerModel     string          `json:"worker_model,omitempty"`
-	Summary         string          `json:"summary,omitempty"`
-	AgentOutputJSON json.RawMessage `json:"agent_output_json,omitempty"`
-}
-
-// CompleteResponse is returned by POST /internal/jobs/{id}/complete.
-type CompleteResponse struct {
-	Outcome        string                `json:"outcome"` // "retry_t1" | "committed" | "commit_ready" | "review_queued" | "awaiting_human" | "requeued_conflict" | "noop"
-	ReviewTier     string                `json:"review_tier,omitempty"`
-	ResultCommit   string                `json:"result_commit,omitempty"`
-	NewBaseCommit  string                `json:"new_base_commit,omitempty"`
-	Diagnostics    []markdown.Diagnostic `json:"diagnostics,omitempty"`
-	EphemeralToken string                `json:"ephemeral_token,omitempty"`
-	LeaseExpires   string                `json:"lease_expires,omitempty"`
-	Deadline       string                `json:"deadline,omitempty"`
-}
-
-// FailRequest is sent to POST /internal/jobs/{id}/fail.
-type FailRequest struct {
-	WorkerID  string `json:"worker_id"`
-	Error     string `json:"error"`
-	Retryable bool   `json:"retryable"`
-}
-
-// ReviewerVerdict represents the strict JSON output of a Tier B read-only reviewer.
-type ReviewerVerdict struct {
-	Verdict string `json:"verdict"` // "approve" | "escalate_human"
-	Summary string `json:"summary"`
-}
+// MaxControlBodyBytes bounds incoming JSON request bodies on /internal/jobs/* (4 MiB).
+const MaxControlBodyBytes int64 = 4 << 20
 
 // NewWorkerControlHandler mounts POST /internal/jobs/claim and POST /internal/jobs/{id}/{heartbeat,complete,fail}.
 func (c *Coordinator) NewWorkerControlHandler() http.Handler {
@@ -91,7 +48,7 @@ func (c *Coordinator) NewWorkerControlHandler() http.Handler {
 
 func (c *Coordinator) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var req ClaimRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -158,7 +115,7 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 	var role string
 
 	if job.Phase == state.PhaseReview || job.Status == state.StatusReviewLeased {
-		// Preserve compiled worktree completely untouched for Tier B read-only reviewer!
+		// Preserve compiled worktree completely untouched for Tier B read-only reviewer.
 		role = auth.RoleReviewer
 	} else {
 		role = auth.RoleCompiler
@@ -171,12 +128,7 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 		if err != nil {
 			return nil, err
 		}
-		baseSHA := headSHA
-		if job.BaseCommit != "" {
-			// Advance compile worktree to latest main HEAD when claiming fresh so we minimize rebase drift.
-			baseSHA = headSHA
-		}
-		if err := c.Repo.CreateWorktree(ctx, wtPath, "job/"+job.ID, baseSHA); err != nil {
+		if err := c.Repo.CreateWorktree(ctx, wtPath, "job/"+job.ID, headSHA); err != nil {
 			return nil, err
 		}
 
@@ -188,13 +140,22 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 				return nil, fmt.Errorf("materialize server raw/ %s: %w", payload.RawPath, err)
 			}
 		}
-		if baseSHA != job.BaseCommit {
-			_ = c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, baseSHA, job.PayloadJSON, job.TargetPaths)
-			job.BaseCommit = baseSHA
+		if job.JobType == state.JobTypePatchPage && payload.Path != "" && payload.UpdatedMarkdown != "" {
+			origBase := payload.OrigBaseCommit
+			if origBase == "" {
+				origBase = job.BaseCommit
+			}
+			if err := c.stagePatchPageWorktree(ctx, wtPath, origBase, headSHA, payload.Path, []byte(payload.UpdatedMarkdown)); err != nil {
+				return nil, err
+			}
+		}
+		if headSHA != job.BaseCommit {
+			_ = c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, headSHA, job.PayloadJSON, job.TargetPaths)
+			job.BaseCommit = headSHA
 		}
 	}
 
-	hardDeadline := time.Now().UTC().Add(c.JobHardTimeout)
+	hardDeadline := c.nowUTC().Add(c.JobHardTimeout)
 	tok, _, err := c.Sessions.Mint(job.ID, workerID, role, wtPath, hardDeadline, c.MaxToolCalls)
 	if err != nil {
 		return nil, err
@@ -210,14 +171,39 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 	}, nil
 }
 
+// stagePatchPageWorktree materializes payload.UpdatedMarkdown (or its 3-way merge / conflict markers
+// between origBase:cleanPath and headSHA:cleanPath) into wtPath/cleanPath before advancing BaseCommit.
+func (c *Coordinator) stagePatchPageWorktree(ctx context.Context, wtPath, origBase, headSHA, cleanPath string, theirs []byte) error {
+	dstAbs := filepath.Join(wtPath, filepath.FromSlash(cleanPath))
+	if origBase == "" || origBase == headSHA {
+		return markdown.WriteFileAtomic(dstAbs, theirs)
+	}
+	headBlob, headErr := c.Repo.ReadBlobAtCommit(ctx, headSHA, cleanPath)
+	if headErr != nil {
+		return markdown.WriteFileAtomic(dstAbs, theirs)
+	}
+	var baseBlob []byte
+	if b, berr := c.Repo.ReadBlobAtCommit(ctx, origBase, cleanPath); berr == nil {
+		baseBlob = b
+	}
+	if string(headBlob) == string(baseBlob) {
+		return markdown.WriteFileAtomic(dstAbs, theirs)
+	}
+	merged, _, merr := gitops.MergeFile3Way(ctx, baseBlob, headBlob, theirs)
+	if merr != nil {
+		return merr
+	}
+	return markdown.WriteFileAtomic(dstAbs, merged)
+}
+
 func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
 	var req HeartbeatRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	nextExp, cancel, err := c.StateDB.HeartbeatJob(r.Context(), jobID, strings.TrimSpace(req.WorkerID), c.LeaseDuration, time.Now().UTC().Add(c.JobHardTimeout))
+	nextExp, cancel, err := c.StateDB.HeartbeatJob(r.Context(), jobID, strings.TrimSpace(req.WorkerID), c.LeaseDuration, c.nowUTC().Add(c.JobHardTimeout))
 	if errors.Is(err, state.ErrNotFound) {
 		writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
 		return
@@ -239,7 +225,7 @@ func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 func (c *Coordinator) handleComplete(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
 	var req CompleteRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -317,8 +303,9 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	// 2. In-place retry_t1 loop: preserve dirty worktree and mint a fresh compiler token while t1_retries < MaxT1Retries.
 	if markdown.HasErrors(diags) {
 		if job.T1Retries < c.MaxT1Retries {
-			nextExp := time.Now().UTC().Add(c.LeaseDuration)
-			hardDeadline := time.Now().UTC().Add(c.JobHardTimeout)
+			now := c.nowUTC()
+			nextExp := now.Add(c.LeaseDuration)
+			hardDeadline := now.Add(c.JobHardTimeout)
 			diagBytes, _ := json.Marshal(diags)
 			if _, err := c.StateDB.RecordT1Retry(ctx, job.ID, req.WorkerID, string(diagBytes), nextExp); err != nil {
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -334,7 +321,7 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
-				Outcome:        "retry_t1",
+				Outcome:        workerapi.OutcomeRetryT1,
 				Diagnostics:    diags,
 				EphemeralToken: newTok,
 				LeaseExpires:   nextExp.Format(time.RFC3339Nano),
@@ -342,10 +329,10 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 			})
 			return
 		}
-		// T1 retries exhausted -> escalate to Tier C awaiting_human.
-		_ = c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, req.WorkerID, "review/"+job.ID, "", 0, "tier 1 validation retries exhausted")
+		// T1 retries exhausted -> commit dirty worktree onto review/<job.ID> and escalate to Tier C awaiting_human.
+		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, "tier 1 validation retries exhausted")
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
-			Outcome:     "awaiting_human",
+			Outcome:     workerapi.OutcomeAwaitingHuman,
 			ReviewTier:  "C",
 			Diagnostics: diags,
 		})
@@ -356,21 +343,21 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	tier, tierReason := classifyReviewTier(job, diff, deletes, pol)
 	switch tier {
 	case "C":
-		_ = c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, req.WorkerID, "review/"+job.ID, "", 0, tierReason)
+		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierReason)
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
-			Outcome:    "awaiting_human",
+			Outcome:    workerapi.OutcomeAwaitingHuman,
 			ReviewTier: "C",
 		})
 		return
 	case "B":
-		// Preserve compiled worktree intact and queue for fresh-context read-only Tier B review!
+		// Preserve compiled worktree intact and queue for fresh-context read-only Tier B review.
 		if err := c.StateDB.MarkJobReviewQueued(ctx, job.ID, req.WorkerID, tierReason); err != nil {
 			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		c.notifyJobAvailable()
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
-			Outcome:    "review_queued",
+			Outcome:    workerapi.OutcomeReviewQueued,
 			ReviewTier: "B",
 		})
 		return
@@ -391,9 +378,9 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 		if reason == "" {
 			reason = "escalated by Tier B adversarial reviewer"
 		}
-		_ = c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, req.WorkerID, "review/"+job.ID, "", 0, reason)
+		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, reason)
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
-			Outcome:    "awaiting_human",
+			Outcome:    workerapi.OutcomeAwaitingHuman,
 			ReviewTier: "C",
 		})
 		return
@@ -407,6 +394,43 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 		return
 	}
 	c.finalizeAndCommitJob(w, ctx, job, wtPath, "B", verdict.Summary, req.WorkerID, req.WorkerModel, req.Summary, diff, payload.RawPath)
+}
+
+func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.JobRecord, wtPath, actor, reason string) error {
+	c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
+	c.Deletions.Clear(job.ID)
+	return c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, actor, "review/"+job.ID, "", 0, reason)
+}
+
+// commitReviewWorktreeIfPresent switches wtPath onto branch review/<job.ID>, commits any dirty
+// edits with structured trailers, and deletes temporary job/<job.ID> so Tier C edits are durable in Git.
+func (c *Coordinator) commitReviewWorktreeIfPresent(ctx context.Context, job *state.JobRecord, wtPath string) {
+	fi, err := os.Stat(wtPath)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	reviewBranch := "review/" + job.ID
+	if err := c.Repo.CheckoutBranchInWorktree(ctx, wtPath, reviewBranch); err != nil {
+		return
+	}
+	_ = c.Repo.DeleteBranch(ctx, "job/"+job.ID)
+
+	status, serr := c.Repo.StatusPorcelain(ctx, wtPath)
+	if serr == nil && status != "" {
+		msg := gitops.FormatCommitMessage(
+			"wiki(review): "+summarizeJob(job),
+			map[string]string{
+				"Submitted-By": job.SubmittedBy,
+				"Provider":     job.Provider,
+				"Auth-Method":  job.AuthMethod,
+				"Trust-Level":  job.TrustLevel,
+				"Change-Id":    job.ID,
+				"Review-Tier":  "C",
+			},
+			commitTrailerOrder,
+		)
+		_, _ = c.Repo.CommitAll(ctx, wtPath, msg)
+	}
 }
 
 func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Context, job *state.JobRecord, wtPath, tier, reviewNotes, workerID, workerModel, reqSummary string, diff *worker.DiffMetrics, rawPath string) {
@@ -452,7 +476,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 			c.Deletions.Clear(job.ID)
 			_ = c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, touched)
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
-				Outcome:      "noop",
+				Outcome:      workerapi.OutcomeNoop,
 				ReviewTier:   tier,
 				ResultCommit: headSHA,
 			})
@@ -463,7 +487,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 			// Leave worktree & job/<id> intact in commit_ready so background push retries never re-run LLMs.
 			_ = c.StateDB.MarkJobCommitReady(ctx, job.ID, "server", tier, reviewNotes, tpe.Error())
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
-				Outcome:    "commit_ready",
+				Outcome:    workerapi.OutcomeCommitReady,
 				ReviewTier: tier,
 			})
 			return
@@ -475,7 +499,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 			_ = c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error())
 			c.notifyJobAvailable()
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
-				Outcome:       "requeued_conflict",
+				Outcome:       workerapi.OutcomeRequeuedConflict,
 				NewBaseCommit: rce.NewOriginSHA,
 			})
 			return
@@ -490,7 +514,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 		return
 	}
 	writeControlJSON(w, http.StatusOK, CompleteResponse{
-		Outcome:      "committed",
+		Outcome:      workerapi.OutcomeCommitted,
 		ReviewTier:   tier,
 		ResultCommit: newSHA,
 	})
@@ -499,7 +523,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 func (c *Coordinator) handleFail(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
 	var req FailRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -513,10 +537,15 @@ func (c *Coordinator) handleFail(w http.ResponseWriter, r *http.Request) {
 		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// Clean compile worktree on failure; preserve compiled worktree untouched if review lease failed!
+	wtPath := filepath.Join(c.WorktreesRoot, jobID)
 	if phase == state.PhaseCompile {
 		c.Deletions.Clear(jobID)
-		_ = c.Repo.RemoveWorktree(r.Context(), filepath.Join(c.WorktreesRoot, jobID), "job/"+jobID)
+		_ = c.Repo.RemoveWorktree(r.Context(), wtPath, "job/"+jobID)
+	} else if newStatus == state.StatusAwaitingHuman {
+		if job, _, jerr := c.StateDB.GetJob(r.Context(), jobID); jerr == nil {
+			c.commitReviewWorktreeIfPresent(r.Context(), job, wtPath)
+		}
+		c.Deletions.Clear(jobID)
 	}
 	if newStatus == state.StatusQueued || newStatus == state.StatusReviewQueued {
 		c.notifyJobAvailable()
@@ -558,9 +587,15 @@ func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes 
 	return "A", ""
 }
 
-func decodeJSONBody(r *http.Request, dst any) error {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	defer func() { _ = r.Body.Close() }()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	var reader io.Reader
+	if w != nil {
+		reader = http.MaxBytesReader(w, r.Body, MaxControlBodyBytes)
+	} else {
+		reader = io.LimitReader(r.Body, MaxControlBodyBytes)
+	}
+	dec := json.NewDecoder(reader)
 	return dec.Decode(dst)
 }
 

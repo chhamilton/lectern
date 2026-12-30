@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -62,6 +63,7 @@ type Store struct {
 	MaxBlobBytes  int64
 	MaxTotalBytes int64
 	allowedMIMEs  map[string]struct{}
+	usedBytes     atomic.Int64
 	mu            sync.Mutex // serializes quota check + atomic commit
 }
 
@@ -73,7 +75,7 @@ type Opts struct {
 	AllowedMIMEs  []string
 }
 
-// NewStore initializes the sidecar blob directory hierarchy under opts.Root.
+// NewStore initializes the sidecar blob directory hierarchy under opts.Root and seeds usedBytes once.
 func NewStore(opts Opts) (*Store, error) {
 	if strings.TrimSpace(opts.Root) == "" {
 		return nil, errors.New("blobs root directory is required")
@@ -106,12 +108,37 @@ func NewStore(opts Opts) (*Store, error) {
 			allowed[norm] = struct{}{}
 		}
 	}
-	return &Store{
+	initialBytes, err := scanDirectoryBytes(filepath.Join(absRoot, "sha256"))
+	if err != nil {
+		return nil, fmt.Errorf("scan initial blob usage: %w", err)
+	}
+	st := &Store{
 		Root:          absRoot,
 		MaxBlobBytes:  maxBlob,
 		MaxTotalBytes: maxTotal,
 		allowedMIMEs:  allowed,
-	}, nil
+	}
+	st.usedBytes.Store(initialBytes)
+	return st, nil
+}
+
+func scanDirectoryBytes(dir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += fi.Size()
+		return nil
+	})
+	return total, err
 }
 
 // NormalizeMIME parses and validates Content-Type against the store's MIME allowlist.
@@ -150,24 +177,9 @@ func (s *Store) Has(sha256Hex string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// TotalBytes computes the total disk bytes currently stored under <root>/sha256/.
+// TotalBytes returns the tracked total disk bytes currently stored under <root>/sha256/.
 func (s *Store) TotalBytes() (int64, error) {
-	var total int64
-	err := filepath.WalkDir(filepath.Join(s.Root, "sha256"), func(_ string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		total += fi.Size()
-		return nil
-	})
-	return total, err
+	return s.usedBytes.Load(), nil
 }
 
 // PutStream streams r to a temporary file while computing its SHA-256 digest, enforces MIME
@@ -234,11 +246,7 @@ func (s *Store) PutStream(ctx context.Context, r io.Reader, contentType string) 
 		}, nil
 	}
 
-	used, err := s.TotalBytes()
-	if err != nil {
-		return nil, err
-	}
-	if used+written > s.MaxTotalBytes {
+	if s.usedBytes.Load()+written > s.MaxTotalBytes {
 		return nil, ErrQuotaExceeded
 	}
 
@@ -252,6 +260,7 @@ func (s *Store) PutStream(ctx context.Context, r io.Reader, contentType string) 
 		return nil, err
 	}
 	cleanup = false
+	s.usedBytes.Add(written)
 
 	return &PutResult{
 		BlobSHA256:   digest,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ import (
 
 // MaxPublicMCPRequestBytes bounds incoming JSON-RPC request bodies on /mcp (4 MiB).
 const MaxPublicMCPRequestBytes int64 = 4 << 20
+
+var absHostPathRe = regexp.MustCompile(`(?:^|[\s"'(:=])(/(?:tmp|var|srv|data|home|etc|usr|opt|root|private)/[^\s"'):]+)`)
 
 // SubmitSourceInput defines arguments for wiki_submit_source.
 type SubmitSourceInput struct {
@@ -239,8 +242,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 	}, nil)
 
 	requirePrincipalScope := func(ctx context.Context, req *mcp.CallToolRequest, scope string) (*auth.Principal, error) {
-		var ti = req.Extra.TokenInfo
-		p := auth.PrincipalFromTokenInfo(ctx, ti)
+		p := auth.PrincipalFromTokenInfo(ctx, req.Extra.TokenInfo)
 		if p == nil {
 			return nil, errors.New("unauthorized: missing principal")
 		}
@@ -329,7 +331,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 			return nil, GetIndexOutput{}, err
 		}
 		headSHA, _ := repo.HeadSHA(ctx)
-		pages, err := cfg.IndexDB.ListAllPages(ctx)
+		totalPages, err := cfg.IndexDB.CountPages(ctx)
 		if err != nil {
 			return nil, GetIndexOutput{}, err
 		}
@@ -340,7 +342,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		return nil, GetIndexOutput{
 			Markdown:           string(data),
 			HeadCommit:         headSHA,
-			TotalPages:         len(pages),
+			TotalPages:         totalPages,
 			UnresolvedRedLinks: redCount,
 		}, nil
 	})
@@ -414,24 +416,19 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		if err != nil {
 			return nil, GetPageOutput{}, err
 		}
-		pg, err := markdown.ParseWikiPage(rec.Path, data)
+		fmRaw, _, _, err := markdown.SplitFrontmatter(data)
+		if err != nil {
+			return nil, GetPageOutput{}, err
+		}
+		fm, _, err := markdown.DecodeWikiFrontmatter(fmRaw)
 		if err != nil {
 			return nil, GetPageOutput{}, err
 		}
 		headSHA, _ := repo.HeadSHA(ctx)
 
-		var outgoing []index.LinkEdge
-		for _, l := range pg.Links {
-			if l.Err == nil && (l.Resolved.Kind == markdown.LinkKindWiki || l.Resolved.Kind == markdown.LinkKindRaw) {
-				outgoing = append(outgoing, index.LinkEdge{
-					SourcePath: rec.Path,
-					TargetPath: l.Resolved.CanonicalPath,
-					TargetKind: string(l.Resolved.Kind),
-					Fragment:   l.Resolved.Fragment,
-					LinkText:   l.Span.Text,
-					Resolved:   true,
-				})
-			}
+		outgoing, err := cfg.IndexDB.GetOutgoingLinks(ctx, rec.Path)
+		if err != nil {
+			return nil, GetPageOutput{}, err
 		}
 
 		incBack := in.IncludeBacklinks == nil || *in.IncludeBacklinks
@@ -446,8 +443,8 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		return nil, GetPageOutput{
 			Path:           rec.Path,
 			HeadCommit:     headSHA,
-			FileSHA256:     pg.FileSHA256,
-			Frontmatter:    pg.FM,
+			FileSHA256:     markdown.SHA256Hex(data),
+			Frontmatter:    fm,
 			Markdown:       string(data),
 			OutgoingLinks:  outgoing,
 			Backlinks:      backlinks,
@@ -480,7 +477,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 	// 6. wiki_get_change_status
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "wiki_get_change_status",
-		Description: "Inspect the status, phase, review tier, commit SHA, PR URL, and audit events of a submitted change.",
+		Description: "Inspect the status, phase, review tier, commit SHA, PR URL, and sanitized audit events of a submitted change.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetChangeStatusInput) (*mcp.CallToolResult, GetChangeStatusOutput, error) {
 		if _, err := requirePrincipalScope(ctx, req, auth.ScopeRead); err != nil {
 			return nil, GetChangeStatusOutput{}, err
@@ -500,8 +497,8 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 			ResultCommit: job.ResultCommit,
 			PRURL:        job.PRURL,
 			TargetPaths:  job.TargetPaths,
-			LastError:    job.LastError,
-			Events:       events,
+			LastError:    sanitizePublicError(job.LastError),
+			Events:       sanitizePublicEvents(events),
 		}, nil
 	})
 
@@ -574,23 +571,22 @@ func loadRepoPolicy(repoRoot string) *schema.Policy {
 	return pol
 }
 
-// matchPendingJobs filters idx_jobs_status-bounded active pending jobs in Go memory
-// by query tokens or exact targetPath without ever scanning terminal job rows.
+// matchPendingJobs queries lightweight PendingJobSummary rows via idx_jobs_status
+// without reading or unmarshaling multi-megabyte payload_json columns.
 func matchPendingJobs(ctx context.Context, stateDB *state.DB, query, targetPath string) ([]PendingChange, error) {
-	active, err := stateDB.ListActivePendingJobs(ctx)
+	active, err := stateDB.ListActivePendingSummaries(ctx)
 	if err != nil {
 		return nil, err
 	}
 	tokens := index.SanitizeFTSTokens(query)
 	var out []PendingChange
 	for _, j := range active {
-		summary := extractPayloadSummary(j.PayloadJSON)
 		if targetPath != "" {
 			if !slices.Contains(j.TargetPaths, targetPath) {
 				continue
 			}
 		} else if len(tokens) > 0 {
-			hay := strings.ToLower(summary + " " + strings.Join(j.TargetPaths, " "))
+			hay := strings.ToLower(j.Summary + " " + strings.Join(j.TargetPaths, " "))
 			matched := false
 			for _, tok := range tokens {
 				if strings.Contains(hay, tok) {
@@ -608,22 +604,97 @@ func matchPendingJobs(ctx context.Context, stateDB *state.DB, query, targetPath 
 			Phase:       j.Phase,
 			Status:      j.Status,
 			TargetPaths: j.TargetPaths,
-			Summary:     summary,
+			Summary:     j.Summary,
 			CreatedAt:   j.CreatedAt,
 		})
 	}
 	return out, nil
 }
 
-func extractPayloadSummary(payloadJSON string) string {
-	var m map[string]any
-	if err := json.Unmarshal([]byte(payloadJSON), &m); err != nil {
+func sanitizePublicError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return ""
 	}
-	for _, k := range []string{"title", "summary", "reason", "path"} {
-		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
-		}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "harness failed") || strings.Contains(lower, "(stderr:") {
+		return "worker execution failed"
 	}
-	return ""
+	if strings.Contains(lower, "git push") || strings.Contains(lower, "git fetch") {
+		return "transient remote git synchronization failure"
+	}
+	s = absHostPathRe.ReplaceAllStringFunc(s, func(match string) string {
+		prefix := match[:len(match)-len(strings.TrimLeft(match, " \t\"'(:="))]
+		return prefix + "[redacted-path]"
+	})
+	if idx := strings.Index(s, "\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if len(s) > 240 {
+		s = s[:240]
+	}
+	return s
+}
+
+func sanitizePublicActor(actor string) string {
+	switch {
+	case actor == "server" || actor == "lease-reaper" || actor == "startup-recovery":
+		return "system"
+	case strings.HasPrefix(actor, "pat:") || strings.HasPrefix(actor, "oauth:") || strings.HasPrefix(actor, "session:"):
+		return "submitter"
+	default:
+		return "worker"
+	}
+}
+
+func sanitizePublicEvents(events []state.JobEvent) []state.JobEvent {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]state.JobEvent, 0, len(events))
+	for _, ev := range events {
+		cleanDetail := "{}"
+		trimmed := strings.TrimSpace(ev.Detail)
+		if strings.HasPrefix(trimmed, "[") && json.Valid([]byte(trimmed)) {
+			// Tier 1 Diagnostics array in retry_t1 events (canonical relative paths & rule IDs only).
+			var diags []markdown.Diagnostic
+			if err := json.Unmarshal([]byte(trimmed), &diags); err == nil {
+				for i := range diags {
+					diags[i].Message = sanitizePublicError(diags[i].Message)
+				}
+				if b, merr := json.Marshal(diags); merr == nil {
+					cleanDetail = string(b)
+				}
+			}
+		} else if strings.HasPrefix(trimmed, "{") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+				safe := make(map[string]any, len(obj))
+				for _, k := range []string{"job_type", "review_tier", "result_commit", "new_base_commit", "reason"} {
+					if v, ok := obj[k]; ok {
+						if vs, isStr := v.(string); isStr {
+							safe[k] = sanitizePublicError(vs)
+						} else {
+							safe[k] = v
+						}
+					}
+				}
+				if errVal, ok := obj["error"].(string); ok && errVal != "" {
+					safe["error"] = sanitizePublicError(errVal)
+				}
+				if b, merr := json.Marshal(safe); merr == nil {
+					cleanDetail = string(b)
+				}
+			}
+		}
+		out = append(out, state.JobEvent{
+			ID:        ev.ID,
+			JobID:     ev.JobID,
+			EventType: ev.EventType,
+			Actor:     sanitizePublicActor(ev.Actor),
+			Detail:    cleanDetail,
+			CreatedAt: ev.CreatedAt,
+		})
+	}
+	return out
 }

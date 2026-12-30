@@ -11,194 +11,12 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/markdown"
-	"github.com/chhamilton/lectern/internal/server"
+	"github.com/chhamilton/lectern/internal/workerapi"
 )
-
-// TurnInput carries per-turn context for a leased worker job (initial turn or in-place retry_t1).
-type TurnInput struct {
-	JobID            string
-	JobType          string
-	Phase            string
-	Role             string
-	WorkerMCPURL     string
-	EphemeralToken   string
-	AttemptTurn      int
-	RetryDiagnostics []markdown.Diagnostic
-}
-
-// TurnOutput captures the completed result of one executor turn.
-type TurnOutput struct {
-	Summary     string
-	WorkerModel string
-	AgentOutput json.RawMessage
-}
-
-// Executor executes one leased LLM compilation, T1-repair, review, or consolidation turn.
-type Executor interface {
-	ExecuteTurn(ctx context.Context, in TurnInput) (*TurnOutput, error)
-}
-
-// CommandExecutor spawns a local CLI agent harness inside a fresh per-turn isolated HOME
-// and empty workspace directory with scrubbed environment variables and an injected MCP config
-// pointing exclusively at /worker/mcp with the ephemeral lectern_job_* token.
-type CommandExecutor struct {
-	Command        string   // executed via /bin/sh -c Command
-	WorkerModel    string   // reported in Git trailers
-	PassthroughEnv []string // explicit env var names copied from host (e.g. GEMINI_API_KEY)
-	TLSCAPath      string   // optional PEM CA bundle path exposed via SSL_CERT_FILE / LECTERN_TLS_CA
-}
-
-// ExecuteTurn creates an isolated sandbox directory, executes the configured CLI harness,
-// and unconditionally deletes the sandbox directory upon exit.
-func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*TurnOutput, error) {
-	if strings.TrimSpace(ce.Command) == "" {
-		return nil, errors.New("harness command is required")
-	}
-	sandboxRoot, err := os.MkdirTemp("", "lectern-sandbox-"+in.JobID+"-*")
-	if err != nil {
-		return nil, fmt.Errorf("create job sandbox: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(sandboxRoot) }()
-	if err := os.Chmod(sandboxRoot, 0o700); err != nil {
-		return nil, err
-	}
-
-	homeDir := filepath.Join(sandboxRoot, "home")
-	workDir := filepath.Join(sandboxRoot, "workspace")
-	for _, d := range []string{
-		homeDir,
-		filepath.Join(homeDir, ".config"),
-		filepath.Join(homeDir, ".cache"),
-		filepath.Join(homeDir, ".local", "share"),
-		workDir,
-	} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, err
-		}
-	}
-
-	mcpCfgPath := filepath.Join(sandboxRoot, "mcp.json")
-	mcpDoc := map[string]any{
-		"mcpServers": map[string]any{
-			"lectern-worker": map[string]any{
-				"type": "http",
-				"url":  in.WorkerMCPURL,
-				"headers": map[string]string{
-					"Authorization": "Bearer " + in.EphemeralToken,
-				},
-			},
-		},
-	}
-	mcpBytes, _ := json.MarshalIndent(mcpDoc, "", "  ")
-	if err := os.WriteFile(mcpCfgPath, mcpBytes, 0o600); err != nil {
-		return nil, err
-	}
-
-	promptPath := filepath.Join(sandboxRoot, "prompt.md")
-	promptText := buildTurnPrompt(in)
-	if err := os.WriteFile(promptPath, []byte(promptText), 0o600); err != nil {
-		return nil, err
-	}
-	outJSONPath := filepath.Join(sandboxRoot, "output.json")
-
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", ce.Command)
-	cmd.Dir = workDir
-	cmd.Env = ce.buildScrubbedEnv(homeDir, sandboxRoot, mcpCfgPath, promptPath, outJSONPath, in)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("harness failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-	}
-
-	var agentJSON json.RawMessage
-	if rawOut, rerr := os.ReadFile(outJSONPath); rerr == nil && json.Valid(bytes.TrimSpace(rawOut)) {
-		agentJSON = append(json.RawMessage(nil), bytes.TrimSpace(rawOut)...)
-	} else if trimmed := bytes.TrimSpace(stdout.Bytes()); len(trimmed) > 0 && json.Valid(trimmed) {
-		agentJSON = append(json.RawMessage(nil), trimmed...)
-	}
-
-	var parsed struct {
-		Summary string `json:"summary"`
-	}
-	if len(agentJSON) > 0 {
-		_ = json.Unmarshal(agentJSON, &parsed)
-	}
-	model := ce.WorkerModel
-	if model == "" {
-		model = "cli-harness"
-	}
-	return &TurnOutput{
-		Summary:     strings.TrimSpace(parsed.Summary),
-		WorkerModel: model,
-		AgentOutput: agentJSON,
-	}, nil
-}
-
-func (ce *CommandExecutor) buildScrubbedEnv(homeDir, tmpRoot, mcpCfgPath, promptPath, outJSONPath string, in TurnInput) []string {
-	pathVal := os.Getenv("PATH")
-	if pathVal == "" {
-		pathVal = "/usr/local/bin:/usr/bin:/bin"
-	}
-	env := []string{
-		"PATH=" + pathVal,
-		"HOME=" + homeDir,
-		"TMPDIR=" + tmpRoot,
-		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
-		"XDG_CACHE_HOME=" + filepath.Join(homeDir, ".cache"),
-		"XDG_DATA_HOME=" + filepath.Join(homeDir, ".local", "share"),
-		"LANG=C.UTF-8",
-		"LECTERN_JOB_ID=" + in.JobID,
-		"LECTERN_JOB_TYPE=" + in.JobType,
-		"LECTERN_PHASE=" + in.Phase,
-		"LECTERN_ROLE=" + in.Role,
-		"LECTERN_MCP_URL=" + in.WorkerMCPURL,
-		"LECTERN_JOB_TOKEN=" + in.EphemeralToken,
-		"LECTERN_MCP_CONFIG=" + mcpCfgPath,
-		"LECTERN_PROMPT_FILE=" + promptPath,
-		"LECTERN_OUTPUT_JSON=" + outJSONPath,
-		fmt.Sprintf("LECTERN_ATTEMPT_TURN=%d", in.AttemptTurn),
-	}
-	if ce.TLSCAPath != "" {
-		env = append(env,
-			"LECTERN_TLS_CA="+ce.TLSCAPath,
-			"SSL_CERT_FILE="+ce.TLSCAPath,
-		)
-	}
-	for _, key := range ce.PassthroughEnv {
-		k := strings.TrimSpace(key)
-		if k == "" {
-			continue
-		}
-		if val, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+val)
-		}
-	}
-	return env
-}
-
-func buildTurnPrompt(in TurnInput) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Lectern Worker Task (%s / %s)\n\n", in.Role, in.JobType)
-	fmt.Fprintf(&b, "- Job ID: `%s`\n- Phase: `%s`\n- Attempt turn: `%d`\n\n", in.JobID, in.Phase, in.AttemptTurn)
-	if len(in.RetryDiagnostics) > 0 {
-		diagJSON, _ := json.MarshalIndent(in.RetryDiagnostics, "", "  ")
-		b.WriteString("## Tier 1 Validation Diagnostics to Repair In-Place\n\n")
-		b.WriteString("Fix every `error` diagnostic below inside the existing worktree using MCP tools, verify `worktree_validate` passes, and exit:\n\n```json\n")
-		b.Write(diagJSON)
-		b.WriteString("\n```\n")
-	} else {
-		b.WriteString("Call `worktree_get_job` first via MCP to inspect the job payload and role instructions.\n")
-	}
-	return b.String()
-}
 
 // RunnerConfig configures the isolated worker polling and execution loop.
 type RunnerConfig struct {
@@ -210,7 +28,7 @@ type RunnerConfig struct {
 	HTTPClient        *http.Client
 	Executor          Executor
 	PollWait          time.Duration // long-poll ?wait= duration (default 5s)
-	IdleBackoff       time.Duration // sleep between empty polls or transient errors (default 500ms)
+	IdleBackoff       time.Duration // sleep between empty polls or transient errors (default 250ms)
 	HeartbeatInterval time.Duration // default 20s
 }
 
@@ -329,12 +147,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-func (r *Runner) claimJob(ctx context.Context, wait time.Duration) (*server.ClaimResponse, error) {
+func (r *Runner) claimJob(ctx context.Context, wait time.Duration) (*workerapi.ClaimResponse, error) {
 	endpoint := r.baseURL + "/internal/jobs/claim"
 	if wait > 0 {
 		endpoint += "?wait=" + wait.String()
 	}
-	body, _ := json.Marshal(server.ClaimRequest{
+	body, _ := json.Marshal(workerapi.ClaimRequest{
 		WorkerID: r.cfg.WorkerID,
 		Roles:    r.cfg.Roles,
 	})
@@ -358,14 +176,14 @@ func (r *Runner) claimJob(ctx context.Context, wait time.Duration) (*server.Clai
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("claim failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var out server.ClaimResponse
+	var out workerapi.ClaimResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (r *Runner) executeClaimedJob(ctx context.Context, claim *server.ClaimResponse) error {
+func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimResponse) error {
 	curToken := claim.EphemeralToken
 	var retryDiags []markdown.Diagnostic
 
@@ -415,7 +233,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *server.ClaimRespo
 			_ = r.sendFail(context.Background(), claim.JobID, cerr.Error(), true)
 			return cerr
 		}
-		if compResp.Outcome == "retry_t1" && compResp.EphemeralToken != "" {
+		if compResp.Outcome == workerapi.OutcomeRetryT1 && compResp.EphemeralToken != "" {
 			curToken = compResp.EphemeralToken
 			retryDiags = compResp.Diagnostics
 			continue
@@ -424,8 +242,8 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *server.ClaimRespo
 	}
 }
 
-func (r *Runner) sendHeartbeat(ctx context.Context, jobID string) (*server.HeartbeatResponse, error) {
-	body, _ := json.Marshal(server.HeartbeatRequest{WorkerID: r.cfg.WorkerID})
+func (r *Runner) sendHeartbeat(ctx context.Context, jobID string) (*workerapi.HeartbeatResponse, error) {
+	body, _ := json.Marshal(workerapi.HeartbeatRequest{WorkerID: r.cfg.WorkerID})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/internal/jobs/"+jobID+"/heartbeat", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -440,15 +258,15 @@ func (r *Runner) sendHeartbeat(ctx context.Context, jobID string) (*server.Heart
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("heartbeat status %d", resp.StatusCode)
 	}
-	var out server.HeartbeatResponse
+	var out workerapi.HeartbeatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOutput) (*server.CompleteResponse, error) {
-	payload := server.CompleteRequest{
+func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOutput) (*workerapi.CompleteResponse, error) {
+	payload := workerapi.CompleteRequest{
 		WorkerID: r.cfg.WorkerID,
 	}
 	if turnOut != nil {
@@ -472,7 +290,7 @@ func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOu
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("complete failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var out server.CompleteResponse
+	var out workerapi.CompleteResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
@@ -480,7 +298,7 @@ func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOu
 }
 
 func (r *Runner) sendFail(ctx context.Context, jobID, errMsg string, retryable bool) error {
-	body, _ := json.Marshal(server.FailRequest{
+	body, _ := json.Marshal(workerapi.FailRequest{
 		WorkerID:  r.cfg.WorkerID,
 		Error:     errMsg,
 		Retryable: retryable,

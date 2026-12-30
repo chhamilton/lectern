@@ -16,11 +16,9 @@ import (
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
-	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
-	"github.com/chhamilton/lectern/internal/schema"
 	"github.com/chhamilton/lectern/internal/state"
 )
 
@@ -48,6 +46,7 @@ type Config struct {
 	MaxT1Retries        int
 	LeaseDuration       time.Duration
 	MaintenanceInterval time.Duration
+	Now                 func() time.Time
 }
 
 // Instance holds an initialized Lectern server's databases, coordinator, and HTTP handlers.
@@ -63,7 +62,7 @@ type Instance struct {
 }
 
 // New initializes directories, repo skeleton (if empty), SQLite pools, index catch-up,
-// startup lease/commit_ready reconciliation, and public + worker HTTP handlers.
+// startup lease/commit_ready/worktree reconciliation, and public + worker HTTP handlers.
 func New(ctx context.Context, cfg Config) (*Instance, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		cfg.DataDir = "."
@@ -92,6 +91,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	if cfg.MaintenanceInterval <= 0 {
 		cfg.MaintenanceInterval = 15 * time.Second
 	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	if strings.TrimSpace(cfg.WorkerSecret) == "" {
 		return nil, errors.New("worker secret (LECTERN_WORKER_SECRET) is required")
 	}
@@ -101,7 +103,8 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, err
 	}
 
-	if err := ensureInitializedRepo(ctx, cfg.RepoRoot); err != nil {
+	repo, err := index.BootstrapRepo(ctx, cfg.RepoRoot, true)
+	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cfg.WorktreesRoot, 0o755); err != nil {
@@ -121,9 +124,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		_ = indexDB.Close()
 		return nil, err
 	}
+	stateDB.Now = cfg.Now
 
-	repo := gitops.NewRepo(cfg.RepoRoot)
-	if err := reconcileIndexOnStartup(ctx, repo, indexDB, cfg.RepoRoot); err != nil {
+	if _, _, _, err := indexDB.Reconcile(ctx, repo, cfg.RepoRoot, false); err != nil {
 		_ = stateDB.Close()
 		_ = indexDB.Close()
 		return nil, err
@@ -162,15 +165,18 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		LeaseDuration: cfg.LeaseDuration,
 		MaxMutators:   cfg.MaxMutators,
 		MaxReviewers:  cfg.MaxReviewers,
+		Now:           cfg.Now,
 		Repo:          repo,
 		IndexDB:       indexDB,
 		StateDB:       stateDB,
 		BlobStore:     blobStore,
 	})
 
-	// Startup lease & commit_ready reconciliation.
-	_, _ = coord.ReapExpiredLeases(ctx, time.Now().UTC())
-	_, _ = coord.RetryCommitReadyJobs(ctx)
+	if err := coord.RecoverStartupState(ctx); err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
 
 	pubHandler := buildPublicMux(cfg, indexDB, stateDB, blobStore, coord)
 	wrkHandler := buildWorkerMux(cfg, prefixes, indexDB, stateDB, coord)
@@ -203,35 +209,48 @@ func (inst *Instance) Close() error {
 	return firstErr
 }
 
-// Serve starts the public HTTP listener (:8080), the hot-reloaded TLS worker listener (:8081),
-// and the background maintenance loop until ctx is canceled.
+// Serve binds PublicAddr and WorkerAddr TCP listeners and runs ServeListeners until ctx is canceled.
 func (inst *Instance) Serve(ctx context.Context) error {
 	if inst.CertLoader == nil {
 		return errors.New("worker TLS certificate loader is required for Serve()")
 	}
-
 	pubLn, err := net.Listen("tcp", inst.Config.PublicAddr)
 	if err != nil {
 		return fmt.Errorf("listen public %s: %w", inst.Config.PublicAddr, err)
-	}
-	tlsCfg := &tls.Config{
-		MinVersion:     tls.VersionTLS13,
-		GetCertificate: inst.CertLoader.GetCertificate,
 	}
 	rawWrkLn, err := net.Listen("tcp", inst.Config.WorkerAddr)
 	if err != nil {
 		_ = pubLn.Close()
 		return fmt.Errorf("listen worker %s: %w", inst.Config.WorkerAddr, err)
 	}
+	return inst.ServeListeners(ctx, pubLn, rawWrkLn)
+}
+
+// ServeListeners serves the public HTTP plane on pubLn, wraps rawWrkLn in TLS 1.3 with hot-reloaded
+// certificates for the worker plane, and runs periodic lease/commit_ready maintenance until ctx is canceled.
+func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Listener) error {
+	if inst.CertLoader == nil {
+		_ = pubLn.Close()
+		_ = rawWrkLn.Close()
+		return errors.New("worker TLS certificate loader is required for ServeListeners()")
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: inst.CertLoader.GetCertificate,
+	}
 	wrkLn := tls.NewListener(rawWrkLn, tlsCfg)
 
 	pubSrv := &http.Server{
 		Handler:           inst.PublicHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 16,
 	}
 	wrkSrv := &http.Server{
 		Handler:           inst.WorkerHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 16,
 	}
 
 	errCh := make(chan error, 2)
@@ -264,7 +283,7 @@ func (inst *Instance) Serve(ctx context.Context) error {
 			_ = wrkSrv.Shutdown(shutCtx)
 			return serr
 		case <-ticker.C:
-			_, _ = inst.Coordinator.ReapExpiredLeases(ctx, time.Now().UTC())
+			_, _ = inst.Coordinator.ReapExpiredLeases(ctx, inst.Coordinator.nowUTC())
 			_, _ = inst.Coordinator.RetryCommitReadyJobs(ctx)
 		}
 	}
@@ -317,69 +336,4 @@ func buildWorkerMux(cfg Config, prefixes []netip.Prefix, indexDB *index.DB, stat
 	})
 	mux.Handle("/worker/mcp", wMCP)
 	return mux
-}
-
-func ensureInitializedRepo(ctx context.Context, repoRoot string) error {
-	pol := schema.DefaultPolicy()
-	dirs := []string{"schema", "raw", "wiki/indices", "wiki/logs"}
-	for _, d := range pol.ApprovedWikiDirs {
-		dirs = append(dirs, filepath.Join("wiki", d))
-	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(filepath.Join(repoRoot, d), 0o755); err != nil {
-			return err
-		}
-	}
-	writeIfAbsent := func(rel string, data []byte) error {
-		abs := filepath.Join(repoRoot, rel)
-		if _, err := os.Lstat(abs); err == nil {
-			return nil
-		}
-		return os.WriteFile(abs, data, 0o644)
-	}
-	if err := writeIfAbsent("schema/SCHEMA.md", schema.DefaultSchemaMarkdown()); err != nil {
-		return err
-	}
-	if err := writeIfAbsent("schema/policy.yaml", schema.DefaultPolicyYAML()); err != nil {
-		return err
-	}
-
-	repo := gitops.NewRepo(repoRoot)
-	if err := repo.InitRepo(ctx); err != nil {
-		return err
-	}
-	if head, err := repo.HeadSHA(ctx); err != nil || head == "" {
-		if _, err := index.GenerateIndices(repoRoot); err != nil {
-			return err
-		}
-		if _, err := repo.CommitAll(ctx, repoRoot, "wiki: initialize repository"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func reconcileIndexOnStartup(ctx context.Context, repo *gitops.Repo, indexDB *index.DB, repoRoot string) error {
-	headSHA, err := repo.HeadSHA(ctx)
-	if err != nil || headSHA == "" {
-		return indexDB.RebuildFull(ctx, repoRoot, "")
-	}
-	indexedSHA, err := indexDB.GetIndexedCommitSHA(ctx)
-	if err != nil {
-		return err
-	}
-	if indexedSHA == headSHA {
-		return nil
-	}
-	if indexedSHA != "" && repo.IsAncestor(ctx, indexedSHA, headSHA) {
-		diffs, derr := repo.DiffNameStatus(ctx, indexedSHA, headSHA)
-		if derr == nil {
-			changes := make([]index.FileChange, len(diffs))
-			for i, d := range diffs {
-				changes[i] = index.FileChange{Status: d.Status, Path: d.Path}
-			}
-			return indexDB.ApplyIncremental(ctx, repoRoot, headSHA, changes)
-		}
-	}
-	return indexDB.RebuildFull(ctx, repoRoot, headSHA)
 }
