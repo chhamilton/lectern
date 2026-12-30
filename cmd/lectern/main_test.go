@@ -104,6 +104,12 @@ func TestCLILifecycle(t *testing.T) {
 	if code, out, errOut := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "rebuilt full index") {
 		t.Fatalf("reindex full failed: %d out=%q err=%q", code, out, errOut)
 	}
+	// M1-P1-1: lectern reindex must leave git working tree completely clean by default.
+	statusCmd := exec.Command("git", "status", "--porcelain")
+	statusCmd.Dir = repo
+	if statusOut, err := statusCmd.CombinedOutput(); err != nil || strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("expected clean git working tree after default reindex, got %q (%v)", statusOut, err)
+	}
 	if code, out, _ := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "already up to date") {
 		t.Fatalf("reindex up-to-date failed: %d %q", code, out)
 	}
@@ -124,13 +130,23 @@ func TestCLILifecycle(t *testing.T) {
 		t.Fatal("expected error with missing query")
 	}
 
-	// Rename across subdirectories + incremental reindex.
+	// Rename across subdirectories + incremental reindex + verify updated --type hub filter.
 	if code, out, errOut := execRun(t, "rename", "--repo", repo, "wiki/concepts/fts5.md", "wiki/hubs/fts5.md"); code != 0 || !strings.Contains(out, "1 refs rewritten") {
 		t.Fatalf("rename failed: %d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "validate", "--repo", repo); code != 0 || !strings.Contains(out, "validation passed") {
+		t.Fatalf("post-rename validate failed: %d out=%q err=%q", code, out, errOut)
 	}
 	gitCommitAll(t, repo, "rename fts5 to hubs")
 	if code, out, errOut := execRun(t, "reindex", "--repo", repo, "--db", dbPath); code != 0 || !strings.Contains(out, "incrementally indexed") {
 		t.Fatalf("incremental reindex failed: %d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "search", "--db", dbPath, "--type", "hub", "--json", "fts5"); code != 0 || !strings.Contains(out, "wiki/hubs/fts5.md") {
+		t.Fatalf("expected renamed page under --type hub, got code=%d out=%s err=%s", code, out, errOut)
+	}
+	// Explicit --generate-indices=true works when opted in.
+	if code, _, errOut := execRun(t, "reindex", "--repo", repo, "--db", dbPath, "--generate-indices=true"); code != 0 {
+		t.Fatalf("explicit --generate-indices=true failed: %d %s", code, errOut)
 	}
 
 	// Negative JSON validation check.

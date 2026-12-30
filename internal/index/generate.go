@@ -42,16 +42,31 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 	allExisting := make(map[string]struct{})
 	var allPages []*markdown.ParsedPage
 
+	wikiRoot := filepath.Join(repoRoot, "wiki")
+	if fi, serr := os.Lstat(wikiRoot); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki")
+	}
+
 	for _, cat := range indexCategories {
-		dir := filepath.Join(repoRoot, "wiki", cat.Dir)
-		entries, err := os.ReadDir(dir)
-		if os.IsNotExist(err) {
+		dir := filepath.Join(wikiRoot, cat.Dir)
+		dfi, serr := os.Lstat(dir)
+		if os.IsNotExist(serr) {
 			continue
 		}
+		if serr != nil {
+			return nil, serr
+		}
+		if dfi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/%s", cat.Dir)
+		}
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return nil, err
 		}
 		for _, ent := range entries {
+			if ent.Type()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/%s/%s", cat.Dir, ent.Name())
+			}
 			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 				continue
 			}
@@ -144,6 +159,7 @@ func (db *DB) CountUnresolvedRedLinks(ctx context.Context) (int, error) {
 }
 
 // AppendMonthlyLog appends a compact structured entry to wiki/logs/YYYY-MM.md.
+// Entries are single-line sanitized and idempotent by ChangeID across push/commit retries.
 func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 	ts := entry.Timestamp
 	if ts.IsZero() {
@@ -158,10 +174,26 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 		return "", err
 	}
 	var existing []byte
-	if data, err := os.ReadFile(absPath); err == nil {
+	if fi, serr := os.Lstat(absPath); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("T1-PATH: symbolic link forbidden: %s", relPath)
+		}
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			return "", err
+		}
 		existing = data
-	} else if !os.IsNotExist(err) {
-		return "", err
+	} else if !os.IsNotExist(serr) {
+		return "", serr
+	}
+
+	changeID := sanitizeLogField(entry.ChangeID)
+	submittedBy := sanitizeLogField(entry.SubmittedBy)
+	reviewTier := sanitizeLogField(entry.ReviewTier)
+	summary := sanitizeLogField(entry.Summary)
+
+	if changeID != "" && len(existing) > 0 && strings.Contains(string(existing), " · `"+changeID+"` · ") {
+		return relPath, nil
 	}
 
 	var buf bytes.Buffer
@@ -177,17 +209,26 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 
 	var pathStr string
 	if len(entry.Paths) > 0 {
-		sorted := append([]string(nil), entry.Paths...)
+		sorted := make([]string, 0, len(entry.Paths))
+		for _, p := range entry.Paths {
+			sorted = append(sorted, sanitizeLogField(p))
+		}
 		slices.Sort(sorted)
 		pathStr = " (" + strings.Join(sorted, ", ") + ")"
 	}
 	fmt.Fprintf(&buf, "- `%s` **Tier %s** · `%s` · by `%s`: %s%s\n",
-		ts.Format(time.RFC3339), entry.ReviewTier, entry.ChangeID, entry.SubmittedBy, entry.Summary, pathStr)
+		ts.Format(time.RFC3339), reviewTier, changeID, submittedBy, summary, pathStr)
 
 	if err := os.WriteFile(absPath, buf.Bytes(), 0o644); err != nil {
 		return "", err
 	}
 	return relPath, nil
+}
+
+func sanitizeLogField(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func writeIfChanged(absPath string, next []byte) (bool, error) {

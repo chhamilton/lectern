@@ -52,45 +52,47 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 	oldAbs := filepath.Join(repoRoot, filepath.FromSlash(oldRel))
 	newAbs := filepath.Join(repoRoot, filepath.FromSlash(newRel))
 
+	oldInfo, err := os.Lstat(oldAbs)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", oldRel, err)
+	}
+	if oldInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", oldRel)
+	}
 	origBytes, err := os.ReadFile(oldAbs)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", oldRel, err)
 	}
-	if _, err := os.Stat(newAbs); err == nil {
+	if _, err := os.Lstat(newAbs); err == nil {
 		return nil, fmt.Errorf("destination %s already exists", newRel)
 	}
 
-	// Rewrite outbound links and sources inside the moved file.
+	// Rewrite outbound links, frontmatter type (on cross-dir moves), and sources inside the moved file.
 	movedBytes, outboundCount, err := rewriteMovedFile(oldRel, newRel, origBytes)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(newAbs), err)
-	}
-	if err := os.WriteFile(newAbs, movedBytes, 0o644); err != nil {
-		return nil, fmt.Errorf("write %s: %w", newRel, err)
-	}
-	if err := os.Remove(oldAbs); err != nil {
-		return nil, fmt.Errorf("remove %s: %w", oldRel, err)
-	}
-
-	result := &RenameResult{
-		OldPath:       oldRel,
-		NewPath:       newRel,
-		UpdatedFiles:  []string{newRel},
-		RewrittenRefs: outboundCount,
-	}
-
-	// Scan every non-generated wiki/ file in the worktree (overlaying uncommitted edits)
-	// and rewrite inbound inline link destinations targeting oldRel.
-	wikiFiles, _, err := walkRepoFiles(repoRoot)
+	// Scan every non-generated wiki/ file in the worktree first so symlinks or parse/read failures
+	// abort cleanly before mutating any file on disk.
+	wikiFiles, _, symlinks, err := walkRepoFiles(repoRoot)
 	if err != nil {
 		return nil, err
 	}
+	if len(symlinks) > 0 {
+		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", symlinks[0])
+	}
+
+	type pendingWrite struct {
+		rel  string
+		abs  string
+		data []byte
+		refs int
+	}
+	var inboundWrites []pendingWrite
+
 	for _, rel := range sortedKeys(wikiFiles) {
-		if rel == newRel || IsGeneratedPath(rel) {
+		if rel == oldRel || rel == newRel || IsGeneratedPath(rel) {
 			continue
 		}
 		abs := wikiFiles[rel]
@@ -119,16 +121,74 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 		if len(reps) == 0 {
 			continue
 		}
-		updated := applyReplacements(data, reps)
-		if werr := os.WriteFile(abs, updated, 0o644); werr != nil {
-			return nil, fmt.Errorf("update inbound links in %s: %w", rel, werr)
+		inboundWrites = append(inboundWrites, pendingWrite{
+			rel:  rel,
+			abs:  abs,
+			data: applyReplacements(data, reps),
+			refs: len(reps),
+		})
+	}
+
+	if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(newAbs), err)
+	}
+	if err := writeFileAtomic(newAbs, movedBytes); err != nil {
+		return nil, fmt.Errorf("write %s: %w", newRel, err)
+	}
+
+	result := &RenameResult{
+		OldPath:       oldRel,
+		NewPath:       newRel,
+		UpdatedFiles:  []string{newRel},
+		RewrittenRefs: outboundCount,
+	}
+
+	for _, pw := range inboundWrites {
+		if err := writeFileAtomic(pw.abs, pw.data); err != nil {
+			return nil, fmt.Errorf("update inbound links in %s: %w", pw.rel, err)
 		}
-		result.UpdatedFiles = append(result.UpdatedFiles, rel)
-		result.RewrittenRefs += len(reps)
+		result.UpdatedFiles = append(result.UpdatedFiles, pw.rel)
+		result.RewrittenRefs += pw.refs
+	}
+
+	// Remove oldAbs last after newAbs and all inbound link rewrites are atomically committed on disk.
+	if err := os.Remove(oldAbs); err != nil {
+		return nil, fmt.Errorf("remove %s: %w", oldRel, err)
 	}
 
 	slices.Sort(result.UpdatedFiles)
 	return result, nil
+}
+
+func writeFileAtomic(targetAbs string, data []byte) error {
+	dir := filepath.Dir(targetAbs)
+	tmp, err := os.CreateTemp(dir, ".lectern-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetAbs); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func rewriteMovedFile(oldRel, newRel string, data []byte) ([]byte, int, error) {
@@ -142,6 +202,16 @@ func rewriteMovedFile(oldRel, newRel string, data []byte) ([]byte, int, error) {
 	}
 
 	rewritten := 0
+	rewriteFM := false
+
+	// Align frontmatter type when moving across standard wiki/<dir>/ subdirectories.
+	if parts := strings.Split(newRel, "/"); len(parts) == 3 {
+		if wantType, ok := DirToPageType(parts[1]); ok && fm.Type != wantType {
+			fm.Type = wantType
+			rewriteFM = true
+		}
+	}
+
 	// Recompute relative sources: entries if directory depth changed.
 	if len(fm.Sources) > 0 {
 		newSources := make([]string, len(fm.Sources))
@@ -151,6 +221,7 @@ func rewriteMovedFile(oldRel, newRel string, data []byte) ([]byte, int, error) {
 				recomputed := RelativeLinkPath(newRel, res.CanonicalPath, res.Fragment)
 				if recomputed != s {
 					rewritten++
+					rewriteFM = true
 				}
 				newSources[i] = recomputed
 			} else {
@@ -184,9 +255,9 @@ func rewriteMovedFile(oldRel, newRel string, data []byte) ([]byte, int, error) {
 	}
 	newBody := applyReplacements(body, bodyReps)
 
-	// Only re-serialize frontmatter if sources changed (preserves exact formatting otherwise).
+	// Only re-serialize frontmatter if type or sources changed (preserves exact formatting on same-dir moves).
 	var newHeader []byte
-	if path.Dir(oldRel) != path.Dir(newRel) && len(fm.Sources) > 0 {
+	if rewriteFM {
 		newHeader, err = CanonicalizeWikiFrontmatter(fm)
 		if err != nil {
 			return nil, 0, err

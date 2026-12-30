@@ -69,10 +69,10 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 			return "", err
 		}
 	} else {
-		// Detect empty job branch with zero commits ahead of repo HEAD (no-op).
+		// Detect empty/lagging job branch with zero commits ahead of repo HEAD (no-op).
 		baseSHA, berr := r.HeadSHA(ctx)
 		jobSHA, jerr := r.HeadSHAIn(ctx, opts.WorktreePath)
-		if berr == nil && jerr == nil && baseSHA == jobSHA {
+		if berr == nil && jerr == nil && (baseSHA == jobSHA || r.IsAncestor(ctx, jobSHA, baseSHA)) {
 			return "", ErrNoChanges
 		}
 	}
@@ -110,10 +110,21 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 			}
 		}
 
+		// Guard against zero net commits ahead of targetRef after rebase so commit --amend
+		// can never rewrite targetRef's tip commit.
+		ahead, aerr := r.RevListCount(ctx, opts.WorktreePath, targetRef+"..HEAD")
+		if aerr != nil {
+			opts.Mutex.Unlock()
+			return "", aerr
+		}
+		if ahead == 0 {
+			opts.Mutex.Unlock()
+			return "", ErrNoChanges
+		}
+
 		// Re-run Tier 1 validation after rebase.
 		if opts.ValidateFn != nil {
 			if verr := opts.ValidateFn(ctx, opts.WorktreePath); verr != nil {
-				// Restore worktree to pre-rebase tip is safe because we're about to discard worktree on requeue.
 				opts.Mutex.Unlock()
 				return "", &RebaseConflictError{
 					NewOriginSHA: newOriginSHA,
@@ -122,18 +133,33 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 			}
 		}
 
+		// Snapshot pure content commit SHA before GenerateFn + commit --amend so any
+		// generation or push failure resets the worktree cleanly back to pure content.
+		preGenSHA, err := r.HeadSHAIn(ctx, opts.WorktreePath)
+		if err != nil {
+			opts.Mutex.Unlock()
+			return "", err
+		}
+		resetPreGen := func() {
+			_, _, _ = r.run(ctx, opts.WorktreePath, "reset", "--hard", preGenSHA)
+			_, _, _ = r.run(ctx, opts.WorktreePath, "clean", "-fd")
+		}
+
 		// Regenerate deterministic index/indices/logs and amend into the same single commit.
 		if opts.GenerateFn != nil {
 			if gerr := opts.GenerateFn(ctx, opts.WorktreePath); gerr != nil {
+				resetPreGen()
 				opts.Mutex.Unlock()
 				return "", fmt.Errorf("generate indices/logs: %w", gerr)
 			}
 		}
 		if _, stderr, aerr := r.run(ctx, opts.WorktreePath, "add", "-A"); aerr != nil {
+			resetPreGen()
 			opts.Mutex.Unlock()
 			return "", fmt.Errorf("git add generated files: %w (%s)", aerr, strings.TrimSpace(stderr))
 		}
 		if _, stderr, cerr := r.run(ctx, opts.WorktreePath, "commit", "--amend", "-m", opts.Message); cerr != nil {
+			resetPreGen()
 			opts.Mutex.Unlock()
 			return "", fmt.Errorf("git commit --amend: %w (%s)", cerr, strings.TrimSpace(stderr))
 		}
@@ -143,6 +169,7 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 			refspec := opts.BranchName + ":refs/heads/" + r.Branch
 			_, stderr, perr := r.runRemote(ctx, opts.WorktreePath, "push", r.Remote, refspec)
 			if perr != nil {
+				resetPreGen()
 				lowerErr := strings.ToLower(stderr)
 				isNonFF := strings.Contains(lowerErr, "non-fast-forward") ||
 					strings.Contains(lowerErr, "fetch first") ||

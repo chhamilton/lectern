@@ -3,6 +3,7 @@ package markdown
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -24,7 +25,8 @@ type ResolvedLink struct {
 	RawDest       string
 }
 
-var forbiddenSchemes = []string{"javascript:", "data:", "vbscript:"}
+// rfc3986SchemeRe matches any leading RFC 3986 URI scheme ("scheme:").
+var rfc3986SchemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
 
 // SplitFragment splits a destination into path and fragment (without leading '#').
 func SplitFragment(rawDest string) (pathPart, fragment string) {
@@ -34,18 +36,26 @@ func SplitFragment(rawDest string) (pathPart, fragment string) {
 	return rawDest, ""
 }
 
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyAndResolveLink validates a link destination relative to sourceCanonicalPath.
-// It rejects forbidden schemes, absolute paths, and traversal outside wiki/ or raw/.
+// It rejects ASCII control bytes, non-allowlisted RFC 3986 schemes (including single-slash
+// schemes such as file:/... or blob:...), colons in internal paths, absolute paths,
+// and traversal outside wiki/ or raw/.
 func ClassifyAndResolveLink(sourceCanonicalPath, rawDest string) (ResolvedLink, error) {
+	if hasASCIIControl(rawDest) {
+		return ResolvedLink{}, fmt.Errorf("control characters are forbidden in link destination %q", rawDest)
+	}
 	trimmed := strings.TrimSpace(rawDest)
 	if trimmed == "" {
 		return ResolvedLink{}, fmt.Errorf("empty link destination")
-	}
-	lower := strings.ToLower(trimmed)
-	for _, s := range forbiddenSchemes {
-		if strings.HasPrefix(lower, s) {
-			return ResolvedLink{}, fmt.Errorf("forbidden URI scheme in %q", trimmed)
-		}
 	}
 	if strings.HasPrefix(trimmed, "#") {
 		return ResolvedLink{
@@ -55,11 +65,15 @@ func ClassifyAndResolveLink(sourceCanonicalPath, rawDest string) (ResolvedLink, 
 			RawDest:       trimmed,
 		}, nil
 	}
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
-		return ResolvedLink{
-			Kind:    LinkKindExternal,
-			RawDest: trimmed,
-		}, nil
+	lower := strings.ToLower(trimmed)
+	if rfc3986SchemeRe.MatchString(trimmed) {
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+			return ResolvedLink{
+				Kind:    LinkKindExternal,
+				RawDest: trimmed,
+			}, nil
+		}
+		return ResolvedLink{}, fmt.Errorf("unsupported or forbidden URI scheme in %q", trimmed)
 	}
 	if strings.Contains(trimmed, "://") {
 		return ResolvedLink{}, fmt.Errorf("unsupported URI scheme in %q", trimmed)
@@ -68,6 +82,9 @@ func ClassifyAndResolveLink(sourceCanonicalPath, rawDest string) (ResolvedLink, 
 		return ResolvedLink{}, fmt.Errorf("internal link %q must use POSIX forward slashes", trimmed)
 	}
 	pathPart, frag := SplitFragment(trimmed)
+	if strings.ContainsRune(pathPart, ':') {
+		return ResolvedLink{}, fmt.Errorf("colon is forbidden in internal link path %q", trimmed)
+	}
 	if path.IsAbs(pathPart) || strings.HasPrefix(pathPart, "/") {
 		return ResolvedLink{}, fmt.Errorf("absolute path %q is forbidden", trimmed)
 	}

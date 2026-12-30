@@ -58,25 +58,55 @@ type ValidateChangesOpts struct {
 }
 
 var (
-	validSlugRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.md$`)
-	validTagRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
-	validSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	validTypes    = []string{"entity", "concept", "source", "synthesis", "hub"}
-	validStatuses = []string{"active", "stub", "deprecated", "disputed"}
-	validTrusts   = []string{"owner_trusted", "external_untrusted"}
+	validSlugRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.md$`)
+	validRawPathRe = regexp.MustCompile(`^raw/[0-9]{4}/(0[1-9]|1[0-2])/[a-z0-9][a-z0-9-]*\.md$`)
+	validTagRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	validSHA256Re  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	validTypes     = []string{"entity", "concept", "source", "synthesis", "hub"}
+	validStatuses  = []string{"active", "stub", "deprecated", "disputed"}
+	validTrusts    = []string{"owner_trusted", "external_untrusted"}
+
+	standardDirToType = map[string]string{
+		"entities":  "entity",
+		"concepts":  "concept",
+		"sources":   "source",
+		"syntheses": "synthesis",
+		"hubs":      "hub",
+	}
 )
+
+// DirToPageType returns the canonical frontmatter type for a standard wiki/<dir>/ subdirectory.
+func DirToPageType(dir string) (string, bool) {
+	t, ok := standardDirToType[dir]
+	return t, ok
+}
 
 // ValidateRepo validates every wiki/ and raw/ Markdown file inside repoRoot against policy.
 func ValidateRepo(repoRoot, blobsRoot string, policy *schema.Policy) ([]Diagnostic, error) {
+	diags, _, err := validateRepoInternal(repoRoot, blobsRoot, policy)
+	return diags, err
+}
+
+func validateRepoInternal(repoRoot, blobsRoot string, policy *schema.Policy) ([]Diagnostic, map[string]*ParsedPage, error) {
 	if policy == nil {
 		policy = schema.DefaultPolicy()
 	}
-	wikiFiles, rawFiles, err := walkRepoFiles(repoRoot)
+	wikiFiles, rawFiles, symlinks, err := walkRepoFiles(repoRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var diags []Diagnostic
+	slices.Sort(symlinks)
+	for _, sym := range symlinks {
+		diags = append(diags, Diagnostic{
+			RuleID:   "T1-PATH",
+			Path:     sym,
+			Severity: SeverityError,
+			Message:  "symbolic links are forbidden in repository",
+		})
+	}
+
 	parsedWiki := make(map[string]*ParsedPage, len(wikiFiles))
 	allExisting := make(map[string]struct{}, len(wikiFiles)+len(rawFiles))
 	for p := range rawFiles {
@@ -86,11 +116,11 @@ func ValidateRepo(repoRoot, blobsRoot string, policy *schema.Policy) ([]Diagnost
 		allExisting[p] = struct{}{}
 	}
 
-	// Validate raw/ files and blob references.
-	for rel, abs := range rawFiles {
-		data, rerr := os.ReadFile(abs)
+	// Validate raw/ files and blob references in deterministic path order.
+	for _, rel := range sortedKeys(rawFiles) {
+		data, rerr := os.ReadFile(rawFiles[rel])
 		if rerr != nil {
-			return nil, rerr
+			return nil, nil, rerr
 		}
 		diags = append(diags, validateRawFile(rel, data, blobsRoot)...)
 	}
@@ -106,7 +136,7 @@ func ValidateRepo(repoRoot, blobsRoot string, policy *schema.Policy) ([]Diagnost
 
 		data, rerr := os.ReadFile(wikiFiles[rel])
 		if rerr != nil {
-			return nil, rerr
+			return nil, nil, rerr
 		}
 		pg, perr := ParseWikiPage(rel, data)
 		if perr != nil {
@@ -140,11 +170,11 @@ func ValidateRepo(repoRoot, blobsRoot string, policy *schema.Policy) ([]Diagnost
 		}
 	}
 
-	return diags, nil
+	return diags, parsedWiki, nil
 }
 
 // ValidateWorktreeChanges enforces T1-PATH (when EnforceRoles is true), T1-DELETE,
-// and full repository invariants over the resulting worktree state.
+// and full repository invariants over the resulting worktree state in a single repo pass.
 func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 	policy := opts.Policy
 	if policy == nil {
@@ -177,14 +207,12 @@ func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 		}
 	}
 
-	// Verify T1-DELETE split/merge invariants for deletions declaring ReplacedByPaths.
-	if len(opts.Deleted) > 0 {
-		diags = append(diags, validateDeletes(opts.RepoRoot, opts.Deleted)...)
-	}
-
-	repoDiags, err := ValidateRepo(opts.RepoRoot, opts.BlobsRoot, policy)
+	repoDiags, parsedWiki, err := validateRepoInternal(opts.RepoRoot, opts.BlobsRoot, policy)
 	if err != nil {
 		return nil, err
+	}
+	if len(opts.Deleted) > 0 {
+		diags = append(diags, validateDeletes(parsedWiki, opts.Deleted)...)
 	}
 	diags = append(diags, repoDiags...)
 	return diags, nil
@@ -246,11 +274,12 @@ func validateFrontmatter(pg *ParsedPage, policy *schema.Policy) []Diagnostic {
 	}
 	if !slices.Contains(validTypes, fm.Type) {
 		addErr(fmt.Sprintf("invalid type %q", fm.Type))
-	} else {
-		// Directory name aligns with type pluralization where standard.
-		dir := strings.Split(pg.Path, "/")[1]
+	} else if parts := strings.Split(pg.Path, "/"); len(parts) >= 2 {
+		dir := parts[1]
 		if !policy.IsApprovedWikiDir(dir) {
 			addErr(fmt.Sprintf("unapproved directory %q", dir))
+		} else if wantType, ok := DirToPageType(dir); ok && fm.Type != wantType {
+			addErr(fmt.Sprintf("page in wiki/%s/ must have frontmatter type %q (got %q)", dir, wantType, fm.Type))
 		}
 	}
 	if !slices.Contains(validStatuses, fm.Status) {
@@ -344,8 +373,20 @@ func validateSize(pg *ParsedPage, policy *schema.Policy) []Diagnostic {
 
 func validateLinksAndSources(pg *ParsedPage, allExisting map[string]struct{}) []Diagnostic {
 	var diags []Diagnostic
-	addErr := func(msg string) {
-		diags = append(diags, Diagnostic{RuleID: "T1-LINKS", Path: pg.Path, Severity: SeverityError, Message: msg})
+	seen := make(map[string]struct{})
+	addDiag := func(sev Severity, msg string) {
+		key := string(sev) + ":" + msg
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		diags = append(diags, Diagnostic{RuleID: "T1-LINKS", Path: pg.Path, Severity: sev, Message: msg})
+	}
+	addErr := func(msg string) { addDiag(SeverityError, msg) }
+
+	// Reject raw HTML blocks and inline HTML tags in wiki pages (blocks <img src="..."> PR/UI exfiltration & XSS).
+	if pg.RawHTMLCount > 0 {
+		addErr("raw HTML is forbidden in wiki pages; use standard CommonMark/GFM syntax")
 	}
 
 	// Validate frontmatter sources: entries.
@@ -376,51 +417,70 @@ func validateLinksAndSources(pg *ParsedPage, allExisting map[string]struct{}) []
 		}
 	}
 
-	// Validate inline links & images.
-	for _, l := range pg.Links {
-		if l.Err != nil {
-			addErr(l.Err.Error())
-			continue
+	checkDest := func(isImage bool, rawDest string) {
+		if isImage {
+			addErr(fmt.Sprintf("markdown image embed %q is forbidden", rawDest))
+			return
 		}
-		if l.Span.IsImage && l.Resolved.Kind == LinkKindExternal {
-			addErr(fmt.Sprintf("external image embed %q is forbidden", l.Span.RawDest))
-			continue
+		res, err := ClassifyAndResolveLink(pg.Path, rawDest)
+		if err != nil {
+			addErr(err.Error())
+			return
 		}
-		switch l.Resolved.Kind {
+		switch res.Kind {
 		case LinkKindRaw:
-			if _, ok := allExisting[l.Resolved.CanonicalPath]; !ok {
-				addErr(fmt.Sprintf("broken raw/ link %q (resolved %s)", l.Span.RawDest, l.Resolved.CanonicalPath))
+			if _, ok := allExisting[res.CanonicalPath]; !ok {
+				addErr(fmt.Sprintf("broken raw/ link %q (resolved %s)", rawDest, res.CanonicalPath))
 			}
 		case LinkKindWiki:
-			if _, ok := allExisting[l.Resolved.CanonicalPath]; !ok {
-				diags = append(diags, Diagnostic{
-					RuleID:   "T1-LINKS",
-					Path:     pg.Path,
-					Severity: SeverityWarn,
-					Message:  fmt.Sprintf("unresolved wiki red link %q (resolved %s)", l.Span.RawDest, l.Resolved.CanonicalPath),
-				})
+			if _, ok := allExisting[res.CanonicalPath]; !ok {
+				addDiag(SeverityWarn, fmt.Sprintf("unresolved wiki red link %q (resolved %s)", rawDest, res.CanonicalPath))
 			}
 		}
+	}
+
+	// Validate every goldmark AST link/image/autolink (covers inline, reference ![x][1], shortcut, and <x ![...] >).
+	for _, al := range pg.ASTLinks {
+		checkDest(al.IsImage, al.RawDest)
+	}
+	// Also validate all byte-scanned inline links/images.
+	for _, l := range pg.Links {
+		checkDest(l.Span.IsImage, l.Span.RawDest)
 	}
 	return diags
 }
 
 func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
+	var diags []Diagnostic
+	if !validRawPathRe.MatchString(rel) {
+		diags = append(diags, Diagnostic{
+			RuleID:   "T1-PATH",
+			Path:     rel,
+			Severity: SeverityError,
+			Message:  fmt.Sprintf("raw file path %q must match raw/YYYY/MM/<slug>.md", rel),
+		})
+	}
 	fmRaw, _, _, err := SplitFrontmatter(data)
 	if err != nil {
-		return []Diagnostic{{RuleID: "T1-FM-SCHEMA", Path: rel, Severity: SeverityError, Message: err.Error()}}
+		return append(diags, Diagnostic{RuleID: "T1-FM-SCHEMA", Path: rel, Severity: SeverityError, Message: err.Error()})
 	}
 	fm, err := DecodeRawFrontmatter(fmRaw)
 	if err != nil {
-		return []Diagnostic{{RuleID: "T1-FM-SCHEMA", Path: rel, Severity: SeverityError, Message: err.Error()}}
+		return append(diags, Diagnostic{RuleID: "T1-FM-SCHEMA", Path: rel, Severity: SeverityError, Message: err.Error()})
 	}
-	var diags []Diagnostic
 	if strings.TrimSpace(fm.Title) == "" || strings.TrimSpace(fm.SubmittedBy) == "" || strings.TrimSpace(fm.IngestedAt) == "" {
 		diags = append(diags, Diagnostic{
 			RuleID:   "T1-FM-SCHEMA",
 			Path:     rel,
 			Severity: SeverityError,
 			Message:  "raw frontmatter requires title, submitted_by, and ingested_at",
+		})
+	} else if _, err := time.Parse(time.RFC3339, fm.IngestedAt); err != nil {
+		diags = append(diags, Diagnostic{
+			RuleID:   "T1-FM-SCHEMA",
+			Path:     rel,
+			Severity: SeverityError,
+			Message:  fmt.Sprintf("invalid raw ingested_at %q: must be RFC3339", fm.IngestedAt),
 		})
 	}
 	if !slices.Contains(validTrusts, fm.TrustLevel) {
@@ -429,6 +489,14 @@ func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
 			Path:     rel,
 			Severity: SeverityError,
 			Message:  fmt.Sprintf("invalid raw trust_level %q", fm.TrustLevel),
+		})
+	}
+	if fm.BlobMime != "" && fm.BlobSHA256 == "" {
+		diags = append(diags, Diagnostic{
+			RuleID:   "T1-RAW-BLOB",
+			Path:     rel,
+			Severity: SeverityError,
+			Message:  "blob_mime set without blob_sha256",
 		})
 	}
 	if fm.BlobSHA256 != "" {
@@ -454,13 +522,10 @@ func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
 	return diags
 }
 
-func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
-	wikiFiles, _, err := walkRepoFiles(repoRoot)
-	if err != nil {
-		return []Diagnostic{{RuleID: "T1-DELETE", Path: ".", Severity: SeverityError, Message: err.Error()}}
-	}
-
+func validateDeletes(parsedWiki map[string]*ParsedPage, deletes []DeleteCheck) []Diagnostic {
 	var diags []Diagnostic
+	wikiPaths := sortedKeys(parsedWiki)
+
 	for _, del := range deletes {
 		if len(del.ReplacedByPaths) == 0 {
 			continue // Bare delete routes to Tier C; T1-DELETE applies when replacement targets are claimed.
@@ -469,7 +534,7 @@ func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
 		retainedSources := make(map[string]struct{})
 		for _, target := range del.ReplacedByPaths {
 			tClean := path.Clean(strings.TrimPrefix(target, "/"))
-			abs, ok := wikiFiles[tClean]
+			pg, ok := parsedWiki[tClean]
 			if !ok {
 				diags = append(diags, Diagnostic{
 					RuleID:   "T1-DELETE",
@@ -477,15 +542,6 @@ func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
 					Severity: SeverityError,
 					Message:  fmt.Sprintf("replacement target %s does not exist in worktree", tClean),
 				})
-				continue
-			}
-			data, rerr := os.ReadFile(abs)
-			if rerr != nil {
-				diags = append(diags, Diagnostic{RuleID: "T1-DELETE", Path: delClean, Severity: SeverityError, Message: rerr.Error()})
-				continue
-			}
-			pg, perr := ParseWikiPage(tClean, data)
-			if perr != nil {
 				continue
 			}
 			for _, s := range pg.FM.Sources {
@@ -496,18 +552,11 @@ func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
 		}
 
 		// Ensure zero inbound links in remaining worktree files still point at delClean.
-		for rel, abs := range wikiFiles {
-			if IsGeneratedPath(rel) {
+		for _, rel := range wikiPaths {
+			if rel == delClean {
 				continue
 			}
-			data, rerr := os.ReadFile(abs)
-			if rerr != nil {
-				continue
-			}
-			pg, perr := ParseWikiPage(rel, data)
-			if perr != nil {
-				continue
-			}
+			pg := parsedWiki[rel]
 			for _, l := range pg.Links {
 				if l.Err == nil && l.Resolved.Kind == LinkKindWiki && l.Resolved.CanonicalPath == delClean {
 					diags = append(diags, Diagnostic{
@@ -522,14 +571,22 @@ func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
 
 		// Verify all sources from the deleted page are retained in replaced_by_paths.
 		var origSources []string
-		if len(del.OriginalSources) > 0 {
+		hasOrigSources := false
+		if del.OriginalSources != nil {
 			origSources = del.OriginalSources
-		} else if origAbs, ok := wikiFiles[delClean]; ok {
-			if data, rerr := os.ReadFile(origAbs); rerr == nil {
-				if pg, perr := ParseWikiPage(delClean, data); perr == nil {
-					origSources = pg.FM.Sources
-				}
-			}
+			hasOrigSources = true
+		} else if origPg, ok := parsedWiki[delClean]; ok {
+			origSources = origPg.FM.Sources
+			hasOrigSources = true
+		}
+		if !hasOrigSources {
+			diags = append(diags, Diagnostic{
+				RuleID:   "T1-DELETE",
+				Path:     delClean,
+				Severity: SeverityError,
+				Message:  fmt.Sprintf("cannot verify source retention for deleted page %s: pre-delete OriginalSources not provided", delClean),
+			})
+			continue
 		}
 		for _, s := range origSources {
 			canon := s
@@ -551,8 +608,9 @@ func validateDeletes(repoRoot string, deletes []DeleteCheck) []Diagnostic {
 	return diags
 }
 
-// walkRepoFiles returns maps of canonical repo-root path -> absolute path for wiki/ and raw/ markdown files.
-func walkRepoFiles(repoRoot string) (wikiFiles, rawFiles map[string]string, err error) {
+// walkRepoFiles returns maps of canonical repo-root path -> absolute path for wiki/ and raw/
+// markdown files, plus any symlink paths encountered under wiki/, raw/, or schema/ (never followed).
+func walkRepoFiles(repoRoot string) (wikiFiles, rawFiles map[string]string, symlinks []string, err error) {
 	wikiFiles = make(map[string]string)
 	rawFiles = make(map[string]string)
 
@@ -562,16 +620,33 @@ func walkRepoFiles(repoRoot string) (wikiFiles, rawFiles map[string]string, err 
 	}{
 		{"wiki", wikiFiles},
 		{"raw", rawFiles},
+		{"schema", nil},
 	} {
 		dir := filepath.Join(repoRoot, root.sub)
-		if _, serr := os.Stat(dir); os.IsNotExist(serr) {
+		fi, serr := os.Lstat(dir)
+		if os.IsNotExist(serr) {
+			continue
+		}
+		if serr != nil {
+			return nil, nil, nil, serr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			symlinks = append(symlinks, root.sub)
 			continue
 		}
 		werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, wErr error) error {
 			if wErr != nil {
 				return wErr
 			}
-			if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+			if d.Type()&fs.ModeSymlink != 0 {
+				rel, rerr := filepath.Rel(repoRoot, p)
+				if rerr != nil {
+					return rerr
+				}
+				symlinks = append(symlinks, filepath.ToSlash(rel))
+				return nil
+			}
+			if d.IsDir() || root.dst == nil || !strings.HasSuffix(d.Name(), ".md") {
 				return nil
 			}
 			rel, rerr := filepath.Rel(repoRoot, p)
@@ -582,10 +657,10 @@ func walkRepoFiles(repoRoot string) (wikiFiles, rawFiles map[string]string, err 
 			return nil
 		})
 		if werr != nil {
-			return nil, nil, werr
+			return nil, nil, nil, werr
 		}
 	}
-	return wikiFiles, rawFiles, nil
+	return wikiFiles, rawFiles, symlinks, nil
 }
 
 func isSortedUnique(items []string) bool {

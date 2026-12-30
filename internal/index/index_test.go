@@ -156,15 +156,15 @@ func TestIndexLifecycleFTSAndSearch(t *testing.T) {
 
 	// Search: exact, AND with snippet, OR fallback, and FTS5 special-character safety.
 	exact, err := db.Search(ctx, SearchOpts{Query: "pg-db", PageType: "entity", Tags: []string{"databases"}, Limit: 5})
-	if err != nil || len(exact) != 1 || exact[0].MatchTier != "exact" {
+	if err != nil || len(exact) != 1 || exact[0].MatchTier != "exact" || exact[0].Score != 1000.0 {
 		t.Fatalf("exact search = %+v, %v", exact, err)
 	}
 	ftsHits, err := db.Search(ctx, SearchOpts{Query: `snapshot: "vacuum" AND NOT * (tuning)^`, Limit: 5})
-	if err != nil || len(ftsHits) == 0 || !strings.Contains(ftsHits[0].Snippet, "[vacuum]") {
+	if err != nil || len(ftsHits) == 0 || !strings.Contains(ftsHits[0].Snippet, "[vacuum]") || ftsHits[0].Score <= 0 {
 		t.Fatalf("sanitized FTS snippet search = %+v, %v", ftsHits, err)
 	}
 	orHits, err := db.Search(ctx, SearchOpts{Query: "eviction nonexistentword", Limit: 5})
-	if err != nil || len(orHits) == 0 || orHits[0].MatchTier != "or" {
+	if err != nil || len(orHits) == 0 || orHits[0].MatchTier != "or" || orHits[0].Score <= 0 {
 		t.Fatalf("OR fallback search = %+v, %v", orHits, err)
 	}
 
@@ -254,13 +254,26 @@ func TestGenerateIndicesAndMonthlyLog(t *testing.T) {
 		ChangeID:    "cid-2",
 		SubmittedBy: "owner",
 		ReviewTier:  "B",
-		Summary:     "Second entry",
+		Summary:     "Second entry\n# Injected Heading\r\nTrailing",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate ChangeID append must be idempotent (no duplicate line).
+	if _, err := AppendMonthlyLog(repo, LogEntry{
+		Timestamp:   ts,
+		ChangeID:    "cid-2",
+		SubmittedBy: "owner",
+		ReviewTier:  "B",
+		Summary:     "Duplicate retry",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	logBytes, err := os.ReadFile(filepath.Join(repo, rel))
-	if err != nil || !strings.Contains(string(logBytes), "cid-1") || !strings.Contains(string(logBytes), "cid-2") {
-		t.Fatalf("unexpected monthly log:\n%s", logBytes)
+	if err != nil || !strings.Contains(string(logBytes), "cid-1") || strings.Count(string(logBytes), "cid-2") != 1 {
+		t.Fatalf("unexpected monthly log (expected cid-2 once):\n%s", logBytes)
+	}
+	if strings.Contains(string(logBytes), "\n# Injected Heading") {
+		t.Fatalf("multiline summary injected raw markdown heading into monthly log:\n%s", logBytes)
 	}
 }
 
@@ -383,5 +396,51 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 	_ = os.WriteFile(logAbs, []byte("# Log"), 0o644)
 	if _, err := AppendMonthlyLog(repo, LogEntry{ChangeID: "z", SubmittedBy: "owner", ReviewTier: "A", Summary: "No NL"}); err != nil {
 		t.Fatal(err)
+	}
+
+	// M1-P1-4: Title match outranks body-only match via weighted BM25, and summary-only match highlights via snippet(-1).
+	rankRepo := t.TempDir()
+	rankDB, err := Open(ctx, filepath.Join(t.TempDir(), "rank.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rankDB.Close()
+
+	writeMD(t, rankRepo, "wiki/concepts/body-hit.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{}, Status: "stub",
+		Summary: "General storage architecture notes.", Tags: []string{"db"}, Title: "Storage Architecture", Type: "concept", Updated: "2026-12-30",
+	}, "# Storage Architecture\n\nThis long body mentions quasarflux once amid many other storage words.\n")
+	writeMD(t, rankRepo, "wiki/concepts/title-hit.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{}, Status: "stub",
+		Summary: "Focused overview with summaryonlybeacon.", Tags: []string{"db"}, Title: "Quasarflux Engine", Type: "concept", Updated: "2026-12-30",
+	}, "# Quasarflux Engine\n\nCore specification.\n")
+	if err := rankDB.RebuildFull(ctx, rankRepo, "r1"); err != nil {
+		t.Fatal(err)
+	}
+	ranked, err := rankDB.Search(ctx, SearchOpts{Query: "quasarflux", Limit: 5})
+	if err != nil || len(ranked) != 2 {
+		t.Fatalf("ranked search = %+v %v", ranked, err)
+	}
+	if ranked[0].Path != "wiki/concepts/title-hit.md" || ranked[0].Score <= ranked[1].Score || ranked[1].Score <= 0 {
+		t.Fatalf("expected title-hit to outrank body-hit with positive scores, got %+v", ranked)
+	}
+	sumHits, err := rankDB.Search(ctx, SearchOpts{Query: "summaryonlybeacon", Limit: 5})
+	if err != nil || len(sumHits) != 1 || !strings.Contains(sumHits[0].Snippet, "[summaryonlybeacon]") {
+		t.Fatalf("expected snippet(-1) to highlight summary-only match, got %+v (%v)", sumHits, err)
+	}
+
+	// M1-P0-3: Symlinked .md file rejected by RebuildFull, ApplyIncremental, and GenerateIndices.
+	symTarget := filepath.Join(t.TempDir(), "outside.md")
+	_ = os.WriteFile(symTarget, []byte("outside\n"), 0o600)
+	if serr := os.Symlink(symTarget, filepath.Join(rankRepo, "wiki/concepts/sym.md")); serr == nil {
+		if err := rankDB.RebuildFull(ctx, rankRepo, "r2"); err == nil {
+			t.Fatal("expected RebuildFull to reject symlink")
+		}
+		if err := rankDB.ApplyIncremental(ctx, rankRepo, "r2", []FileChange{{Status: "A", Path: "wiki/concepts/sym.md"}}); err == nil {
+			t.Fatal("expected ApplyIncremental to reject symlink")
+		}
+		if _, err := GenerateIndices(rankRepo); err == nil {
+			t.Fatal("expected GenerateIndices to reject symlink")
+		}
 	}
 }

@@ -13,6 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=
 FROM alpine:3.21
 
 RUN apk add --no-cache git ca-certificates tzdata \
+    && git config --system --add safe.directory '*' \
     && addgroup -g 1000 -S lectern \
     && adduser -u 1000 -S -G lectern -h /var/lib/lectern lectern \
     && mkdir -p /data \

@@ -115,6 +115,13 @@ func collectExcludedBlockRanges(body []byte) []byteRange {
 				excluded = append(excluded, byteRange{start: s, end: e})
 			}
 			return ast.WalkSkipChildren, nil
+		case *ast.RawHTML:
+			segs := blk.Segments
+			for i := 0; i < segs.Len(); i++ {
+				seg := segs.At(i)
+				excluded = append(excluded, byteRange{start: seg.Start, end: seg.Stop})
+			}
+			return ast.WalkSkipChildren, nil
 		}
 		return ast.WalkContinue, nil
 	})
@@ -313,14 +320,6 @@ func scanInlineSegment(seg []byte, absOffset int) []LinkSpan {
 				i = closeEnd
 			}
 			continue
-		case '<':
-			// Skip autolinks and inline HTML tags like <a href="..."> so we don't scan inside them.
-			if tagEnd := findTagClose(seg, i); tagEnd != -1 {
-				i = tagEnd
-				continue
-			}
-			i++
-			continue
 		}
 
 		isImage := false
@@ -374,26 +373,6 @@ func findClosingBackticks(seg []byte, from, tickLen int) int {
 			continue
 		}
 		i++
-	}
-	return -1
-}
-
-func findTagClose(seg []byte, start int) int {
-	if start+1 >= len(seg) {
-		return -1
-	}
-	next := seg[start+1]
-	// Only skip plausible HTML tags/comments/autolinks (not bare "a < b").
-	if !((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '/' || next == '!') {
-		return -1
-	}
-	for i := start + 1; i < len(seg); i++ {
-		if seg[i] == '\n' {
-			return -1
-		}
-		if seg[i] == '>' {
-			return i + 1
-		}
 	}
 	return -1
 }

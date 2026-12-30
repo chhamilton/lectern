@@ -44,7 +44,10 @@ func NewRepo(path string) *Repo {
 }
 
 func (r *Repo) run(ctx context.Context, dir string, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-c", "safe.directory=*")
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
@@ -116,6 +119,19 @@ func (r *Repo) IsAncestor(ctx context.Context, ancestorSHA, descendantSHA string
 	return err == nil
 }
 
+// RevListCount returns `git rev-list --count <revRange>` inside dir.
+func (r *Repo) RevListCount(ctx context.Context, dir, revRange string) (int, error) {
+	out, stderr, err := r.run(ctx, dir, "rev-list", "--count", revRange)
+	if err != nil {
+		return 0, fmt.Errorf("git rev-list --count %s: %w (%s)", revRange, err, strings.TrimSpace(stderr))
+	}
+	var n int
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d", &n); err != nil {
+		return 0, fmt.Errorf("parse rev-list count %q: %w", out, err)
+	}
+	return n, nil
+}
+
 // DiffNameStatus returns added, modified, and deleted paths between fromSHA and toSHA.
 // Renames are normalized to delete old + add new using --no-renames.
 func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]DiffEntry, error) {
@@ -143,7 +159,7 @@ func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]Dif
 
 // ReadBlobAtCommit returns raw file bytes at commit:canonicalPath.
 func (r *Repo) ReadBlobAtCommit(ctx context.Context, commit, canonicalPath string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "blob", commit+":"+canonicalPath)
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "blob", commit+":"+canonicalPath)
 	cmd.Dir = r.Path
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -183,7 +183,7 @@ func cmdReindex(args []string, stdout io.Writer) error {
 	repoPath := fs.String("repo", ".", "path to wiki repository")
 	dbPath := fs.String("db", "index.db", "path to SQLite index database")
 	full := fs.Bool("full", false, "force a full rebuild")
-	genIndices := fs.Bool("generate-indices", true, "regenerate wiki/index.md and wiki/indices/*.md")
+	genIndices := fs.Bool("generate-indices", false, "regenerate wiki/index.md and wiki/indices/*.md on disk")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

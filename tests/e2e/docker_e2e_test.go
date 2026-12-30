@@ -151,10 +151,13 @@ Readers never block writers during concurrent vacuum operations.
 		t.Fatalf("unexpected validate output: %s", out)
 	}
 
-	// 4. Full reindex inside container.
+	// 4. Full reindex inside container (must leave git working tree completely clean by default).
 	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "reindex", "--repo", "/data/wiki-repo", "--db", "/data/index.db")
 	if !strings.Contains(out, "rebuilt full index") {
 		t.Fatalf("unexpected reindex output: %s", out)
+	}
+	if dirty := strings.TrimSpace(runCmd(t, "git", "-c", "safe.directory=*", "-C", wikiDir, "status", "--porcelain")); dirty != "" {
+		t.Fatalf("expected clean repo after lectern reindex, got:\n%s", dirty)
 	}
 
 	// 5. Search JSON including FTS5 special characters.
@@ -192,12 +195,12 @@ Readers never block writers during concurrent vacuum operations.
 	if !strings.Contains(out, "incrementally indexed") {
 		t.Fatalf("expected incremental reindex after rename, got: %s", out)
 	}
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "search", "--db", "/data/index.db", "--json", "multi-version")
+	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "search", "--db", "/data/index.db", "--type", "hub", "--json", "multi-version")
 	if !strings.Contains(out, "wiki/hubs/mvcc.md") {
-		t.Fatalf("expected renamed path in search results: %s", out)
+		t.Fatalf("expected renamed path under --type hub in search results: %s", out)
 	}
 
-	// 8. Inject external image & alias collision violations -> validate exits 1.
+	// 8. Inject reference-style external image, fake-tag bypass, & alias collision violations -> validate exits 1.
 	writeHost("wiki/concepts/bad.md", `---
 aliases:
   - pg
@@ -214,7 +217,11 @@ updated: 2026-12-30
 ---
 # Bad Page
 
-![exfil](https://attacker.tld/leak.png)
+<x ![exfil](https://attacker.tld/leak.png) >
+
+![refimg][1]
+
+[1]: https://attacker.tld/ref.png
 `)
 	out, _ = runDockerExpectCode(t, 1, "run", "--rm", "-v", dataDir+":/data", e2eImage, "validate", "--repo", "/data/wiki-repo", "--json")
 	if !strings.Contains(out, "T1-LINKS") || !strings.Contains(out, "T1-ALIAS-UNIQ") {

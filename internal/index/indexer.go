@@ -89,7 +89,10 @@ func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error
 		if perr != nil {
 			return fmt.Errorf("index %s: %w", rel, perr)
 		}
-		if err := upsertPageTx(ctx, tx, pg, existingTargets); err != nil {
+		if err := upsertPageTx(ctx, tx, pg, func(target string) (bool, error) {
+			_, ok := existingTargets[target]
+			return ok, nil
+		}); err != nil {
 			return err
 		}
 	}
@@ -103,19 +106,19 @@ func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error
 	return tx.Commit()
 }
 
-// ApplyIncremental updates index.db using ON CONFLICT(path) DO UPDATE (preserving pages.id
-// for external-content FTS5 triggers) plus explicit child-row DELETE + re-insert.
+// ApplyIncremental updates index.db in O(|changes|) using ON CONFLICT(path) DO UPDATE
+// (preserving pages.id for external-content FTS5 triggers) plus explicit child-row DELETE + re-insert.
 func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, changes []FileChange) error {
-	_, existingTargets, err := scanAllRepoMarkdown(repoRoot)
-	if err != nil {
-		return err
-	}
-
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	targetCache := make(map[string]bool, len(changes)*4)
+	resolveTarget := func(target string) (bool, error) {
+		return checkTargetExists(repoRoot, target, targetCache)
+	}
 
 	affectedTargets := make([]string, 0, len(changes))
 	for _, ch := range changes {
@@ -137,6 +140,13 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 			continue
 		}
 		abs := filepath.Join(repoRoot, filepath.FromSlash(ch.Path))
+		fi, serr := os.Lstat(abs)
+		if serr != nil {
+			return fmt.Errorf("lstat %s: %w", ch.Path, serr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("T1-PATH: symbolic link forbidden: %s", ch.Path)
+		}
 		data, rerr := os.ReadFile(abs)
 		if rerr != nil {
 			return fmt.Errorf("read %s: %w", ch.Path, rerr)
@@ -145,15 +155,20 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 		if perr != nil {
 			return fmt.Errorf("parse %s: %w", ch.Path, perr)
 		}
-		if err := upsertPageTx(ctx, tx, pg, existingTargets); err != nil {
+		targetCache[ch.Path] = true
+		if err := upsertPageTx(ctx, tx, pg, resolveTarget); err != nil {
 			return err
 		}
 	}
 
 	// Recompute resolved flags for existing edges pointing at any added/deleted path.
 	for _, target := range affectedTargets {
+		exists, terr := resolveTarget(target)
+		if terr != nil {
+			return terr
+		}
 		resolved := 0
-		if _, ok := existingTargets[target]; ok {
+		if exists {
 			resolved = 1
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE links SET resolved = ? WHERE target_path = ?`, resolved, target); err != nil {
@@ -170,7 +185,28 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 	return tx.Commit()
 }
 
-func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, existingTargets map[string]struct{}) error {
+func checkTargetExists(repoRoot, canonicalTarget string, cache map[string]bool) (bool, error) {
+	if v, ok := cache[canonicalTarget]; ok {
+		return v, nil
+	}
+	abs := filepath.Join(repoRoot, filepath.FromSlash(canonicalTarget))
+	fi, err := os.Lstat(abs)
+	if os.IsNotExist(err) {
+		cache[canonicalTarget] = false
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", canonicalTarget)
+	}
+	exists := !fi.IsDir()
+	cache[canonicalTarget] = exists
+	return exists, nil
+}
+
+func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, resolveTarget func(string) (bool, error)) error {
 	aliasKeys := markdown.PageAliases(pg.Path, pg.FM.Title, pg.FM.Aliases)
 	aliasesText := strings.Join(append([]string(nil), pg.FM.Aliases...), " ")
 	tagsText := strings.Join(pg.FM.Tags, " ")
@@ -231,8 +267,12 @@ func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, exis
 		if l.Err != nil || (l.Resolved.Kind != markdown.LinkKindWiki && l.Resolved.Kind != markdown.LinkKindRaw) {
 			continue
 		}
+		exists, terr := resolveTarget(l.Resolved.CanonicalPath)
+		if terr != nil {
+			return terr
+		}
 		resolved := 0
-		if _, ok := existingTargets[l.Resolved.CanonicalPath]; ok {
+		if exists {
 			resolved = 1
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -478,12 +518,26 @@ func scanAllRepoMarkdown(repoRoot string) (wikiFiles map[string]string, allTarge
 	allTargets = make(map[string]struct{})
 	for _, sub := range []string{"wiki", "raw"} {
 		dir := filepath.Join(repoRoot, sub)
-		if _, serr := os.Stat(dir); os.IsNotExist(serr) {
+		fi, serr := os.Lstat(dir)
+		if os.IsNotExist(serr) {
 			continue
+		}
+		if serr != nil {
+			return nil, nil, serr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", sub)
 		}
 		werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, wErr error) error {
 			if wErr != nil {
 				return wErr
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				rel, rerr := filepath.Rel(repoRoot, p)
+				if rerr != nil {
+					return rerr
+				}
+				return fmt.Errorf("T1-PATH: symbolic link forbidden: %s", filepath.ToSlash(rel))
 			}
 			if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
 				return nil

@@ -27,21 +27,30 @@ type ParsedLink struct {
 	Err      error
 }
 
+// ASTLink represents a link, image, or autolink node extracted directly from goldmark's AST
+// (covering inline, reference, collapsed, shortcut, and autolink syntax).
+type ASTLink struct {
+	IsImage bool
+	RawDest string
+}
+
 // ParsedPage holds the full parsed representation of a wiki Markdown page.
 type ParsedPage struct {
-	Path       string
-	RawBytes   []byte
-	FileSHA256 string
-	FM         *WikiFrontmatter
-	FMKeys     []string
-	Body       []byte
-	BodyOffset int
-	Headings   []Heading
-	Links      []ParsedLink
-	RefDefs    []RefLinkDef
-	PlainText  string
-	LineCount  int
-	WordCount  int
+	Path         string
+	RawBytes     []byte
+	FileSHA256   string
+	FM           *WikiFrontmatter
+	FMKeys       []string
+	Body         []byte
+	BodyOffset   int
+	Headings     []Heading
+	Links        []ParsedLink
+	ASTLinks     []ASTLink
+	RefDefs      []RefLinkDef
+	RawHTMLCount int
+	PlainText    string
+	LineCount    int
+	WordCount    int
 }
 
 // IsGeneratedPath reports whether a canonical repo-root path is server-generated.
@@ -69,7 +78,7 @@ func ParseWikiPage(canonicalPath string, data []byte) (*ParsedPage, error) {
 		return nil, fmt.Errorf("%s: %w", canonicalPath, err)
 	}
 
-	headings, plainText := extractHeadingsAndPlainText(body)
+	headings, plainText, astLinks, rawHTMLCount := extractASTData(body)
 	rawLinks, refDefs := ScanInlineLinks(body, bodyOffset)
 
 	links := make([]ParsedLink, 0, len(rawLinks))
@@ -87,25 +96,29 @@ func ParseWikiPage(canonicalPath string, data []byte) (*ParsedPage, error) {
 	wordCount := len(strings.Fields(plainText))
 
 	return &ParsedPage{
-		Path:       canonicalPath,
-		RawBytes:   data,
-		FileSHA256: SHA256Hex(data),
-		FM:         fm,
-		FMKeys:     keys,
-		Body:       body,
-		BodyOffset: bodyOffset,
-		Headings:   headings,
-		Links:      links,
-		RefDefs:    refDefs,
-		PlainText:  plainText,
-		LineCount:  lineCount,
-		WordCount:  wordCount,
+		Path:         canonicalPath,
+		RawBytes:     data,
+		FileSHA256:   SHA256Hex(data),
+		FM:           fm,
+		FMKeys:       keys,
+		Body:         body,
+		BodyOffset:   bodyOffset,
+		Headings:     headings,
+		Links:        links,
+		ASTLinks:     astLinks,
+		RefDefs:      refDefs,
+		RawHTMLCount: rawHTMLCount,
+		PlainText:    plainText,
+		LineCount:    lineCount,
+		WordCount:    wordCount,
 	}, nil
 }
 
-func extractHeadingsAndPlainText(body []byte) ([]Heading, string) {
+func extractASTData(body []byte) ([]Heading, string, []ASTLink, int) {
 	doc := gfmParser.Parser().Parse(text.NewReader(body))
 	var headings []Heading
+	var astLinks []ASTLink
+	rawHTMLCount := 0
 	var plain bytes.Buffer
 	ord := 0
 
@@ -124,14 +137,36 @@ func extractHeadingsAndPlainText(body []byte) ([]Heading, string) {
 			} else {
 				plain.WriteByte('\n')
 			}
+		case *ast.Link:
+			if entering {
+				astLinks = append(astLinks, ASTLink{IsImage: false, RawDest: string(node.Destination)})
+			}
+		case *ast.Image:
+			if entering {
+				astLinks = append(astLinks, ASTLink{IsImage: true, RawDest: string(node.Destination)})
+			}
+		case *ast.AutoLink:
+			if entering {
+				dest := string(node.URL(body))
+				if node.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(strings.ToLower(dest), "mailto:") {
+					dest = "mailto:" + dest
+				}
+				astLinks = append(astLinks, ASTLink{IsImage: false, RawDest: dest})
+			}
+		case *ast.HTMLBlock:
+			if entering {
+				rawHTMLCount++
+				return ast.WalkSkipChildren, nil
+			}
+		case *ast.RawHTML:
+			if entering {
+				rawHTMLCount++
+				return ast.WalkSkipChildren, nil
+			}
 		case *ast.Text:
 			if entering {
 				plain.Write(node.Segment.Value(body))
-				if node.SoftLineBreak() || node.HardLineBreak() {
-					plain.WriteByte(' ')
-				} else {
-					plain.WriteByte(' ')
-				}
+				plain.WriteByte(' ')
 			}
 		case *ast.CodeSpan:
 			if entering {
@@ -158,7 +193,7 @@ func extractHeadingsAndPlainText(body []byte) ([]Heading, string) {
 	})
 
 	cleaned := strings.Join(strings.Fields(plain.String()), " ")
-	return headings, cleaned
+	return headings, cleaned, astLinks, rawHTMLCount
 }
 
 func extractNodeText(n ast.Node, src []byte) string {

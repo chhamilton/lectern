@@ -28,12 +28,9 @@ type SearchHit struct {
 	MatchTier string  `json:"match_tier"` // "exact" | "and" | "or"
 }
 
-var ftsReserved = map[string]struct{}{
-	"and":  {},
-	"or":   {},
-	"not":  {},
-	"near": {},
-}
+// exactMatchScore is the positive score assigned to Tier 1 exact title/alias hits
+// so SearchHit.Score is strictly positive (higher = better) across all match tiers.
+const exactMatchScore = 1000.0
 
 // SanitizeFTSTokens extracts safe word tokens from arbitrary user/LLM input,
 // stripping FTS5 operators (:, ", -, *, (, ), ^) and quoting reserved keywords.
@@ -61,7 +58,6 @@ func SanitizeFTSTokens(raw string) []string {
 
 func quoteFTSToken(tok string) string {
 	// Quoting every token guarantees FTS5 treats reserved words (AND/OR/NOT/NEAR) as literals.
-	_ = ftsReserved
 	return `"` + strings.ReplaceAll(tok, `"`, `""`) + `"`
 }
 
@@ -94,7 +90,7 @@ func (db *DB) Search(ctx context.Context, opts SearchOpts) ([]SearchHit, error) 
 				Status:    rec.Status,
 				Summary:   rec.Summary,
 				Snippet:   rec.Summary,
-				Score:     0,
+				Score:     exactMatchScore,
 				MatchTier: "exact",
 			})
 		}
@@ -164,13 +160,16 @@ func (db *DB) queryFTS(ctx context.Context, matchExpr string, opts SearchOpts, l
 	}
 	args = append(args, limit)
 
+	// Column weights for pages_fts(title, aliases_text, tags_text, summary, body_text):
+	// title=10.0, aliases=8.0, tags=5.0, summary=3.0, body=1.0.
+	// Negate SQLite's negative bm25() so SearchHit.Score > 0 (higher = better).
 	sqlQuery := `
 		SELECT p.path, p.title, p.page_type, p.status, p.summary,
-		       snippet(pages_fts, 4, '[', ']', '...', 18),
-		       bm25(pages_fts)
+		       snippet(pages_fts, -1, '[', ']', '...', 18),
+		       -bm25(pages_fts, 10.0, 8.0, 5.0, 3.0, 1.0) AS score
 		FROM pages_fts
 		JOIN pages p ON p.id = pages_fts.rowid
-	` + where.String() + ` ORDER BY bm25(pages_fts) LIMIT ?`
+	` + where.String() + ` ORDER BY score DESC, p.path ASC LIMIT ?`
 
 	rows, err := db.Reader.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {

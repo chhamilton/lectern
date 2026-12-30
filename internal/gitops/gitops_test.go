@@ -438,3 +438,143 @@ func TestPushRetryHooksAndCallbackErrors(t *testing.T) {
 		t.Fatal("expected SyncGeneratedIndicesAfterPull fetch error")
 	}
 }
+
+func TestM1P04LaggingZeroChangeAndM1P05GenerateResetOnRetry(t *testing.T) {
+	ctx := context.Background()
+	repo, bareDir, workDir := setupRepoWithRemote(t)
+	var mu sync.Mutex
+
+	shaA, err := repo.HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create lagging worktree wtLag at commit A and never edit any files in it.
+	wtLag := filepath.Join(t.TempDir(), "wt-lag")
+	if err := repo.CreateWorktree(ctx, wtLag, "job/lag", shaA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance main & origin/main to commit B ("job2: legitimate tip").
+	wt2 := filepath.Join(t.TempDir(), "wt-job2")
+	if err := repo.CreateWorktree(ctx, wt2, "job/2", shaA); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wt2, "job2.md"), []byte("from job 2\n"), 0o644)
+	shaB, err := repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+		Mutex: &mu, WorktreePath: wt2, BranchName: "job/2", Message: "job2: legitimate tip", HasRemote: true,
+	})
+	if err != nil || shaB == shaA {
+		t.Fatalf("job2 commit failed: sha=%q err=%v", shaB, err)
+	}
+
+	// M1-P0-4 Case 1: Untouched lagging worktree (jobSHA=A != baseSHA=B) must return ErrNoChanges
+	// and NEVER amend commit B on local main or origin/main.
+	for _, hasRemote := range []bool{true, false} {
+		if _, err := repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+			Mutex: &mu, WorktreePath: wtLag, BranchName: "job/lag", Message: "WRONG MESSAGE", HasRemote: hasRemote,
+		}); !errors.Is(err, ErrNoChanges) {
+			t.Fatalf("HasRemote=%v: expected ErrNoChanges on lagging worktree, got %v", hasRemote, err)
+		}
+		if cur, _ := repo.HeadSHA(ctx); cur != shaB {
+			t.Fatalf("HasRemote=%v: lagging worktree rewrote main HEAD from %s to %s", hasRemote, shaB, cur)
+		}
+	}
+	_ = repo.RemoveWorktree(ctx, wtLag, "job/lag")
+
+	// M1-P0-4 Case 2: Duplicate-patch worktree whose commit collapses to 0 commits ahead after rebase.
+	other := filepath.Join(t.TempDir(), "other-dup")
+	runGit(t, filepath.Dir(other), "clone", bareDir, other)
+	wtDup := filepath.Join(t.TempDir(), "wt-dup")
+	if err := repo.CreateWorktree(ctx, wtDup, "job/dup", shaB); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wtDup, "same.md"), []byte("identical content\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(other, "same.md"), []byte("identical content\n"), 0o644)
+	runGit(t, other, "add", "same.md")
+	runGit(t, other, "commit", "-m", "upstream landed same patch")
+	runGit(t, other, "push", "origin", "main")
+	shaUpstream := runGit(t, other, "rev-parse", "HEAD")
+
+	if _, err := repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+		Mutex: &mu, WorktreePath: wtDup, BranchName: "job/dup", Message: "SHOULD NOT AMEND UPSTREAM", HasRemote: true,
+	}); !errors.Is(err, ErrNoChanges) {
+		t.Fatalf("expected ErrNoChanges when rebase drops duplicate patch, got %v", err)
+	}
+	if remoteTip := runGit(t, bareDir, "rev-parse", "main"); remoteTip != shaUpstream {
+		t.Fatalf("origin/main tip changed from %s to %s", shaUpstream, remoteTip)
+	}
+	_ = repo.RemoveWorktree(ctx, wtDup, "job/dup")
+	// Sync local main with origin/main.
+	runGit(t, workDir, "pull", "--ff-only", "origin", "main")
+
+	// M1-P0-5: GenerateFn modifies shared hotspot files (index.md & log.md).
+	// On attempt 0 push, pre-receive hook advances origin/main with conflicting index.md/log.md edits
+	// and rejects attempt 0 as non-fast-forward. Because CommitWorktreeToMain resets to preGenSHA before
+	// retrying, attempt 1 rebases ONLY pure content and regenerates cleanly with zero conflict or duplicate logs.
+	curHead, _ := repo.HeadSHA(ctx)
+	wtHot := filepath.Join(t.TempDir(), "wt-hotspot")
+	if err := repo.CreateWorktree(ctx, wtHot, "job/hotspot", curHead); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wtHot, "content.md"), []byte("pure content\n"), 0o644)
+
+	hookPath := filepath.Join(bareDir, "hooks", "pre-receive")
+	marker := filepath.Join(t.TempDir(), "raced-once")
+	// First push fails transiently (storage error); verify resetPreGen stripped generated files in commit_ready.
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho 'transient outage' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	genFn := func(ctx context.Context, wt string) error {
+		if err := os.WriteFile(filepath.Join(wt, "hotspot-index.md"), []byte("generated-by-job\n"), 0o644); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(filepath.Join(wt, "monthly-log.md"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return err
+		}
+		_, werr := f.WriteString("- entry cid-hotspot\n")
+		_ = f.Close()
+		return werr
+	}
+	_, err = repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+		Mutex: &mu, WorktreePath: wtHot, BranchName: "job/hotspot", Message: "hotspot commit", HasRemote: true,
+		GenerateFn: genFn,
+	})
+	var tpe *TransientPushError
+	if !errors.As(err, &tpe) {
+		t.Fatalf("expected TransientPushError, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(wtHot, "monthly-log.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected resetPreGen to remove generated monthly-log.md on push failure, statErr=%v", statErr)
+	}
+	_ = os.Remove(hookPath)
+
+	// Meanwhile, another commit updates hotspot-index.md and monthly-log.md on origin/main,
+	// AND pre-receive also simulates one non-FF race before succeeding.
+	runGit(t, other, "pull", "--rebase", "origin", "main")
+	_ = os.WriteFile(filepath.Join(other, "hotspot-index.md"), []byte("generated-by-other\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(other, "monthly-log.md"), []byte("- entry cid-other\n"), 0o644)
+	runGit(t, other, "add", "-A")
+	runGit(t, other, "commit", "-m", "other updated hotspot files")
+	runGit(t, other, "push", "origin", "main")
+
+	hookScript := "#!/bin/sh\nif [ ! -f \"" + marker + "\" ]; then touch \"" + marker + "\"; echo 'non-fast-forward' >&2; exit 1; fi\nexit 0\n"
+	if err := os.WriteFile(hookPath, []byte(hookScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	finalSHA, err := repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+		Mutex: &mu, WorktreePath: wtHot, BranchName: "job/hotspot", Message: "hotspot commit", HasRemote: true,
+		GenerateFn: genFn,
+	})
+	if err != nil || finalSHA == "" {
+		t.Fatalf("expected hotspot retry to succeed cleanly, got sha=%q err=%v", finalSHA, err)
+	}
+	logData, err := os.ReadFile(filepath.Join(workDir, "monthly-log.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(logData), "cid-hotspot"); count != 1 {
+		t.Fatalf("expected cid-hotspot exactly once in monthly-log.md across 3 GenerateFn runs, got %d:\n%s", count, logData)
+	}
+}

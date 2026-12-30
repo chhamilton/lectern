@@ -3,6 +3,7 @@ docs/deployment-homelab.md
 docs/critique.md
 docs/*.local.md
 deploy/local/
+.leak-patterns.local
 
 # Secrets, keys, and environment files
 .env
