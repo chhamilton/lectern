@@ -64,27 +64,28 @@ func TestDockerE2ELifecycle(t *testing.T) {
 	// Build container image from Dockerfile.
 	runCmd(t, "docker", "build", "-t", e2eImage, repoRoot)
 
-	// Verify image runs as non-root UID 1000.
+	// Verify image runs as non-root UID 1000 by default.
 	uid := strings.TrimSpace(runCmd(t, "docker", "run", "--rm", "--entrypoint", "id", e2eImage, "-u"))
 	if uid != "1000" {
 		t.Fatalf("expected non-root UID 1000, got %q", uid)
 	}
 
-	// Prepare host temp directory mounted as /data (chmod 0777 so UID 1000 in container can write regardless of host UID).
+	hostUG := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+
 	dataDir := t.TempDir()
-	if err := os.Chmod(dataDir, 0o777); err != nil {
-		t.Fatal(err)
-	}
 	wikiDir := filepath.Join(dataDir, "wiki-repo")
-	if err := os.MkdirAll(wikiDir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(wikiDir, 0o777); err != nil {
+	if err := os.MkdirAll(wikiDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. lectern init inside container.
-	out, _ := runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "init", "--repo", "/data/wiki-repo")
+	runInData := func(wantCode int, subArgs ...string) string {
+		args := append([]string{"run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir + ":/data", e2eImage}, subArgs...)
+		out, _ := runDockerExpectCode(t, wantCode, args...)
+		return out
+	}
+
+	// 1. lectern init inside container (running as host UID:GID so bind-mounted files work on UID 1000 and GitHub Actions UID 1001).
+	out := runInData(0, "init", "--repo", "/data/wiki-repo")
 	if !strings.Contains(out, "initialized lectern repository") {
 		t.Fatalf("unexpected init output: %s", out)
 	}
@@ -154,13 +155,13 @@ Readers never block writers during concurrent vacuum operations.
 	runCmd(t, "git", "-c", "safe.directory=*", "-C", wikiDir, "-c", "user.name=E2E", "-c", "user.email=e2e@local", "commit", "-m", "seed wiki")
 
 	// 3. Validate passes cleanly.
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "validate", "--repo", "/data/wiki-repo")
+	out = runInData(0, "validate", "--repo", "/data/wiki-repo")
 	if !strings.Contains(out, "validation passed") {
 		t.Fatalf("unexpected validate output: %s", out)
 	}
 
 	// 4. Full reindex inside container (must leave git working tree completely clean by default).
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "reindex", "--repo", "/data/wiki-repo", "--db", "/data/index.db")
+	out = runInData(0, "reindex", "--repo", "/data/wiki-repo", "--db", "/data/index.db")
 	if !strings.Contains(out, "rebuilt full index") {
 		t.Fatalf("unexpected reindex output: %s", out)
 	}
@@ -169,7 +170,7 @@ Readers never block writers during concurrent vacuum operations.
 	}
 
 	// 5. Search JSON including FTS5 special characters.
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "search", "--db", "/data/index.db", "--json", `vacuum: "readers" (AND)`)
+	out = runInData(0, "search", "--db", "/data/index.db", "--json", `vacuum: "readers" (AND)`)
 	var hits []struct {
 		Path    string `json:"path"`
 		Snippet string `json:"snippet"`
@@ -179,7 +180,7 @@ Readers never block writers during concurrent vacuum operations.
 	}
 
 	// 6. Cross-directory rename rewriting GFM table cell link & preserving #snapshot-rules.
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "rename", "--repo", "/data/wiki-repo", "wiki/concepts/mvcc.md", "wiki/hubs/mvcc.md")
+	out = runInData(0, "rename", "--repo", "/data/wiki-repo", "wiki/concepts/mvcc.md", "wiki/hubs/mvcc.md")
 	if !strings.Contains(out, "1 refs rewritten") {
 		t.Fatalf("unexpected rename output: %s", out)
 	}
@@ -195,15 +196,15 @@ Readers never block writers during concurrent vacuum operations.
 	runCmd(t, "git", "-c", "safe.directory=*", "-C", wikiDir, "add", "-A")
 	runCmd(t, "git", "-c", "safe.directory=*", "-C", wikiDir, "-c", "user.name=E2E", "-c", "user.email=e2e@local", "commit", "-m", "rename mvcc to hubs")
 
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "validate", "--repo", "/data/wiki-repo")
+	out = runInData(0, "validate", "--repo", "/data/wiki-repo")
 	if !strings.Contains(out, "validation passed") {
 		t.Fatalf("post-rename validate failed: %s", out)
 	}
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "reindex", "--repo", "/data/wiki-repo", "--db", "/data/index.db")
+	out = runInData(0, "reindex", "--repo", "/data/wiki-repo", "--db", "/data/index.db")
 	if !strings.Contains(out, "incrementally indexed") {
 		t.Fatalf("expected incremental reindex after rename, got: %s", out)
 	}
-	out, _ = runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage, "search", "--db", "/data/index.db", "--type", "hub", "--json", "multi-version")
+	out = runInData(0, "search", "--db", "/data/index.db", "--type", "hub", "--json", "multi-version")
 	if !strings.Contains(out, "wiki/hubs/mvcc.md") {
 		t.Fatalf("expected renamed path under --type hub in search results: %s", out)
 	}
@@ -231,7 +232,7 @@ updated: 2026-12-30
 
 [1]: https://attacker.tld/ref.png
 `)
-	out, _ = runDockerExpectCode(t, 1, "run", "--rm", "-v", dataDir+":/data", e2eImage, "validate", "--repo", "/data/wiki-repo", "--json")
+	out = runInData(1, "validate", "--repo", "/data/wiki-repo", "--json")
 	if !strings.Contains(out, "T1-LINKS") || !strings.Contains(out, "T1-ALIAS-UNIQ") {
 		t.Fatalf("expected T1-LINKS and T1-ALIAS-UNIQ errors, got:\n%s", out)
 	}
@@ -300,8 +301,10 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 		_ = exec.Command("docker", "network", "rm", netName).Run()
 	})
 
+	hostUG := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+
 	// 1. Mint owner_trusted PAT inside container.
-	patOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "-v", dataDir+":/data", e2eImage,
+	patOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir+":/data", e2eImage,
 		"token", "create",
 		"--state-db", "/data/db/state.db",
 		"--label", "e2e-owner",
@@ -320,6 +323,8 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	hostPubPort := reserveHostPort(t)
 	runCmd(t, "docker", "run", "-d",
 		"--name", srvName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
 		"--network", netName,
 		"--network-alias", "lectern-server",
 		"-p", "127.0.0.1:"+hostPubPort+":8080",
@@ -359,6 +364,8 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(ingestDir, "chandy-lamport.pdf"), []byte("%PDF-1.7 Chandy-Lamport archival binary payload"), 0o644)
 
 	ingOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
 		"--network", netName,
 		"-v", ingestDir+":/ingest:ro",
 		e2eImage, "ingest",
@@ -383,6 +390,8 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	// Turn 0 triggers in-place retry_t1 (skipped H1->H4 heading); Turn 1 repairs via worktree_edit_file + worktree_update_frontmatter and commits!
 	tlsCertHost := filepath.Join(dataDir, "config", "worker-tls.crt")
 	wrkOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
 		"--network", netName,
 		"-v", harnessBin+":/usr/local/bin/e2e-harness:ro",
 		"-v", tlsCertHost+":/certs/ca.crt:ro",
