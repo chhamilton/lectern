@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 
@@ -38,14 +39,22 @@ var gfmParser = goldmark.New(
 )
 
 // ScanInlineLinks uses excluded-interval masking derived from the goldmark GFM AST
-// (masking fenced/indented code blocks and HTML blocks while scanning prose, headings,
-// lists, blockquotes, AND GFM table cells) to locate exact destination byte spans.
+// (masking fenced/indented code blocks, HTML blocks, and inline raw HTML while scanning
+// prose, headings, lists, blockquotes, AND GFM table cells) to locate exact destination byte spans.
 // bodyOffset is the byte offset where body begins inside the full file.
 func ScanInlineLinks(body []byte, bodyOffset int) (links []LinkSpan, refDefs []RefLinkDef) {
 	if len(body) == 0 {
 		return nil, nil
 	}
-	excluded := collectExcludedBlockRanges(body)
+	doc := gfmParser.Parser().Parse(text.NewReader(body))
+	return scanInlineLinksWithAST(doc, body, bodyOffset)
+}
+
+func scanInlineLinksWithAST(doc ast.Node, body []byte, bodyOffset int) (links []LinkSpan, refDefs []RefLinkDef) {
+	if len(body) == 0 {
+		return nil, nil
+	}
+	excluded := collectExcludedBlockRanges(doc, body)
 	scannable := invertRanges(len(body), excluded)
 
 	for _, seg := range scannable {
@@ -69,11 +78,9 @@ func ScanInlineLinks(body []byte, bodyOffset int) (links []LinkSpan, refDefs []R
 }
 
 // collectExcludedBlockRanges walks the goldmark GFM AST and collects byte ranges for
-// fenced code blocks (including opening/closing fence lines), indented code blocks, and HTML blocks.
-func collectExcludedBlockRanges(body []byte) []byteRange {
-	reader := text.NewReader(body)
-	doc := gfmParser.Parser().Parse(reader)
-
+// fenced code blocks (including opening/closing fence lines), indented code blocks,
+// HTML blocks, and inline raw HTML tags.
+func collectExcludedBlockRanges(doc ast.Node, body []byte) []byteRange {
 	var excluded []byteRange
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
@@ -83,13 +90,9 @@ func collectExcludedBlockRanges(body []byte) []byteRange {
 		case *ast.FencedCodeBlock:
 			lines := blk.Lines()
 			if lines.Len() > 0 {
-				s := lines.At(0).Start
-				e := lines.At(lines.Len() - 1).Stop
-				s = expandToPrevLineStart(body, s)
-				e = expandToClosingFenceEnd(body, e)
+				s := expandToPrevLineStart(body, lines.At(0).Start)
+				e := expandToClosingFenceEnd(body, lines.At(lines.Len()-1).Stop)
 				excluded = append(excluded, byteRange{start: s, end: e})
-			} else {
-				// Empty fenced code block is rare; handled conservatively by line scan below.
 			}
 			return ast.WalkSkipChildren, nil
 		case *ast.CodeBlock:
@@ -141,7 +144,7 @@ func scanFencedCodeBlocks(body []byte) []byteRange {
 
 	for pos < len(body) {
 		lineStart := pos
-		nl := indexByte(body[pos:], '\n')
+		nl := bytes.IndexByte(body[pos:], '\n')
 		var lineEnd, nextPos int
 		if nl == -1 {
 			lineEnd = len(body)
@@ -154,7 +157,7 @@ func scanFencedCodeBlocks(body []byte) []byteRange {
 		trimmed := trimLeadingUpToThreeSpaces(line)
 		if !inFence {
 			if ch, n := parseFenceRun(trimmed); n >= 3 {
-				if ch != '`' || !bytesContainsByte(trimmed[n:], '`') {
+				if ch != '`' || bytes.IndexByte(trimmed[n:], '`') == -1 {
 					inFence = true
 					fenceChar = ch
 					fenceLen = n
@@ -194,7 +197,7 @@ func expandToClosingFenceEnd(body []byte, pos int) int {
 	if pos >= len(body) {
 		return len(body)
 	}
-	nl := indexByte(body[pos:], '\n')
+	nl := bytes.IndexByte(body[pos:], '\n')
 	if nl == -1 {
 		return len(body)
 	}
@@ -252,7 +255,7 @@ func scanRefLinkDefs(seg []byte, absOffset int) []RefLinkDef {
 	pos := 0
 	for pos < len(seg) {
 		lineStart := pos
-		nl := indexByte(seg[pos:], '\n')
+		nl := bytes.IndexByte(seg[pos:], '\n')
 		var lineEnd, nextPos int
 		if nl == -1 {
 			lineEnd = len(seg)
@@ -529,19 +532,6 @@ func findUnescapedByte(b []byte, from int, target byte) int {
 		}
 	}
 	return -1
-}
-
-func indexByte(b []byte, target byte) int {
-	for i, c := range b {
-		if c == target {
-			return i
-		}
-	}
-	return -1
-}
-
-func bytesContainsByte(b []byte, target byte) bool {
-	return indexByte(b, target) >= 0
 }
 
 func isInlineWhitespace(c byte) bool {

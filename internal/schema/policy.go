@@ -54,8 +54,15 @@ func ParsePolicy(data []byte) (*Policy, error) {
 	return &p, nil
 }
 
-// LoadPolicy reads and strictly parses policy.yaml from disk.
+// LoadPolicy reads and strictly parses policy.yaml from disk, rejecting symbolic links.
 func LoadPolicy(path string) (*Policy, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("read policy file %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("policy file %s must be a regular non-symlink file", path)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read policy file %s: %w", path, err)

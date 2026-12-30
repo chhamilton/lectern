@@ -78,7 +78,7 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 	}
 
 	const maxNonFFRetries = 1
-	for attempt := 0; attempt <= maxNonFFRetries; attempt++ {
+	for attempt := 0; ; attempt++ {
 		opts.Mutex.Lock()
 		oldMainSHA, err := r.HeadSHA(ctx)
 		if err != nil {
@@ -218,8 +218,6 @@ func (r *Repo) CommitWorktreeToMain(ctx context.Context, opts CommitWorktreeOpts
 		opts.Mutex.Unlock()
 		return newSHA, nil
 	}
-
-	return "", errors.New("exhausted commit retries")
 }
 
 // SyncGeneratedIndicesAfterPull pulls remote main (if hasRemote), runs generateFn, and if any

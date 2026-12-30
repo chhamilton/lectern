@@ -64,6 +64,29 @@ func TestFrontmatterSplitDecodeCanonicalize(t *testing.T) {
 	if _, err := CanonicalizeWikiFrontmatter(nil); err == nil {
 		t.Fatal("expected nil error")
 	}
+	if _, err := CanonicalizeRawFrontmatter(nil); err == nil {
+		t.Fatal("expected nil error for raw frontmatter")
+	}
+	rawCanon, err := CanonicalizeRawFrontmatter(&RawFrontmatter{
+		BlobMime:    " application/pdf ",
+		BlobSHA256:  " " + strings.Repeat("A", 64) + " ",
+		IngestedAt:  " 2026-12-30T10:00:00Z ",
+		SourceURI:   " https://example.org/p ",
+		SubmittedBy: " owner ",
+		Title:       " Raw Doc ",
+		TrustLevel:  " owner_trusted ",
+	})
+	if err != nil {
+		t.Fatalf("CanonicalizeRawFrontmatter failed: %v", err)
+	}
+	rawFMBytes, _, _, err := SplitFrontmatter(rawCanon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedRaw, err := DecodeRawFrontmatter(rawFMBytes)
+	if err != nil || decodedRaw.BlobSHA256 != strings.Repeat("a", 64) || decodedRaw.Title != "Raw Doc" {
+		t.Fatalf("unexpected decoded raw frontmatter: %+v (%v)", decodedRaw, err)
+	}
 
 	canon, err := CanonicalizeWikiFrontmatter(&WikiFrontmatter{
 		Title:   " My Title ",
@@ -659,6 +682,28 @@ func TestCritiqueM1AuditRegressions(t *testing.T) {
 		}
 		if !got["T1-PATH"] || !got["T1-FM-SCHEMA"] || !got["T1-RAW-BLOB"] {
 			t.Fatalf("expected T1-PATH, T1-FM-SCHEMA, and T1-RAW-BLOB on bad raw file, got %+v", diags)
+		}
+	}
+
+	// 6. Filesystem helpers: CleanCanonicalPath, ReadRegularFile, and WriteFileAtomic symlink refusal.
+	if got := CleanCanonicalPath("  /wiki\\concepts//a.md "); got != "wiki/concepts/a.md" {
+		t.Fatalf("CleanCanonicalPath = %q", got)
+	}
+	if got := CleanCanonicalPath(" / "); got != "." {
+		t.Fatalf("CleanCanonicalPath(/) = %q", got)
+	}
+	dir := t.TempDir()
+	if _, err := ReadRegularFile(dir, "dir"); err == nil {
+		t.Fatal("expected ReadRegularFile to reject directory")
+	}
+	realFile := filepath.Join(dir, "real.md")
+	if err := WriteFileAtomic(realFile, []byte("ok\n")); err != nil {
+		t.Fatalf("WriteFileAtomic failed: %v", err)
+	}
+	sym := filepath.Join(dir, "sym.md")
+	if err := os.Symlink(realFile, sym); err == nil {
+		if err := WriteFileAtomic(sym, []byte("overwrite\n")); err == nil {
+			t.Fatal("expected WriteFileAtomic to refuse overwriting symlink")
 		}
 	}
 }

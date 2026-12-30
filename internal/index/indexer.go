@@ -140,16 +140,9 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 			continue
 		}
 		abs := filepath.Join(repoRoot, filepath.FromSlash(ch.Path))
-		fi, serr := os.Lstat(abs)
-		if serr != nil {
-			return fmt.Errorf("lstat %s: %w", ch.Path, serr)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("T1-PATH: symbolic link forbidden: %s", ch.Path)
-		}
-		data, rerr := os.ReadFile(abs)
+		data, rerr := markdown.ReadRegularFile(abs, ch.Path)
 		if rerr != nil {
-			return fmt.Errorf("read %s: %w", ch.Path, rerr)
+			return rerr
 		}
 		pg, perr := markdown.ParseWikiPage(ch.Path, data)
 		if perr != nil {
@@ -301,27 +294,41 @@ func (db *DB) GetIndexedCommitSHA(ctx context.Context) (string, error) {
 	return sha, err
 }
 
+const pageSelectCols = `p.id, p.path, p.page_type, p.status, p.title, p.summary, p.created, p.updated, p.file_sha256, p.line_count, p.word_count`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanPageRow(s rowScanner) (PageRecord, error) {
+	var r PageRecord
+	err := s.Scan(
+		&r.ID, &r.Path, &r.PageType, &r.Status, &r.Title, &r.Summary,
+		&r.Created, &r.Updated, &r.FileSHA256, &r.LineCount, &r.WordCount,
+	)
+	return r, err
+}
+
+func scanPageRows(rows *sql.Rows) ([]PageRecord, error) {
+	var out []PageRecord
+	for rows.Next() {
+		r, err := scanPageRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // GetPageByPathOrAlias resolves a page by canonical path or unified normalized alias.
 func (db *DB) GetPageByPathOrAlias(ctx context.Context, pathOrAlias string) (*PageRecord, error) {
-	var rec PageRecord
-	err := db.Reader.QueryRowContext(ctx, `
-		SELECT id, path, page_type, status, title, summary, created, updated, file_sha256, line_count, word_count
-		FROM pages WHERE path = ?
-	`, pathOrAlias).Scan(
-		&rec.ID, &rec.Path, &rec.PageType, &rec.Status, &rec.Title, &rec.Summary,
-		&rec.Created, &rec.Updated, &rec.FileSHA256, &rec.LineCount, &rec.WordCount,
-	)
+	rec, err := scanPageRow(db.Reader.QueryRowContext(ctx,
+		`SELECT `+pageSelectCols+` FROM pages p WHERE p.path = ?`, pathOrAlias))
 	if errors.Is(err, sql.ErrNoRows) {
 		norm := markdown.NormAlias(pathOrAlias)
-		err = db.Reader.QueryRowContext(ctx, `
-			SELECT p.id, p.path, p.page_type, p.status, p.title, p.summary, p.created, p.updated, p.file_sha256, p.line_count, p.word_count
-			FROM aliases a
-			JOIN pages p ON p.path = a.page_path
-			WHERE a.alias_norm = ?
-		`, norm).Scan(
-			&rec.ID, &rec.Path, &rec.PageType, &rec.Status, &rec.Title, &rec.Summary,
-			&rec.Created, &rec.Updated, &rec.FileSHA256, &rec.LineCount, &rec.WordCount,
-		)
+		rec, err = scanPageRow(db.Reader.QueryRowContext(ctx,
+			`SELECT `+pageSelectCols+` FROM aliases a JOIN pages p ON p.path = a.page_path WHERE a.alias_norm = ?`, norm))
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -423,6 +430,13 @@ func (db *DB) GetNeighbors(ctx context.Context, canonicalPath string, depth int,
 	return out, nil
 }
 
+// CountUnresolvedRedLinks returns the total number of unresolved wiki red links in index.db.
+func (db *DB) CountUnresolvedRedLinks(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM links WHERE target_kind = 'wiki' AND resolved = 0`).Scan(&n)
+	return n, err
+}
+
 // ListUnresolvedLinks returns all wiki red links (resolved = 0).
 func (db *DB) ListUnresolvedLinks(ctx context.Context) ([]LinkEdge, error) {
 	rows, err := db.Reader.QueryContext(ctx, `
@@ -439,7 +453,7 @@ func (db *DB) ListUnresolvedLinks(ctx context.Context) ([]LinkEdge, error) {
 // ListOrphans returns indexed wiki pages with zero inbound links.
 func (db *DB) ListOrphans(ctx context.Context) ([]PageRecord, error) {
 	rows, err := db.Reader.QueryContext(ctx, `
-		SELECT p.id, p.path, p.page_type, p.status, p.title, p.summary, p.created, p.updated, p.file_sha256, p.line_count, p.word_count
+		SELECT `+pageSelectCols+`
 		FROM pages p
 		WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.target_path = p.path)
 		ORDER BY p.path
@@ -448,38 +462,17 @@ func (db *DB) ListOrphans(ctx context.Context) ([]PageRecord, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PageRecord
-	for rows.Next() {
-		var r PageRecord
-		if err := rows.Scan(&r.ID, &r.Path, &r.PageType, &r.Status, &r.Title, &r.Summary,
-			&r.Created, &r.Updated, &r.FileSHA256, &r.LineCount, &r.WordCount); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return scanPageRows(rows)
 }
 
 // ListAllPages returns all indexed wiki pages sorted by canonical path.
 func (db *DB) ListAllPages(ctx context.Context) ([]PageRecord, error) {
-	rows, err := db.Reader.QueryContext(ctx, `
-		SELECT id, path, page_type, status, title, summary, created, updated, file_sha256, line_count, word_count
-		FROM pages ORDER BY path
-	`)
+	rows, err := db.Reader.QueryContext(ctx, `SELECT `+pageSelectCols+` FROM pages p ORDER BY p.path`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PageRecord
-	for rows.Next() {
-		var r PageRecord
-		if err := rows.Scan(&r.ID, &r.Path, &r.PageType, &r.Status, &r.Title, &r.Summary,
-			&r.Created, &r.Updated, &r.FileSHA256, &r.LineCount, &r.WordCount); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return scanPageRows(rows)
 }
 
 func (db *DB) queryStrings(ctx context.Context, query string, args ...any) ([]string, error) {

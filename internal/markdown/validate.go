@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -184,8 +183,8 @@ func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 	var diags []Diagnostic
 	if opts.EnforceRoles {
 		for _, p := range opts.Modified {
-			clean := path.Clean(strings.TrimPrefix(p, "/"))
-			if msg := checkWorkerWritePath(clean, policy); msg != "" {
+			clean := CleanCanonicalPath(p)
+			if msg := CheckWorkerWritePath(clean, policy); msg != "" {
 				diags = append(diags, Diagnostic{
 					RuleID:   "T1-PATH",
 					Path:     clean,
@@ -195,8 +194,8 @@ func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 			}
 		}
 		for _, del := range opts.Deleted {
-			clean := path.Clean(strings.TrimPrefix(del.Path, "/"))
-			if msg := checkWorkerWritePath(clean, policy); msg != "" {
+			clean := CleanCanonicalPath(del.Path)
+			if msg := CheckWorkerWritePath(clean, policy); msg != "" {
 				diags = append(diags, Diagnostic{
 					RuleID:   "T1-PATH",
 					Path:     clean,
@@ -218,7 +217,9 @@ func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 	return diags, nil
 }
 
-func checkWorkerWritePath(clean string, policy *schema.Policy) string {
+// CheckWorkerWritePath verifies whether a worker role is permitted to mutate cleanPath.
+// It returns "" when permitted, or a non-empty T1-PATH violation description otherwise.
+func CheckWorkerWritePath(clean string, policy *schema.Policy) string {
 	switch {
 	case clean == ".git" || strings.HasPrefix(clean, ".git/"):
 		return "worker mutations to .git/ are forbidden"
@@ -509,12 +510,12 @@ func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
 			})
 		} else if blobsRoot != "" {
 			blobPath := filepath.Join(blobsRoot, "sha256", fm.BlobSHA256[:2], fm.BlobSHA256[2:4], fm.BlobSHA256)
-			if _, serr := os.Stat(blobPath); serr != nil {
+			if fi, serr := os.Lstat(blobPath); serr != nil || !fi.Mode().IsRegular() {
 				diags = append(diags, Diagnostic{
 					RuleID:   "T1-RAW-BLOB",
 					Path:     rel,
 					Severity: SeverityError,
-					Message:  fmt.Sprintf("referenced blob %s missing in %s", fm.BlobSHA256, blobsRoot),
+					Message:  fmt.Sprintf("referenced blob %s missing or invalid in %s", fm.BlobSHA256, blobsRoot),
 				})
 			}
 		}
@@ -530,10 +531,10 @@ func validateDeletes(parsedWiki map[string]*ParsedPage, deletes []DeleteCheck) [
 		if len(del.ReplacedByPaths) == 0 {
 			continue // Bare delete routes to Tier C; T1-DELETE applies when replacement targets are claimed.
 		}
-		delClean := path.Clean(strings.TrimPrefix(del.Path, "/"))
+		delClean := CleanCanonicalPath(del.Path)
 		retainedSources := make(map[string]struct{})
 		for _, target := range del.ReplacedByPaths {
-			tClean := path.Clean(strings.TrimPrefix(target, "/"))
+			tClean := CleanCanonicalPath(target)
 			pg, ok := parsedWiki[tClean]
 			if !ok {
 				diags = append(diags, Diagnostic{

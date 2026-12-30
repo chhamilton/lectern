@@ -39,7 +39,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "init":
 		err = cmdInit(rest, stdout)
 	case "validate":
-		err = cmdValidate(rest, stdout, stderr)
+		err = cmdValidate(rest, stdout)
 	case "reindex":
 		err = cmdReindex(rest, stdout)
 	case "search":
@@ -138,7 +138,7 @@ func cmdInit(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func cmdValidate(args []string, stdout, stderr io.Writer) error {
+func cmdValidate(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	repoPath := fs.String("repo", ".", "path to wiki repository")
@@ -173,7 +173,6 @@ func cmdValidate(args []string, stdout, stderr io.Writer) error {
 	if markdown.HasErrors(diags) {
 		return &exitCodeError{code: 1, msg: ""}
 	}
-	_ = stderr
 	return nil
 }
 
@@ -306,7 +305,7 @@ func cmdRename(args []string, stdout io.Writer) error {
 
 func loadPolicyOrDefault(repoPath string) (*schema.Policy, error) {
 	p := filepath.Join(repoPath, "schema", "policy.yaml")
-	if _, err := os.Stat(p); os.IsNotExist(err) {
+	if _, err := os.Lstat(p); os.IsNotExist(err) {
 		return schema.DefaultPolicy(), nil
 	}
 	return schema.LoadPolicy(p)

@@ -148,13 +148,34 @@ func CanonicalizeWikiFrontmatter(fm *WikiFrontmatter) ([]byte, error) {
 	norm.Type = strings.TrimSpace(fm.Type)
 	norm.Created = strings.TrimSpace(fm.Created)
 	norm.Updated = strings.TrimSpace(fm.Updated)
+	return encodeFrontmatterBlock(&norm)
+}
 
+// CanonicalizeRawFrontmatter trims fields and emits deterministic YAML frontmatter
+// wrapped in "---\n...\n---\n" for server-materialized raw/ source files.
+func CanonicalizeRawFrontmatter(fm *RawFrontmatter) ([]byte, error) {
+	if fm == nil {
+		return nil, errors.New("raw frontmatter is nil")
+	}
+	norm := RawFrontmatter{
+		BlobMime:    strings.TrimSpace(fm.BlobMime),
+		BlobSHA256:  strings.ToLower(strings.TrimSpace(fm.BlobSHA256)),
+		IngestedAt:  strings.TrimSpace(fm.IngestedAt),
+		SourceURI:   strings.TrimSpace(fm.SourceURI),
+		SubmittedBy: strings.TrimSpace(fm.SubmittedBy),
+		Title:       strings.TrimSpace(fm.Title),
+		TrustLevel:  strings.TrimSpace(fm.TrustLevel),
+	}
+	return encodeFrontmatterBlock(&norm)
+}
+
+func encodeFrontmatterBlock(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString("---\n")
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
-	if err := enc.Encode(&norm); err != nil {
-		return nil, fmt.Errorf("encode wiki frontmatter: %w", err)
+	if err := enc.Encode(v); err != nil {
+		return nil, fmt.Errorf("encode frontmatter: %w", err)
 	}
 	if err := enc.Close(); err != nil {
 		return nil, fmt.Errorf("close yaml encoder: %w", err)

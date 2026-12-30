@@ -2,7 +2,6 @@ package index
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -151,13 +150,6 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 	return changed, nil
 }
 
-// GenerateIndicesFromDB checks whether disk indices differ from generated output; helper for tests/sync.
-func (db *DB) CountUnresolvedRedLinks(ctx context.Context) (int, error) {
-	var n int
-	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM links WHERE target_kind = 'wiki' AND resolved = 0`).Scan(&n)
-	return n, err
-}
-
 // AppendMonthlyLog appends a compact structured entry to wiki/logs/YYYY-MM.md.
 // Entries are single-line sanitized and idempotent by ChangeID across push/commit retries.
 func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
@@ -170,15 +162,9 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 	relPath := "wiki/logs/" + month + ".md"
 	absPath := filepath.Join(repoRoot, filepath.FromSlash(relPath))
 
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return "", err
-	}
 	var existing []byte
-	if fi, serr := os.Lstat(absPath); serr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("T1-PATH: symbolic link forbidden: %s", relPath)
-		}
-		data, err := os.ReadFile(absPath)
+	if _, serr := os.Lstat(absPath); serr == nil {
+		data, err := markdown.ReadRegularFile(absPath, relPath)
 		if err != nil {
 			return "", err
 		}
@@ -219,7 +205,7 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 	fmt.Fprintf(&buf, "- `%s` **Tier %s** · `%s` · by `%s`: %s%s\n",
 		ts.Format(time.RFC3339), reviewTier, changeID, submittedBy, summary, pathStr)
 
-	if err := os.WriteFile(absPath, buf.Bytes(), 0o644); err != nil {
+	if err := markdown.WriteFileAtomic(absPath, buf.Bytes()); err != nil {
 		return "", err
 	}
 	return relPath, nil
@@ -232,13 +218,17 @@ func sanitizeLogField(s string) string {
 }
 
 func writeIfChanged(absPath string, next []byte) (bool, error) {
-	if cur, err := os.ReadFile(absPath); err == nil && bytes.Equal(cur, next) {
-		return false, nil
+	if fi, serr := os.Lstat(absPath); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", absPath)
+		}
+		if cur, err := os.ReadFile(absPath); err == nil && bytes.Equal(cur, next) {
+			return false, nil
+		}
+	} else if !os.IsNotExist(serr) {
+		return false, serr
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return false, err
-	}
-	if err := os.WriteFile(absPath, next, 0o644); err != nil {
+	if err := markdown.WriteFileAtomic(absPath, next); err != nil {
 		return false, err
 	}
 	return true, nil

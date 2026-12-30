@@ -3,7 +3,6 @@ package markdown
 import (
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,13 +32,13 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 	if policy == nil {
 		policy = schema.DefaultPolicy()
 	}
-	oldRel := path.Clean(strings.TrimPrefix(oldCanonicalPath, "/"))
-	newRel := path.Clean(strings.TrimPrefix(newCanonicalPath, "/"))
+	oldRel := CleanCanonicalPath(oldCanonicalPath)
+	newRel := CleanCanonicalPath(newCanonicalPath)
 
-	if msg := checkWorkerWritePath(oldRel, policy); msg != "" {
+	if msg := CheckWorkerWritePath(oldRel, policy); msg != "" {
 		return nil, fmt.Errorf("invalid source path %q: %s", oldRel, msg)
 	}
-	if msg := checkWorkerWritePath(newRel, policy); msg != "" {
+	if msg := CheckWorkerWritePath(newRel, policy); msg != "" {
 		return nil, fmt.Errorf("invalid destination path %q: %s", newRel, msg)
 	}
 	if diags := validateSlugAndDir(newRel, policy); len(diags) > 0 {
@@ -52,16 +51,9 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 	oldAbs := filepath.Join(repoRoot, filepath.FromSlash(oldRel))
 	newAbs := filepath.Join(repoRoot, filepath.FromSlash(newRel))
 
-	oldInfo, err := os.Lstat(oldAbs)
+	origBytes, err := ReadRegularFile(oldAbs, oldRel)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", oldRel, err)
-	}
-	if oldInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", oldRel)
-	}
-	origBytes, err := os.ReadFile(oldAbs)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", oldRel, err)
+		return nil, err
 	}
 	if _, err := os.Lstat(newAbs); err == nil {
 		return nil, fmt.Errorf("destination %s already exists", newRel)
@@ -129,10 +121,7 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 		})
 	}
 
-	if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(newAbs), err)
-	}
-	if err := writeFileAtomic(newAbs, movedBytes); err != nil {
+	if err := WriteFileAtomic(newAbs, movedBytes); err != nil {
 		return nil, fmt.Errorf("write %s: %w", newRel, err)
 	}
 
@@ -144,7 +133,7 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 	}
 
 	for _, pw := range inboundWrites {
-		if err := writeFileAtomic(pw.abs, pw.data); err != nil {
+		if err := WriteFileAtomic(pw.abs, pw.data); err != nil {
 			return nil, fmt.Errorf("update inbound links in %s: %w", pw.rel, err)
 		}
 		result.UpdatedFiles = append(result.UpdatedFiles, pw.rel)
@@ -158,37 +147,6 @@ func RenamePage(repoRoot, oldCanonicalPath, newCanonicalPath string, policy *sch
 
 	slices.Sort(result.UpdatedFiles)
 	return result, nil
-}
-
-func writeFileAtomic(targetAbs string, data []byte) error {
-	dir := filepath.Dir(targetAbs)
-	tmp, err := os.CreateTemp(dir, ".lectern-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, targetAbs); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 func rewriteMovedFile(oldRel, newRel string, data []byte) ([]byte, int, error) {

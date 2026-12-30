@@ -57,6 +57,12 @@ func TestLoadPolicy(t *testing.T) {
 	if _, err := LoadPolicy(filepath.Join(dir, "missing.yaml")); err == nil {
 		t.Fatalf("expected error on missing policy file")
 	}
+	symPath := filepath.Join(dir, "sym-policy.yaml")
+	if err := os.Symlink(path, symPath); err == nil {
+		if _, err := LoadPolicy(symPath); err == nil {
+			t.Fatalf("expected LoadPolicy to reject symlinked policy.yaml")
+		}
+	}
 }
 
 func TestParsePolicyErrors(t *testing.T) {

@@ -78,8 +78,10 @@ func ParseWikiPage(canonicalPath string, data []byte) (*ParsedPage, error) {
 		return nil, fmt.Errorf("%s: %w", canonicalPath, err)
 	}
 
-	headings, plainText, astLinks, rawHTMLCount := extractASTData(body)
-	rawLinks, refDefs := ScanInlineLinks(body, bodyOffset)
+	// Parse the goldmark GFM AST once and share it across AST metadata extraction and span masking.
+	doc := gfmParser.Parser().Parse(text.NewReader(body))
+	headings, plainText, astLinks, rawHTMLCount := extractASTData(doc, body)
+	rawLinks, refDefs := scanInlineLinksWithAST(doc, body, bodyOffset)
 
 	links := make([]ParsedLink, 0, len(rawLinks))
 	for i, sp := range rawLinks {
@@ -114,8 +116,7 @@ func ParseWikiPage(canonicalPath string, data []byte) (*ParsedPage, error) {
 	}, nil
 }
 
-func extractASTData(body []byte) ([]Heading, string, []ASTLink, int) {
-	doc := gfmParser.Parser().Parse(text.NewReader(body))
+func extractASTData(doc ast.Node, body []byte) ([]Heading, string, []ASTLink, int) {
 	var headings []Heading
 	var astLinks []ASTLink
 	rawHTMLCount := 0
