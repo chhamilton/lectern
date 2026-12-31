@@ -5,19 +5,26 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/mcp/public"
+	"github.com/chhamilton/lectern/internal/web"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -559,5 +566,609 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	})
 	if err != nil || mergedPgRes.IsError {
 		t.Fatalf("expected approved Tier C page on main via wiki_get_page, got err=%v res=%+v", err, mergedPgRes)
+	}
+}
+
+var (
+	e2eCSRFInputRe    = regexp.MustCompile(`name="csrf_token"\s+value="([^"]+)"`)
+	e2eConsentTokenRe = regexp.MustCompile(`name="consent_token"\s+value="([^"]+)"`)
+)
+
+func TestDockerE2EM4OIDCOAuth21AndWebUI(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCmd(t, "docker", "build", "-t", e2eImage, repoRoot)
+
+	harnessDir := t.TempDir()
+	if err := os.Chmod(harnessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	harnessBin := filepath.Join(harnessDir, "e2e-harness")
+	buildCmd := exec.Command("go", "build", "-tags=e2e", "-trimpath", "-o", harnessBin, "./harness")
+	buildCmd.Dir = filepath.Join(repoRoot, "tests", "e2e")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build e2e-harness failed: %v\n%s", err, out)
+	}
+	if err := os.Chmod(harnessBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	for _, sub := range []string{"", "db", "config", "repo", "blobs", "worktrees"} {
+		p := filepath.Join(dataDir, sub)
+		if err := os.MkdirAll(p, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, 0o777)
+	}
+
+	netName := fmt.Sprintf("lectern-e2e-m4-net-%d", os.Getpid())
+	oidcName := fmt.Sprintf("lectern-e2e-m4-oidc-%d", os.Getpid())
+	srvName := fmt.Sprintf("lectern-e2e-m4-srv-%d", os.Getpid())
+	runCmd(t, "docker", "network", "create", netName)
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", srvName).Run()
+		_ = exec.Command("docker", "rm", "-f", oidcName).Run()
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+	})
+
+	hostUG := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+
+	// 1. Start mock upstream OIDC provider container on the Docker bridge network.
+	hostOIDCPort := reserveHostPort(t)
+	runCmd(t, "docker", "run", "-d",
+		"--name", oidcName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"--network", netName,
+		"--network-alias", "mock-oidc",
+		"-p", "127.0.0.1:"+hostOIDCPort+":9090",
+		"-v", harnessBin+":/usr/local/bin/e2e-harness:ro",
+		"--entrypoint", "/usr/local/bin/e2e-harness",
+		e2eImage, "mock-oidc",
+		"--addr", "0.0.0.0:9090",
+		"--issuer", "http://mock-oidc:9090",
+		"--sub", "owner-sub-e2e",
+		"--email", "owner@example.org",
+	)
+
+	hostOIDCURL := "http://127.0.0.1:" + hostOIDCPort
+	oidcReady := false
+	for i := 0; i < 60; i++ {
+		if resp, err := http.Get(hostOIDCURL + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				oidcReady = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !oidcReady {
+		logs, _ := exec.Command("docker", "logs", oidcName).CombinedOutput()
+		t.Fatalf("mock-oidc container failed to become healthy:\n%s", logs)
+	}
+
+	// 2. Provision pre-registered confidential OAuth 2.1 client inside container via `lectern oauth-client add`.
+	redirectURI := "http://127.0.0.1:54321/cb"
+	clAddOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"-v", dataDir+":/data",
+		e2eImage, "oauth-client", "add",
+		"--state-db", "/data/db/state.db",
+		"--client-id", "e2e-mcp-client",
+		"--name", "E2E MCP Connector",
+		"--redirect-uris", redirectURI,
+		"--scopes", "wiki:read,wiki:propose,offline_access",
+		"--confidential",
+		"--json",
+	)
+	var clientAddDoc struct {
+		ClientSecret string `json:"client_secret"`
+	}
+	if err := json.Unmarshal([]byte(clAddOut), &clientAddDoc); err != nil || clientAddDoc.ClientSecret == "" {
+		t.Fatalf("unexpected oauth-client add JSON: %s (%v)", clAddOut, err)
+	}
+
+	clListOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"-v", dataDir+":/data",
+		e2eImage, "oauth-client", "list",
+		"--state-db", "/data/db/state.db",
+	)
+	if !strings.Contains(clListOut, "e2e-mcp-client") {
+		t.Fatalf("expected e2e-mcp-client in `lectern oauth-client list`, got: %s", clListOut)
+	}
+
+	// 3. Start lectern-server container configured with upstream OIDC & embedded OAuth 2.1 AS.
+	hostPubPort := reserveHostPort(t)
+	hostServerURL := "http://127.0.0.1:" + hostPubPort
+	runCmd(t, "docker", "run", "-d",
+		"--name", srvName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"--network", netName,
+		"--network-alias", "lectern-server",
+		"-p", "127.0.0.1:"+hostPubPort+":8080",
+		"-v", dataDir+":/data",
+		e2eImage, "serve",
+		"--data-dir", "/data",
+		"--public-addr", "0.0.0.0:8080",
+		"--worker-addr", "0.0.0.0:8081",
+		"--public-url", hostServerURL,
+		"--oidc-issuer", "http://mock-oidc:9090",
+		"--oidc-client-id", "lectern-web-e2e",
+		"--oidc-client-secret", "e2e-oidc-secret",
+		"--oidc-allowed-sub", "owner-sub-e2e",
+		"--oidc-allowed-email", "owner@example.org",
+		"--cimd-allow-patterns", "https://mock-oidc:9090/*",
+		"--worker-secret", "e2e-worker-secret",
+		"--worker-allow-ips", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1",
+		"--tls-self-signed",
+	)
+
+	srvReady := false
+	for i := 0; i < 60; i++ {
+		if resp, err := http.Get(hostServerURL + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				srvReady = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !srvReady {
+		logs, _ := exec.Command("docker", "logs", srvName).CombinedOutput()
+		t.Fatalf("lectern-server container failed to become healthy:\n%s", logs)
+	}
+
+	// Verify 0600 permissions on auto-generated signing & cookie keys.
+	for _, keyFile := range []string{"oauth_signing_key.pem", "cookie_secret.key"} {
+		st, err := os.Stat(filepath.Join(dataDir, "config", keyFile))
+		if err != nil {
+			t.Fatalf("stat %s: %v", keyFile, err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 mode on %s, got %o", keyFile, st.Mode().Perm())
+		}
+	}
+
+	// 4. Verify RFC 8414 metadata advertises client_id_metadata_document_supported: true & DCR defaults to disabled.
+	metaResp, err := http.Get(hostServerURL + "/.well-known/oauth-authorization-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaDoc map[string]any
+	_ = json.NewDecoder(metaResp.Body).Decode(&metaDoc)
+	_ = metaResp.Body.Close()
+	if metaDoc["client_id_metadata_document_supported"] != true {
+		t.Fatalf("expected client_id_metadata_document_supported=true, got %+v", metaDoc)
+	}
+
+	dcrResp, err := http.Post(hostServerURL+"/oauth/register", "application/json", strings.NewReader(`{"client_name":"DCR","redirect_uris":["https://app.example.com/cb"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dcrResp.Body.Close()
+	if dcrResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected DCR disabled 403 by default, got %d", dcrResp.StatusCode)
+	}
+
+	// 5. Verify pre-login /oauth/authorize for a CIMD URL redirects to OIDC login without fetching CIMD (M4-P0-2).
+	pkceVerifier := "e2e-pkce-verifier-0123456789abcdef0123456789abcdef"
+	pkceSum := sha256.Sum256([]byte(pkceVerifier))
+	pkceChallenge := base64.RawURLEncoding.EncodeToString(pkceSum[:])
+
+	ssrfQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"https://mock-oidc:9090/client.json"},
+		"redirect_uri":          {"https://mock-oidc:9090/cb"},
+		"code_challenge":        {pkceChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {hostServerURL + "/mcp"},
+	}
+	noFollow := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	preSSRFResp, err := noFollow.Get(hostServerURL + "/oauth/authorize?" + ssrfQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = preSSRFResp.Body.Close()
+	if preSSRFResp.StatusCode != http.StatusFound || !strings.HasPrefix(preSSRFResp.Header.Get("Location"), "http://mock-oidc:9090/authorize?") {
+		t.Fatalf("M4-P0-2: expected pre-login CIMD /oauth/authorize to bridge 302 to OIDC without fetching CIMD, got %d %q", preSSRFResp.StatusCode, preSSRFResp.Header.Get("Location"))
+	}
+
+	// 6. Drive full browser OIDC login bridge -> OAuth 2.1 consent -> PKCE S256 token exchange.
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	authQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"e2e-mcp-client"},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {"wiki:read wiki:propose offline_access"},
+		"state":                 {"e2e-oauth-state-77"},
+		"code_challenge":        {pkceChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {hostServerURL + "/mcp"},
+	}
+	r1, err := browser.Get(hostServerURL + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 to mock-oidc, got %d", r1.StatusCode)
+	}
+	oidcAuthLoc := r1.Header.Get("Location")
+	if !strings.HasPrefix(oidcAuthLoc, "http://mock-oidc:9090/authorize?") {
+		t.Fatalf("unexpected OIDC authorize redirect: %s", oidcAuthLoc)
+	}
+
+	// Route mock-oidc container URL through published host loopback port for browser step.
+	hostOIDCAuthURL := strings.Replace(oidcAuthLoc, "http://mock-oidc:9090", hostOIDCURL, 1)
+	r2, err := browser.Get(hostOIDCAuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from mock-oidc /authorize, got %d", r2.StatusCode)
+	}
+	cbLoc := r2.Header.Get("Location")
+
+	// Verify unbound callback without AEAD transaction cookie fails closed without burning transaction.
+	unboundResp, err := noFollow.Get(cbLoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unboundResp.Body.Close()
+	if unboundResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on unbound OIDC callback, got %d", unboundResp.StatusCode)
+	}
+
+	// Complete bound OIDC callback with browser cookie jar -> issues lectern_session and resumes /oauth/authorize.
+	r3, err := browser.Get(cbLoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 after OIDC callback, got %d", r3.StatusCode)
+	}
+	nextLoc := r3.Header.Get("Location")
+	if strings.HasPrefix(nextLoc, "/") {
+		nextLoc = hostServerURL + nextLoc
+	}
+
+	// Authenticated post-DNS CIMD SSRF guard MUST block real internal Docker bridge hostname (even when allowlisted!).
+	ssrfResp, err := browser.Get(hostServerURL + "/oauth/authorize?" + ssrfQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ssrfResp.Body.Close()
+	if ssrfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected post-DNS CIMD SSRF block (400) against internal Docker bridge host, got %d", ssrfResp.StatusCode)
+	}
+
+	r4, err := browser.Get(nextLoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consentBody, _ := io.ReadAll(r4.Body)
+	_ = r4.Body.Close()
+	if r4.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 consent screen, got %d:\n%s", r4.StatusCode, consentBody)
+	}
+	if r4.Header.Get("Content-Security-Policy") != web.StrictCSPHeader {
+		t.Fatalf("unexpected consent CSP header: %q", r4.Header.Get("Content-Security-Policy"))
+	}
+	m := e2eCSRFInputRe.FindStringSubmatch(string(consentBody))
+	if len(m) != 2 {
+		t.Fatalf("csrf_token not found in consent HTML:\n%s", consentBody)
+	}
+	consentCSRF := m[1]
+	cm := e2eConsentTokenRe.FindStringSubmatch(string(consentBody))
+	if len(cm) != 2 {
+		t.Fatalf("consent_token not found in consent HTML:\n%s", consentBody)
+	}
+
+	consentForm := url.Values{
+		"csrf_token":    {consentCSRF},
+		"consent_token": {cm[1]},
+		"decision":      {"approve"},
+	}
+	consentReq, _ := http.NewRequest(http.MethodPost, hostServerURL+"/oauth/consent", strings.NewReader(consentForm.Encode()))
+	consentReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	consentReq.Header.Set("Origin", hostServerURL)
+	r5, err := browser.Do(consentReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r5.Body.Close()
+	if r5.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect after consent approval, got %d", r5.StatusCode)
+	}
+	parsedRedir, err := url.Parse(r5.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedRedir.Query().Get("state") != "e2e-oauth-state-77" || parsedRedir.Query().Get("iss") != hostServerURL {
+		t.Fatalf("missing state or RFC 9207 iss on consent redirect: %s", r5.Header.Get("Location"))
+	}
+	authCode := parsedRedir.Query().Get("code")
+	if authCode == "" {
+		t.Fatalf("missing authorization code on consent redirect: %s", r5.Header.Get("Location"))
+	}
+
+	// Exchange authorization code + PKCE verifier + client secret at POST /oauth/token.
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {authCode},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {"e2e-mcp-client"},
+		"client_secret": {clientAddDoc.ClientSecret},
+		"code_verifier": {pkceVerifier},
+		"resource":      {hostServerURL + "/mcp"},
+	}
+	tokResp, err := http.PostForm(hostServerURL+"/oauth/token", tokForm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok1 struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(tokResp.Body).Decode(&tok1)
+	_ = tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK || tok1.AccessToken == "" || tok1.RefreshToken == "" {
+		t.Fatalf("expected 200 token exchange, got status=%d tok=%+v", tokResp.StatusCode, tok1)
+	}
+
+	// 7. Connect real MCP client authenticated with 15m OAuth 2.1 JWT access token!
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "e2e-oauth-mcp", Version: "0.4.0"}, nil)
+	mcpSess, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             hostServerURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, tok1.AccessToken)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect /mcp with OAuth 2.1 JWT failed: %v", err)
+	}
+	defer mcpSess.Close()
+
+	idxRes, err := mcpSess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_index", Arguments: map[string]any{}})
+	if err != nil || idxRes.IsError {
+		t.Fatalf("wiki_get_index via OAuth JWT failed: err=%v res=%+v", err, idxRes)
+	}
+
+	propRes, err := mcpSess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "wiki_propose_knowledge",
+		Arguments: public.ProposeKnowledgeInput{
+			Summary:        "OAuth 2.1 connector proposal",
+			ClaimsMarkdown: "OAuth 2.1 connector knowledge proposal defaults to external_untrusted.",
+		},
+	})
+	if err != nil || propRes.IsError {
+		t.Fatalf("wiki_propose_knowledge via OAuth JWT failed: err=%v res=%+v", err, propRes)
+	}
+	propJSON, _ := json.Marshal(propRes.StructuredContent)
+	if !strings.Contains(string(propJSON), `"effective_trust":"external_untrusted"`) {
+		t.Fatalf("expected external_untrusted effective_trust for OAuth client proposal, got: %s", propJSON)
+	}
+
+	// 8. M4-P0-3 non-destructive invalid_scope refresh + refresh rotation + replay detection revoking live 15m JWTs!
+	badScopeResp, err := http.PostForm(hostServerURL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tok1.RefreshToken},
+		"client_id":     {"e2e-mcp-client"},
+		"client_secret": {clientAddDoc.ClientSecret},
+		"scope":         {"wiki:ingest"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badScopeResp.Body.Close()
+	if badScopeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid_scope on ungranted refresh scope, got %d", badScopeResp.StatusCode)
+	}
+
+	rotResp, err := http.PostForm(hostServerURL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tok1.RefreshToken},
+		"client_id":     {"e2e-mcp-client"},
+		"client_secret": {clientAddDoc.ClientSecret},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok2 struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(rotResp.Body).Decode(&tok2)
+	_ = rotResp.Body.Close()
+	if rotResp.StatusCode != http.StatusOK || tok2.AccessToken == "" || tok2.RefreshToken == "" {
+		t.Fatalf("expected 200 refresh rotation after non-destructive invalid_scope, got status=%d tok=%+v", rotResp.StatusCode, tok2)
+	}
+
+	// Original unexpired 15m JWT remains valid after normal rotation.
+	if schRes, err := mcpSess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_schema", Arguments: map[string]any{}}); err != nil || schRes.IsError {
+		t.Fatalf("expected unexpired AT1 to remain valid after normal refresh rotation: err=%v res=%+v", err, schRes)
+	}
+
+	// Replay spent RT1 -> triggers durable family revocation + in-memory gid revocation cache!
+	replayResp, err := http.PostForm(hostServerURL+"/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tok1.RefreshToken},
+		"client_id":     {"e2e-mcp-client"},
+		"client_secret": {clientAddDoc.ClientSecret},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid_grant on refresh token replay, got %d", replayResp.StatusCode)
+	}
+
+	// Live 15m JWTs (both AT1 and AT2) must now be rejected immediately on /mcp!
+	if _, err := mcpSess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_index", Arguments: map[string]any{}}); err == nil {
+		t.Fatalf("expected live 15m JWT AT1 to be immediately rejected after refresh family replay revocation")
+	}
+
+	// 8b. M4-P0-1 & M4-P1-1: Mint a fresh grant for e2e-mcp-client, revoke it from a SEPARATE CLI container
+	//     (`lectern oauth-client remove --state-db ...`), verify live 15m JWT is immediately rejected on /mcp,
+	//     then re-add e2e-mcp-client and verify /oauth/authorize works again!
+	r4b, err := browser.Get(hostServerURL + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb4b, _ := io.ReadAll(r4b.Body)
+	_ = r4b.Body.Close()
+	cm4b := e2eConsentTokenRe.FindStringSubmatch(string(cb4b))
+	if len(cm4b) != 2 {
+		t.Fatalf("consent_token not found on second consent: %s", cb4b)
+	}
+	creq4b, _ := http.NewRequest(http.MethodPost, hostServerURL+"/oauth/consent", strings.NewReader(url.Values{
+		"csrf_token":    {consentCSRF},
+		"consent_token": {cm4b[1]},
+		"decision":      {"approve"},
+	}.Encode()))
+	creq4b.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	creq4b.Header.Set("Origin", hostServerURL)
+	r5b, err := browser.Do(creq4b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r5b.Body.Close()
+	pr5b, _ := url.Parse(r5b.Header.Get("Location"))
+	tokResp3, err := http.PostForm(hostServerURL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {pr5b.Query().Get("code")},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {"e2e-mcp-client"},
+		"client_secret": {clientAddDoc.ClientSecret},
+		"code_verifier": {pkceVerifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok3 struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(tokResp3.Body).Decode(&tok3)
+	_ = tokResp3.Body.Close()
+	if tokResp3.StatusCode != http.StatusOK || tok3.AccessToken == "" {
+		t.Fatalf("expected 200 on second token exchange, got %d", tokResp3.StatusCode)
+	}
+
+	// Separate container runs `lectern oauth-client remove` directly on /data/db/state.db while lectern-server runs!
+	runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"-v", dataDir+":/data",
+		e2eImage, "oauth-client", "remove",
+		"--state-db", "/data/db/state.db",
+		"e2e-mcp-client",
+	)
+	if _, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             hostServerURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second, Transport: auth.NewBearerTransport(nil, tok3.AccessToken)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil); err == nil {
+		t.Fatalf("M4-P0-1: expected live 15m JWT rejected immediately after separate-container CLI client removal")
+	}
+
+	// Re-adding static client clears revocation so /oauth/authorize renders 200 consent screen again!
+	runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"-v", dataDir+":/data",
+		e2eImage, "oauth-client", "add",
+		"--state-db", "/data/db/state.db",
+		"--client-id", "e2e-mcp-client",
+		"--name", "E2E MCP Connector Re-Added",
+		"--redirect-uris", redirectURI,
+		"--scopes", "wiki:read,wiki:propose,offline_access",
+		"--confidential",
+	)
+	reAddedAuthResp, err := browser.Get(hostServerURL + "/oauth/authorize?" + authQ.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reAddedAuthResp.Body.Close()
+	if reAddedAuthResp.StatusCode != http.StatusOK {
+		t.Fatalf("M4-P1-1: expected 200 consent screen after re-adding static client, got %d", reAddedAuthResp.StatusCode)
+	}
+
+	// 9. Verify hardened Web UI dashboard, CSRF enforcement, and POST /auth/logout.
+	dashResp, err := browser.Get(hostServerURL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dashBody, _ := io.ReadAll(dashResp.Body)
+	_ = dashResp.Body.Close()
+	if dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 Web UI dashboard, got %d", dashResp.StatusCode)
+	}
+	if dashResp.Header.Get("Content-Security-Policy") != web.StrictCSPHeader {
+		t.Fatalf("expected strict CSP on Web UI dashboard, got %q", dashResp.Header.Get("Content-Security-Policy"))
+	}
+	dashCSRFMatch := e2eCSRFInputRe.FindStringSubmatch(string(dashBody))
+	if len(dashCSRFMatch) != 2 {
+		t.Fatalf("expected logout csrf_token on Web UI dashboard")
+	}
+
+	// Missing CSRF token on mutating admin POST is rejected (403).
+	badCSRFReq, _ := http.NewRequest(http.MethodPost, hostServerURL+"/admin/tokens", strings.NewReader("label=evil"))
+	badCSRFReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badCSRFReq.Header.Set("Origin", hostServerURL)
+	badCSRFResp, err := browser.Do(badCSRFReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badCSRFResp.Body.Close()
+	if badCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on missing CSRF token, got %d", badCSRFResp.StatusCode)
+	}
+
+	// Valid CSRF POST /auth/logout destroys session.
+	logoutReq, _ := http.NewRequest(http.MethodPost, hostServerURL+"/auth/logout", strings.NewReader(url.Values{"csrf_token": {dashCSRFMatch[1]}}.Encode()))
+	logoutReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	logoutReq.Header.Set("Origin", hostServerURL)
+	logoutResp, err := browser.Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 on /auth/logout, got %d", logoutResp.StatusCode)
+	}
+
+	postLogoutResp, err := browser.Get(hostServerURL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = postLogoutResp.Body.Close()
+	if postLogoutResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 redirect to /login after logout, got %d", postLogoutResp.StatusCode)
 	}
 }

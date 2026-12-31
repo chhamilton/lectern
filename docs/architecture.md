@@ -797,7 +797,7 @@ lectern/
 │   ├── mcp/
 │   │   ├── public/                # /mcp Streamable HTTP + Resources + 9 tools + SSE keepalives
 │   │   └── worker/                # /worker/mcp Streamable HTTP + role-gated tools + worktree overlay
-│   ├── web/                       # Server-rendered Go html/template + embedded HTMX (strict CSP)
+│   ├── web/                       # Server-rendered Go html/template + strict-CSP static JS/CSS
 │   ├── gitops/                    # git CLI wrapper (worktrees, 3-way merge, rebase abort, trailers)
 │   ├── markdown/                  # goldmark AST, frontmatter canonicalizer, T1 rules, inline span scanner
 │   ├── index/                     # index.db external-content FTS5, incremental diff, deterministic index/log gen
@@ -826,9 +826,9 @@ lectern/
 
 ### Web UI Security & Scope
 
-Server-rendered Go templates + locally embedded HTMX (zero CDN or inline scripts):
+Server-rendered Go templates + embedded static CSS/JS assets (zero external JS frameworks, zero CDN, zero inline scripts/styles):
 * **Wiki Browser:** Markdown rendered strictly without `html.WithUnsafe()`, passed through `bluemonday` allowlist sanitization (blocking `javascript:`/`data:` URIs and external image embeds), served with strict `Content-Security-Policy` headers (`default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`).
-* **Control Plane Views:** Upstream OIDC login, `/oauth/consent`, PAT & OAuth client management, live worker queue & event logs, manual consolidation trigger, and Tier C review dashboard linking to GitHub PRs with Approve/Reject controls.
+* **Control Plane Views:** Upstream OIDC login, `/oauth/consent`, PAT & OAuth client management (including per-client `trust_level` controls), live worker queue & `/admin/jobs/{id}` event logs, manual consolidation trigger (M5), and Tier C review dashboard linking to GitHub PRs with Approve/Reject controls.
 
 ---
 

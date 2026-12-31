@@ -18,6 +18,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "mock-oidc" {
+		if err := runMockOIDC(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "mock-oidc error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := runHarness(); err != nil {
 		fmt.Fprintf(os.Stderr, "e2e-harness error: %v\n", err)
 		os.Exit(1)

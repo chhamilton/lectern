@@ -234,6 +234,17 @@ func cmdServe(args []string, stdout io.Writer) error {
 	wrkAddr := fs.String("worker-addr", envOrDefault("LECTERN_WORKER_ADDR", ":8081"), "TLS worker API/MCP listen address")
 	pubURL := fs.String("public-url", envOrDefault("LECTERN_PUBLIC_URL", "http://localhost:8080"), "canonical public base URL")
 	origins := fs.String("allowed-origins", envOrDefault("LECTERN_ALLOWED_ORIGINS", ""), "comma-separated allowed HTTP Origin values")
+	trustedProxies := fs.String("trusted-proxies", envOrDefault("LECTERN_TRUSTED_PROXIES", ""), "comma-separated reverse-proxy IPs/CIDRs trusted for X-Forwarded-For rate limiting")
+	oidcIssuer := fs.String("oidc-issuer", envOrDefault("LECTERN_OIDC_ISSUER", ""), "upstream OpenID Connect issuer URL for Web UI & OAuth consent login")
+	oidcClientID := fs.String("oidc-client-id", envOrDefault("LECTERN_OIDC_CLIENT_ID", ""), "upstream OIDC client ID")
+	oidcClientSecret := fs.String("oidc-client-secret", envOrDefault("LECTERN_OIDC_CLIENT_SECRET", ""), "upstream OIDC client secret")
+	oidcAllowedSub := fs.String("oidc-allowed-sub", envOrDefault("LECTERN_OIDC_ALLOWED_SUB", ""), "immutable upstream OIDC sub claim allowlisted as wiki owner")
+	oidcAllowedEmail := fs.String("oidc-allowed-email", envOrDefault("LECTERN_OIDC_ALLOWED_EMAIL", ""), "verified email allowlisted as wiki owner")
+	cimdAllow := fs.String("cimd-allow-patterns", envOrDefault("LECTERN_CIMD_ALLOW_PATTERNS", "https://claude.ai/*,https://chatgpt.com/*"), "comma-separated HTTPS URL patterns permitted for Client ID Metadata Documents")
+	dcrMode := fs.String("dcr-mode", envOrDefault("LECTERN_OAUTH_DCR_MODE", "disabled"), "OAuth 2.1 Dynamic Client Registration mode: disabled, allowlist_redirects, or enabled")
+	dcrHosts := fs.String("dcr-allow-redirect-hosts", envOrDefault("LECTERN_OAUTH_DCR_REDIRECT_HOSTS", ""), "comma-separated allowed redirect URI hosts when --dcr-mode=allowlist_redirects")
+	oauthSignKey := fs.String("oauth-signing-key", envOrDefault("LECTERN_OAUTH_SIGNING_KEY", ""), "path to Ed25519/P-256 PEM signing key (auto-generated 0600 if unset)")
+	cookieKey := fs.String("cookie-key", envOrDefault("LECTERN_COOKIE_KEY", ""), "path to 32-byte AEAD cookie secret key (auto-generated 0600 if unset)")
 	wrkSecret := fs.String("worker-secret", envOrDefault("LECTERN_WORKER_SECRET", ""), "shared worker control-plane secret")
 	wrkAllowIPs := fs.String("worker-allow-ips", envOrDefault("LECTERN_WORKER_ALLOW_IPS", ""), "comma-separated worker source IPs/CIDRs")
 	tlsCert := fs.String("tls-cert", envOrDefault("LECTERN_TLS_CERT", ""), "TLS certificate path for :8081")
@@ -264,24 +275,35 @@ func cmdServe(args []string, stdout io.Writer) error {
 	defer stop()
 
 	inst, err := server.New(ctx, server.Config{
-		DataDir:             *dataDir,
-		PublicAddr:          *pubAddr,
-		WorkerAddr:          *wrkAddr,
-		PublicBaseURL:       *pubURL,
-		AllowedOrigins:      splitCSV(*origins),
-		WorkerSecret:        *wrkSecret,
-		WorkerAllowIPs:      splitCSV(*wrkAllowIPs),
-		TLSCertPath:         *tlsCert,
-		TLSKeyPath:          *tlsKey,
-		AutoGenerateSelfTLS: *selfTLS,
-		TLSSANHosts:         splitCSV(*sanHosts),
-		HasRemote:           *hasRemote,
-		GitHubRepo:          *ghRepo,
-		GitHubToken:         *ghToken,
-		GitHubAPIURL:        *ghAPIURL,
-		GitHubOwnerID:       ghOwnerID,
-		GitHubPollInterval:  *ghPollDur,
-		MaxPRRevisions:      *maxPRRevs,
+		DataDir:               *dataDir,
+		CookieKeyPath:         *cookieKey,
+		OAuthSigningKeyPath:   *oauthSignKey,
+		PublicAddr:            *pubAddr,
+		WorkerAddr:            *wrkAddr,
+		PublicBaseURL:         *pubURL,
+		AllowedOrigins:        splitCSV(*origins),
+		TrustedProxies:        splitCSV(*trustedProxies),
+		OIDCIssuerURL:         *oidcIssuer,
+		OIDCClientID:          *oidcClientID,
+		OIDCClientSecret:      *oidcClientSecret,
+		OIDCAllowedSub:        *oidcAllowedSub,
+		OIDCAllowedEmail:      *oidcAllowedEmail,
+		CIMDAllowPatterns:     splitCSV(*cimdAllow),
+		DCRMode:               *dcrMode,
+		DCRAllowRedirectHosts: splitCSV(*dcrHosts),
+		WorkerSecret:          *wrkSecret,
+		WorkerAllowIPs:        splitCSV(*wrkAllowIPs),
+		TLSCertPath:           *tlsCert,
+		TLSKeyPath:            *tlsKey,
+		AutoGenerateSelfTLS:   *selfTLS,
+		TLSSANHosts:           splitCSV(*sanHosts),
+		HasRemote:             *hasRemote,
+		GitHubRepo:            *ghRepo,
+		GitHubToken:           *ghToken,
+		GitHubAPIURL:          *ghAPIURL,
+		GitHubOwnerID:         ghOwnerID,
+		GitHubPollInterval:    *ghPollDur,
+		MaxPRRevisions:        *maxPRRevs,
 	})
 	if err != nil {
 		return err

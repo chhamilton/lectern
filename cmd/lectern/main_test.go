@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
@@ -485,5 +486,46 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 	}
 	if code, _, _ := execRun(t, "review", "list", "--data-dir", dataDir, "--has-remote=false"); code != 0 {
 		t.Fatal("expected review list --has-remote=false to succeed")
+	}
+
+	// M4: `lectern oauth-client <add|list|remove>` CLI lifecycle (both text and --json modes).
+	stPath := filepath.Join(dataDir, "db", "state.db")
+	if code, _, _ := execRun(t, "oauth-client"); code == 0 {
+		t.Fatal("expected error when oauth-client subcommand is omitted")
+	}
+	if code, _, _ := execRun(t, "oauth-client", "bogus"); code == 0 {
+		t.Fatal("expected error on unknown oauth-client subcommand")
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "add", "--state-db", stPath, "--client-id", "cli-oauth-1", "--name", "CLI Connector", "--redirect-uris", "https://connector.example.com/cb", "--confidential"); code != 0 || !strings.Contains(out, "client_secret: lectern_cs_") {
+		t.Fatalf("oauth-client add text failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "add", "--state-db", stPath, "--client-id", "cli-oauth-2", "--redirect-uris", "http://127.0.0.1:9999/cb", "--json"); code != 0 || !strings.Contains(out, `"client_id": "cli-oauth-2"`) {
+		t.Fatalf("oauth-client add json failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "list", "--state-db", stPath); code != 0 || !strings.Contains(out, "cli-oauth-1") {
+		t.Fatalf("oauth-client list text failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "list", "--state-db", stPath, "--json"); code != 0 || !strings.Contains(out, "cli-oauth-2") {
+		t.Fatalf("oauth-client list json failed: %d %s %s", code, out, errOut)
+	}
+	if code, _, _ := execRun(t, "oauth-client", "remove", "--state-db", stPath); code == 0 {
+		t.Fatal("expected error when oauth-client remove is missing <client-id>")
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "remove", "--state-db", stPath, "cli-oauth-1"); code != 0 || !strings.Contains(out, "revoked oauth client cli-oauth-1") {
+		t.Fatalf("oauth-client remove failed: %d %s %s", code, out, errOut)
+	}
+
+	// M4-P0-1: Remote `--server` + `--token` mode for `lectern oauth-client <add|list|remove>`!
+	if code, out, errOut := execRun(t, "oauth-client", "add", "--server", srvURL, "--token", adminTok, "--client-id", "remote-cli-1", "--name", "Remote CLI", "--redirect-uris", "http://127.0.0.1:9991/cb", "--confidential"); code != 0 || !strings.Contains(out, "client_secret: lectern_cs_") {
+		t.Fatalf("M4-P0-1: remote oauth-client add failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "list", "--server", srvURL, "--token", adminTok); code != 0 || !strings.Contains(out, "remote-cli-1") {
+		t.Fatalf("M4-P0-1: remote oauth-client list failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "oauth-client", "remove", "--server", srvURL, "--token", adminTok, "remote-cli-1"); code != 0 || !strings.Contains(out, "revoked oauth client remote-cli-1") {
+		t.Fatalf("M4-P0-1: remote oauth-client remove failed: %d %s %s", code, out, errOut)
+	}
+	if !inst.OAuth.Revocations.IsRevoked(time.Now(), "", "", "remote-cli-1") {
+		t.Fatal("M4-P0-1: expected remote oauth-client remove to update running server RevocationCache synchronously")
 	}
 }

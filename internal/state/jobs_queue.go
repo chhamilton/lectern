@@ -565,7 +565,28 @@ func (db *DB) ListActivePendingSummaries(ctx context.Context) ([]PendingJobSumma
 		return nil, err
 	}
 	defer rows.Close()
+	return scanPendingJobSummaries(rows)
+}
 
+// ListRecentJobSummaries returns the most recent limit job summaries (excluding payload_json) for the admin Web UI.
+func (db *DB) ListRecentJobSummaries(ctx context.Context, limit int) ([]PendingJobSummary, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT id, job_type, phase, status, summary, target_paths, created_at
+		FROM jobs
+		ORDER BY created_at DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPendingJobSummaries(rows)
+}
+
+func scanPendingJobSummaries(rows *sql.Rows) ([]PendingJobSummary, error) {
 	var out []PendingJobSummary
 	for rows.Next() {
 		var (

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,49 +22,67 @@ import (
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
+	"github.com/chhamilton/lectern/internal/oauth"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/web"
 )
 
 // Config configures a full Lectern server instance (:8080 public + :8081 TLS worker).
 type Config struct {
-	DataDir             string
-	RepoRoot            string // defaults to <DataDir>/repo
-	BlobsRoot           string // defaults to <DataDir>/blobs
-	WorktreesRoot       string // defaults to <DataDir>/worktrees
-	IndexDBPath         string // defaults to <DataDir>/db/index.db
-	StateDBPath         string // defaults to <DataDir>/db/state.db
-	PublicAddr          string // defaults to ":8080"
-	WorkerAddr          string // defaults to ":8081"
-	PublicBaseURL       string // e.g. "https://wiki.example.com"
-	AllowedOrigins      []string
-	WorkerSecret        string
-	WorkerAllowIPs      []string
-	TLSCertPath         string
-	TLSKeyPath          string
-	AutoGenerateSelfTLS bool
-	TLSSANHosts         []string
-	HasRemote           bool
-	GitHubRepo          string
-	GitHubToken         string
-	GitHubAPIURL        string
-	GitHubOwnerID       int64
-	GitHubPollInterval  time.Duration
-	MaxPRRevisions      int
-	MaxMutators         int
-	MaxReviewers        int
-	MaxT1Retries        int
-	LeaseDuration       time.Duration
-	MaintenanceInterval time.Duration
-	Now                 func() time.Time
+	DataDir               string
+	RepoRoot              string // defaults to <DataDir>/repo
+	BlobsRoot             string // defaults to <DataDir>/blobs
+	WorktreesRoot         string // defaults to <DataDir>/worktrees
+	IndexDBPath           string // defaults to <DataDir>/db/index.db
+	StateDBPath           string // defaults to <DataDir>/db/state.db
+	CookieKeyPath         string // defaults to <DataDir>/config/cookie_secret.key
+	OAuthSigningKeyPath   string // defaults to <DataDir>/config/oauth_signing_key.pem
+	PublicAddr            string // defaults to ":8080"
+	WorkerAddr            string // defaults to ":8081"
+	PublicBaseURL         string // e.g. "https://wiki.example.com"
+	AllowedOrigins        []string
+	TrustedProxies        []string
+	OIDCIssuerURL         string
+	OIDCClientID          string
+	OIDCClientSecret      string
+	OIDCAllowedSub        string
+	OIDCAllowedEmail      string
+	OIDCHTTPClient        *http.Client
+	CIMDAllowPatterns     []string
+	CIMDHTTPClient        *http.Client
+	DCRMode               string
+	DCRAllowRedirectHosts []string
+	AuthGCInterval        time.Duration
+	WorkerSecret          string
+	WorkerAllowIPs        []string
+	TLSCertPath           string
+	TLSKeyPath            string
+	AutoGenerateSelfTLS   bool
+	TLSSANHosts           []string
+	HasRemote             bool
+	GitHubRepo            string
+	GitHubToken           string
+	GitHubAPIURL          string
+	GitHubOwnerID         int64
+	GitHubPollInterval    time.Duration
+	MaxPRRevisions        int
+	MaxMutators           int
+	MaxReviewers          int
+	MaxT1Retries          int
+	LeaseDuration         time.Duration
+	MaintenanceInterval   time.Duration
+	Now                   func() time.Time
 }
 
-// Instance holds an initialized Lectern server's databases, coordinator, and HTTP handlers.
+// Instance holds an initialized Lectern server's databases, coordinator, OAuth/OIDC planes, and HTTP handlers.
 type Instance struct {
 	Config        Config
 	IndexDB       *index.DB
 	StateDB       *state.DB
 	BlobStore     *blobs.Store
 	Coordinator   *Coordinator
+	OIDC          *auth.OIDCHandler
+	OAuth         *oauth.Server
 	CertLoader    *auth.HotReloadCertLoader
 	PublicHandler http.Handler
 	WorkerHandler http.Handler
@@ -90,6 +109,12 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	if cfg.StateDBPath == "" {
 		cfg.StateDBPath = filepath.Join(cfg.DataDir, "db", "state.db")
 	}
+	if cfg.CookieKeyPath == "" {
+		cfg.CookieKeyPath = filepath.Join(cfg.DataDir, "config", "cookie_secret.key")
+	}
+	if cfg.OAuthSigningKeyPath == "" {
+		cfg.OAuthSigningKeyPath = filepath.Join(cfg.DataDir, "config", "oauth_signing_key.pem")
+	}
 	if cfg.PublicAddr == "" {
 		cfg.PublicAddr = ":8080"
 	}
@@ -101,6 +126,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	}
 	if cfg.GitHubPollInterval <= 0 {
 		cfg.GitHubPollInterval = 60 * time.Second
+	}
+	if cfg.AuthGCInterval <= 0 {
+		cfg.AuthGCInterval = 1 * time.Hour
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -132,6 +160,27 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	prefixes, err := auth.ParseAllowlistPrefixes(cfg.WorkerAllowIPs)
 	if err != nil {
 		return nil, err
+	}
+	var trustedProxies []netip.Prefix
+	if len(cfg.TrustedProxies) > 0 {
+		trustedProxies, err = auth.ParseAllowlistPrefixes(cfg.TrustedProxies)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxies: %w", err)
+		}
+	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.PublicBaseURL)), "https://") {
+		log.Printf("WARNING: PublicBaseURL %q uses HTTPS without TrustedProxies configured; reverse-proxied callers will share a single per-IP rate-limit bucket until LECTERN_TRUSTED_PROXIES is set", cfg.PublicBaseURL)
+	}
+	if pubOrigin := auth.CanonicalOrigin(cfg.PublicBaseURL); pubOrigin != "" {
+		hasOrigin := false
+		for _, existing := range cfg.AllowedOrigins {
+			if auth.CanonicalOrigin(existing) == pubOrigin {
+				hasOrigin = true
+				break
+			}
+		}
+		if !hasOrigin {
+			cfg.AllowedOrigins = append(slices.Clone(cfg.AllowedOrigins), pubOrigin)
+		}
 	}
 
 	repo, err := index.BootstrapRepo(ctx, cfg.RepoRoot, true)
@@ -211,7 +260,64 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, err
 	}
 
-	pubHandler := buildPublicMux(cfg, indexDB, stateDB, blobStore, coord)
+	cookieKey, err := auth.LoadOrGenerateCookieKey(cfg.CookieKeyPath)
+	if err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
+	sealer, err := auth.NewAEADSealer(cookieKey)
+	if err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
+	oidcHandler, err := auth.NewOIDCHandler(auth.OIDCConfig{
+		PublicBaseURL:  cfg.PublicBaseURL,
+		AllowedOrigins: cfg.AllowedOrigins,
+		IssuerURL:      cfg.OIDCIssuerURL,
+		ClientID:       cfg.OIDCClientID,
+		ClientSecret:   cfg.OIDCClientSecret,
+		AllowedSub:     cfg.OIDCAllowedSub,
+		AllowedEmail:   cfg.OIDCAllowedEmail,
+		Store:          &stateOIDCStoreAdapter{db: stateDB},
+		Sealer:         sealer,
+		HTTPClient:     cfg.OIDCHTTPClient,
+		Now:            cfg.Now,
+	})
+	if err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
+
+	oauthServer, err := oauth.NewServer(ctx, oauth.Config{
+		PublicBaseURL:         cfg.PublicBaseURL,
+		AllowedOrigins:        cfg.AllowedOrigins,
+		SigningKeyPath:        cfg.OAuthSigningKeyPath,
+		Sealer:                sealer,
+		StateDB:               stateDB,
+		SessionAuth:           oidcHandler,
+		CIMDAllowPatterns:     cfg.CIMDAllowPatterns,
+		CIMDHTTPClient:        cfg.CIMDHTTPClient,
+		DCRMode:               cfg.DCRMode,
+		DCRAllowRedirectHosts: cfg.DCRAllowRedirectHosts,
+		Now:                   cfg.Now,
+	})
+	if err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
+
+	_, _ = stateDB.PurgeExpiredAuthState(ctx, cfg.Now())
+
+	preAuthLimiter := auth.NewPreAuthRateLimiter(auth.RateLimitConfig{
+		TrustedProxies: trustedProxies,
+		Now:            cfg.Now,
+	})
+
+	pubHandler := buildPublicMux(cfg, indexDB, stateDB, blobStore, coord, oidcHandler, oauthServer, preAuthLimiter)
 	wrkHandler := buildWorkerMux(cfg, prefixes, indexDB, stateDB, coord)
 
 	return &Instance{
@@ -220,6 +326,8 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		StateDB:       stateDB,
 		BlobStore:     blobStore,
 		Coordinator:   coord,
+		OIDC:          oidcHandler,
+		OAuth:         oauthServer,
 		CertLoader:    certLoader,
 		PublicHandler: pubHandler,
 		WorkerHandler: wrkHandler,
@@ -304,6 +412,9 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 	ghTicker := time.NewTicker(inst.Config.GitHubPollInterval)
 	defer ghTicker.Stop()
 
+	gcTicker := time.NewTicker(inst.Config.AuthGCInterval)
+	defer gcTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -321,15 +432,33 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 		case <-ticker.C:
 			_, _ = inst.Coordinator.ReapExpiredLeases(ctx, inst.Coordinator.nowUTC())
 			_, _ = inst.Coordinator.RetryCommitReadyJobs(ctx)
+			if inst.OAuth != nil {
+				_ = inst.OAuth.SyncRevocations(ctx)
+			}
 		case <-ghTicker.C:
 			if inst.Coordinator.GitHub != nil || inst.Coordinator.HasRemote {
 				_, _ = inst.Coordinator.SyncGitHubPRs(ctx)
+			}
+		case <-gcTicker.C:
+			now := inst.Coordinator.nowUTC()
+			_, _ = inst.StateDB.PurgeExpiredAuthState(ctx, now)
+			if inst.OAuth != nil {
+				inst.OAuth.Revocations.PruneExpiredJTIs(now)
 			}
 		}
 	}
 }
 
-func buildPublicMux(cfg Config, indexDB *index.DB, stateDB *state.DB, blobStore *blobs.Store, coord *Coordinator) http.Handler {
+func buildPublicMux(
+	cfg Config,
+	indexDB *index.DB,
+	stateDB *state.DB,
+	blobStore *blobs.Store,
+	coord *Coordinator,
+	oidcHandler *auth.OIDCHandler,
+	oauthServer *oauth.Server,
+	preAuthLimiter *auth.PreAuthRateLimiter,
+) http.Handler {
 	mux := http.NewServeMux()
 	base := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	metaURL := ""
@@ -337,20 +466,38 @@ func buildPublicMux(cfg Config, indexDB *index.DB, stateDB *state.DB, blobStore 
 		metaURL = base + "/.well-known/oauth-protected-resource"
 	}
 
+	bearerVerifier := auth.NewMultiVerifier(stateDB, oauthServer)
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
 	mux.Handle("/.well-known/oauth-protected-resource", public.ProtectedResourceMetadataHandler(cfg.PublicBaseURL))
+	mux.HandleFunc("/.well-known/oauth-authorization-server", oauthServer.HandleMetadata)
+	mux.HandleFunc("/.well-known/jwks.json", oauthServer.HandleJWKS)
+
+	mux.Handle("/oauth/authorize", preAuthLimiter.Wrap(http.HandlerFunc(oauthServer.HandleAuthorize)))
+	mux.Handle("/oauth/consent", preAuthLimiter.Wrap(http.HandlerFunc(oauthServer.HandleConsent)))
+	mux.Handle("/oauth/token", preAuthLimiter.Wrap(http.HandlerFunc(oauthServer.HandleToken)))
+	mux.Handle("/oauth/register", preAuthLimiter.Wrap(http.HandlerFunc(oauthServer.HandleRegister)))
+
+	mux.Handle("GET /auth/oidc/login", preAuthLimiter.Wrap(http.HandlerFunc(oidcHandler.HandleLogin)))
+	mux.Handle("GET /auth/oidc/callback", preAuthLimiter.Wrap(http.HandlerFunc(oidcHandler.HandleCallback)))
+	mux.Handle("POST /auth/logout", preAuthLimiter.Wrap(http.HandlerFunc(oidcHandler.HandleLogout)))
 
 	blobHandler := auth.OriginGuard(cfg.AllowedOrigins,
-		auth.BearerHTTPGuard(stateDB, metaURL, auth.ScopeIngest, blobs.NewUploadHandler(blobStore)))
+		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeIngest, blobs.NewUploadHandler(blobStore)))
 	mux.Handle("/api/v1/blobs", blobHandler)
 
 	adminReviewHandler := auth.OriginGuard(cfg.AllowedOrigins,
-		auth.BearerHTTPGuard(stateDB, metaURL, auth.ScopeAdmin, coord.NewAdminReviewHandler()))
+		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, coord.NewAdminReviewHandler()))
 	mux.Handle("/api/v1/reviews", adminReviewHandler)
 	mux.Handle("/api/v1/reviews/", adminReviewHandler)
+
+	adminOAuthClientsHandler := auth.OriginGuard(cfg.AllowedOrigins,
+		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, oauthServer.NewAdminClientsHandler()))
+	mux.Handle("/api/v1/oauth/clients", adminOAuthClientsHandler)
+	mux.Handle("/api/v1/oauth/clients/", adminOAuthClientsHandler)
 
 	mcpHandler := public.NewHandler(public.Config{
 		RepoRoot:       cfg.RepoRoot,
@@ -358,10 +505,25 @@ func buildPublicMux(cfg Config, indexDB *index.DB, stateDB *state.DB, blobStore 
 		AllowedOrigins: cfg.AllowedOrigins,
 		IndexDB:        indexDB,
 		StateDB:        stateDB,
-		Verifier:       stateDB,
+		Verifier:       bearerVerifier,
 		Coordinator:    coord,
 	})
 	mux.Handle("/mcp", mcpHandler)
+
+	webHandler := web.NewHandler(web.Config{
+		RepoRoot:       cfg.RepoRoot,
+		PublicBaseURL:  cfg.PublicBaseURL,
+		AllowedOrigins: cfg.AllowedOrigins,
+		IndexDB:        indexDB,
+		StateDB:        stateDB,
+		BlobStore:      blobStore,
+		OAuthServer:    oauthServer,
+		Reviews:        &webReviewAdapter{coord: coord},
+		Sessions:       oidcHandler,
+	})
+	oauthServer.SetRenderConsent(webHandler.RenderConsent)
+	mux.Handle("GET /login", preAuthLimiter.Wrap(webHandler))
+	mux.Handle("/", webHandler)
 	return mux
 }
 

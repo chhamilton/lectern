@@ -8,13 +8,50 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
+	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 )
 
+// NewMultiVerifier dispatches lectern_pat_* tokens to patVerifier and OAuth 2.1 JWT access tokens to jwtVerifier.
+func NewMultiVerifier(patVerifier, jwtVerifier Verifier) Verifier {
+	return &multiVerifier{pat: patVerifier, jwt: jwtVerifier}
+}
+
+type multiVerifier struct {
+	pat Verifier
+	jwt Verifier
+}
+
+func (m *multiVerifier) VerifyBearer(ctx context.Context, rawToken string) (*Principal, time.Time, error) {
+	if strings.HasPrefix(rawToken, "lectern_pat_") {
+		if m.pat == nil {
+			return nil, time.Time{}, ErrUnauthorized
+		}
+		return m.pat.VerifyBearer(ctx, rawToken)
+	}
+	if m.jwt == nil {
+		return nil, time.Time{}, ErrUnauthorized
+	}
+	return m.jwt.VerifyBearer(ctx, rawToken)
+}
+
 const extraPrincipalKey = "principal"
 const extraJobSessionKey = "job_session"
+
+// CanonicalOrigin extracts lowercase scheme://host from a URL or origin string.
+func CanonicalOrigin(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return ""
+	}
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
+		return strings.ToLower(u.Scheme + "://" + u.Host)
+	}
+	return strings.ToLower(s)
+}
 
 // OriginGuard validates HTTP Origin headers on Streamable HTTP MCP and API routes.
 // Empty Origin headers (non-browser CLI and server-to-server MCP clients) are permitted;
@@ -22,15 +59,14 @@ const extraJobSessionKey = "job_session"
 func OriginGuard(allowedOrigins []string, next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
-		norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(o)), "/")
-		if norm != "" {
+		if norm := CanonicalOrigin(o); norm != "" {
 			allowed[norm] = struct{}{}
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
-			norm := strings.TrimRight(strings.ToLower(origin), "/")
+			norm := CanonicalOrigin(origin)
 			if _, ok := allowed[norm]; !ok {
 				writeJSONError(w, http.StatusForbidden, "origin not allowed")
 				return
@@ -60,7 +96,7 @@ func ParseAllowlistPrefixes(raw []string) ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
 			}
-			out = append(out, pfx.Masked())
+			out = append(out, NormalizePrefix(pfx))
 		} else {
 			addr, err := netip.ParseAddr(s)
 			if err != nil {
@@ -85,17 +121,7 @@ func remoteAddrAllowed(remoteAddr string, prefixes []netip.Prefix) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
-	for _, p := range prefixes {
-		if p.Addr().Unmap().Is4() && addr.Is4() {
-			if netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Contains(addr) {
-				return true
-			}
-		} else if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return addrInPrefixes(addr, prefixes)
 }
 
 // WorkerControlGuard authenticates /internal/jobs/* requests via source IP allowlist

@@ -1,0 +1,554 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/index"
+	"github.com/chhamilton/lectern/internal/markdown"
+	"github.com/chhamilton/lectern/internal/oauth"
+	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/workerapi"
+)
+
+type stubWebSession struct {
+	configured bool
+	sess       *auth.SessionView
+}
+
+func (s *stubWebSession) Configured() bool { return s.configured }
+func (s *stubWebSession) AuthenticateRequest(_ *http.Request) (*auth.SessionView, *auth.Principal) {
+	if s.sess == nil {
+		return nil, nil
+	}
+	return s.sess, &auth.Principal{
+		ActorID:    "oidc:" + s.sess.Email,
+		Provider:   "oidc-owner",
+		AuthMethod: "session",
+		TrustLevel: auth.TrustOwnerTrusted,
+		Scopes:     auth.ValidScopes,
+		GrantID:    "session:" + s.sess.Subject,
+	}
+}
+
+type stubReviews struct {
+	items    []ReviewItem
+	detail   *ReviewDetail
+	approved []string
+	rejected []string
+}
+
+func (sr *stubReviews) ListReviews(_ context.Context) ([]ReviewItem, error) {
+	return sr.items, nil
+}
+
+func (sr *stubReviews) GetReviewDiff(_ context.Context, jobID string) (*ReviewDetail, error) {
+	if sr.detail != nil && sr.detail.ChangeID == jobID {
+		return sr.detail, nil
+	}
+	return nil, state.ErrNotFound
+}
+
+func (sr *stubReviews) ApproveReview(_ context.Context, jobID, _ string) error {
+	if sr.detail == nil || sr.detail.ChangeID != jobID {
+		return state.ErrNotFound
+	}
+	sr.approved = append(sr.approved, jobID)
+	return nil
+}
+
+func (sr *stubReviews) RejectReview(_ context.Context, jobID, _, _ string) error {
+	if sr.detail == nil || sr.detail.ChangeID != jobID {
+		return state.ErrNotFound
+	}
+	sr.rejected = append(sr.rejected, jobID)
+	return nil
+}
+
+func TestMarkdownRendererXSSBluemondayExternalImageStripAndRelativeLinkRewrite(t *testing.T) {
+	r := NewMarkdownRenderer()
+	src := strings.Join([]string{
+		"# Storage Engine",
+		"",
+		`<script>alert("xss")</script>`,
+		"",
+		`<img src="x" onerror="alert(1)">`,
+		"",
+		`<svg onload="alert(2)"></svg>`,
+		"",
+		`[BadJS](javascript:alert(3)) and [BadData](data:text/html,<script>alert(4)</script>)`,
+		"",
+		`![ExternalBeacon](https://attacker.example/leak.png)`,
+		"",
+		`![ProtoRelBeacon](//attacker.example/leak2.png)`,
+		"",
+		`![TraversalImg](../../../etc/passwd)`,
+		"",
+		`![UnroutedDiagram](../../blobs/arch.png)`,
+		"",
+		`![LocalDiagram](../../blobs/sha256/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789)`,
+		"",
+		`See [PostgreSQL](../entities/postgres.md#mvcc), [Anchor](#top), and [Docs](https://www.postgresql.org/docs/).`,
+		"",
+		"| Col A | Col B |",
+		"| :--- | :--- |",
+		"| 1 | 2 |",
+	}, "\n")
+
+	htmlOut := string(r.Render("wiki/concepts/storage.md", []byte(src)))
+
+	for _, forbidden := range []string{
+		"<script",
+		"onerror",
+		"onload",
+		"<svg",
+		"javascript:",
+		"data:text/html",
+		"attacker.example",
+		"/etc/passwd",
+	} {
+		if strings.Contains(strings.ToLower(htmlOut), forbidden) {
+			t.Fatalf("XSS or external image bypass %q survived sanitization:\n%s", forbidden, htmlOut)
+		}
+	}
+	if strings.Contains(htmlOut, `/blobs/arch.png`) {
+		t.Fatalf("expected non-content-addressed /blobs/arch.png stripped, got:\n%s", htmlOut)
+	}
+	if !strings.Contains(htmlOut, `src="/blobs/sha256/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"`) {
+		t.Fatalf("expected content-addressed blob image rewritten, got:\n%s", htmlOut)
+	}
+	if !strings.Contains(htmlOut, `href="/wiki/entities/postgres.md#mvcc"`) {
+		t.Fatalf("expected relative internal link rewritten to /wiki/entities/postgres.md#mvcc, got:\n%s", htmlOut)
+	}
+	if !strings.Contains(htmlOut, "https://www.postgresql.org/docs/") || !strings.Contains(htmlOut, "<table>") {
+		t.Fatalf("expected external link and GFM table preserved:\n%s", htmlOut)
+	}
+}
+
+func TestWebUIHandlersCSPAuthCSRFWikiSearchReviewsTokensAndOAuthClients(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if _, err := index.BootstrapRepo(ctx, repoDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a raw source and two linked wiki pages, then index.
+	rawRel := "raw/2026/12/pg-notes--a1b2c3d4.md"
+	rawHdr, _ := markdown.CanonicalizeRawFrontmatter(&markdown.RawFrontmatter{
+		IngestedAt: "2026-12-31T00:00:00Z", SubmittedBy: "pat:owner", Title: "PG Notes", TrustLevel: auth.TrustOwnerTrusted,
+	})
+	_ = markdown.WriteFileAtomic(filepath.Join(repoDir, filepath.FromSlash(rawRel)), append(rawHdr, []byte("Raw source body.\n")...))
+
+	mvccHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+		Aliases: []string{"mvcc"}, Created: "2026-12-31", Sources: []string{"../../" + rawRel},
+		Status: "active", Summary: "MVCC concurrency overview.", Tags: []string{"db"}, Title: "MVCC", Type: "concept", Updated: "2026-12-31",
+	})
+	_ = markdown.WriteFileAtomic(filepath.Join(repoDir, "wiki/concepts/mvcc.md"),
+		append(mvccHdr, []byte("# MVCC\n\nSnapshot isolation in [Postgres](../entities/postgres.md).\n")...))
+
+	pgHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+		Aliases: []string{"postgres"}, Created: "2026-12-31", Sources: []string{"../../" + rawRel},
+		Status: "active", Summary: "PostgreSQL database.", Tags: []string{"db"}, Title: "Postgres", Type: "entity", Updated: "2026-12-31",
+	})
+	_ = markdown.WriteFileAtomic(filepath.Join(repoDir, "wiki/entities/postgres.md"),
+		append(pgHdr, []byte("# Postgres\n\nImplements [MVCC](../concepts/mvcc.md).\n")...))
+
+	_, _ = index.GenerateIndices(repoDir)
+
+	idxDB, err := index.Open(ctx, filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idxDB.Close()
+	if err := idxDB.RebuildFull(ctx, repoDir, "sha-init"); err != nil {
+		t.Fatal(err)
+	}
+
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+	_, _, _ = stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat:owner",
+		AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted, Summary: "Pending MVCC note",
+		PayloadJSON: `{}`, TargetPaths: []string{"wiki/concepts/mvcc.md"},
+	})
+
+	oauthAS, err := oauth.NewServer(ctx, oauth.Config{
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessStub := &stubWebSession{configured: true}
+	revStub := &stubReviews{
+		items: []ReviewItem{{
+			ChangeID: "rev-job-1", Status: state.StatusAwaitingHuman, EffectiveTrust: auth.TrustExternalUntrusted,
+			Summary: "Review MVCC", PRBranch: "review/rev-job-1", PRNumber: 12, PRURL: "https://github.com/acme/wiki/pull/12",
+		}},
+		detail: &ReviewDetail{
+			ReviewItem: ReviewItem{
+				ChangeID: "rev-job-1", Status: state.StatusAwaitingHuman, EffectiveTrust: auth.TrustExternalUntrusted,
+				SubmittedBy: "pat:ext", Provider: "pat:ext", Summary: "Review MVCC", PRBranch: "review/rev-job-1",
+				PRURL: "https://github.com/acme/wiki/pull/12", ReviewNotes: "Escalated",
+			},
+			BaseCommit: "sha0", ReviewCommit: "sha1", ReviewerSummary: "Check citations",
+			ReviewerFindings: []workerapi.ReviewerFinding{{Severity: "warn", Path: "wiki/concepts/mvcc.md", Issue: "Verify ref"}},
+			UnifiedDiff:      "+added line\n",
+		},
+	}
+
+	webH := NewHandler(Config{
+		RepoRoot:      repoDir,
+		PublicBaseURL: "https://wiki.example.com",
+		IndexDB:       idxDB,
+		StateDB:       stDB,
+		OAuthServer:   oauthAS,
+		Reviews:       revStub,
+		Sessions:      sessStub,
+	})
+
+	// 1. Static assets & unauthenticated redirect + CSP verification.
+	for _, asset := range []string{"/static/app.css", "/static/app.js", "/login"} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com"+asset, nil)
+		webH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Security-Policy") != StrictCSPHeader {
+			t.Fatalf("GET %s = %d csp=%q", asset, rec.Code, rec.Header().Get("Content-Security-Policy"))
+		}
+	}
+	unauthRoot := httptest.NewRecorder()
+	reqRoot, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/", nil)
+	webH.ServeHTTP(unauthRoot, reqRoot)
+	if unauthRoot.Code != http.StatusFound || unauthRoot.Header().Get("Location") != "/login" {
+		t.Fatalf("expected unauthenticated GET / -> 302 /login, got %d %s", unauthRoot.Code, unauthRoot.Header().Get("Location"))
+	}
+
+	// 2. Sign in as owner and verify GET routes: /, /login (redirects to /), /wiki/..., /raw/..., /schema/..., /search, /reviews, /admin/jobs.
+	sessStub.sess = &auth.SessionView{
+		Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-web-tok", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	loginWhenAuthed := httptest.NewRecorder()
+	reqLogin, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/login", nil)
+	webH.ServeHTTP(loginWhenAuthed, reqLogin)
+	if loginWhenAuthed.Code != http.StatusFound || loginWhenAuthed.Header().Get("Location") != "/" {
+		t.Fatalf("expected authenticated /login -> 302 /, got %d", loginWhenAuthed.Code)
+	}
+
+	for _, tc := range []struct {
+		path       string
+		wantSubstr string
+	}{
+		{"/", "owner@example.com"},
+		{"/wiki/concepts/mvcc.md", "Pending MVCC note"},
+		{"/" + rawRel, "Raw source body."},
+		{"/schema/SCHEMA.md", "Schema"},
+		{"/search?q=mvcc", "MVCC concurrency overview."},
+		{"/reviews", "rev-job-1"},
+		{"/reviews/rev-job-1", "added line"},
+		{"/admin/jobs", "Pending MVCC note"},
+		{"/admin/tokens", "Mint Personal Access Token"},
+		{"/admin/clients", "Register Static OAuth 2.1 Client"},
+	} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com"+tc.path, nil)
+		webH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.wantSubstr) {
+			t.Fatalf("GET %s = %d (want %q), body:\n%s", tc.path, rec.Code, tc.wantSubstr, rec.Body.String())
+		}
+		if rec.Header().Get("Content-Security-Policy") != StrictCSPHeader {
+			t.Fatalf("missing StrictCSPHeader on %s", tc.path)
+		}
+	}
+
+	// Non-existent / non-.md wiki path returns 404.
+	for _, badPath := range []string{"/wiki/concepts/missing.md", "/wiki/concepts/file.txt", "/reviews/missing-id"} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com"+badPath, nil)
+		webH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", badPath, rec.Code)
+		}
+	}
+
+	// 3. CSRF & cross-site POST enforcement, then valid POSTs for PAT create/revoke, OAuth client create/revoke, and Review approve/reject!
+	doPost := func(target string, form url.Values, csrf, secFetch string) *httptest.ResponseRecorder {
+		if csrf != "" {
+			form.Set("csrf_token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com"+target, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "https://wiki.example.com")
+		if secFetch != "" {
+			req.Header.Set("Sec-Fetch-Site", secFetch)
+		}
+		webH.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if r := doPost("/admin/tokens", url.Values{"label": {"bad-csrf"}}, "wrong-csrf", ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on wrong CSRF, got %d", r.Code)
+	}
+	if r := doPost("/admin/tokens", url.Values{"label": {"cross"}}, "csrf-web-tok", "cross-site"); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site Sec-Fetch-Site, got %d", r.Code)
+	}
+
+	// Mint PAT via Web UI -> displays lectern_pat_* once -> revoke PAT via Web UI!
+	patCreateRec := doPost("/admin/tokens", url.Values{
+		"label":       {"webui-pat"},
+		"scopes":      {"wiki:read,wiki:propose"},
+		"trust_level": {auth.TrustExternalUntrusted},
+	}, "csrf-web-tok", "same-origin")
+	if patCreateRec.Code != http.StatusOK || !strings.Contains(patCreateRec.Body.String(), "lectern_pat_") {
+		t.Fatalf("POST /admin/tokens = %d %s", patCreateRec.Code, patCreateRec.Body.String())
+	}
+	pats, _ := stDB.ListPATs(ctx)
+	if len(pats) != 1 {
+		t.Fatalf("expected 1 PAT in state.db, got %d", len(pats))
+	}
+	patRevRec := doPost("/admin/tokens/"+pats[0].ID+"/revoke", url.Values{}, "csrf-web-tok", "same-origin")
+	if patRevRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/tokens/{id}/revoke = %d", patRevRec.Code)
+	}
+
+	// Register confidential static OAuth client via Web UI -> displays lectern_cs_* secret -> revoke client via Web UI!
+	clCreateRec := doPost("/admin/clients", url.Values{
+		"client_id":     {"webui-connector"},
+		"client_name":   {"WebUI Connector"},
+		"redirect_uris": {"https://connector.example.com/cb"},
+		"scopes":        {"wiki:read,wiki:propose,offline_access"},
+		"confidential":  {"true"},
+	}, "csrf-web-tok", "same-origin")
+	if clCreateRec.Code != http.StatusOK || !strings.Contains(clCreateRec.Body.String(), "lectern_cs_") {
+		t.Fatalf("POST /admin/clients = %d %s", clCreateRec.Code, clCreateRec.Body.String())
+	}
+	clRevRec := doPost("/admin/clients/revoke", url.Values{"client_id": {"webui-connector"}}, "csrf-web-tok", "same-origin")
+	if clRevRec.Code != http.StatusSeeOther || !oauthAS.Revocations.IsRevoked(time.Now(), "", "", "webui-connector") {
+		t.Fatalf("expected webui-connector immediately revoked in OAuth RevocationCache: code=%d", clRevRec.Code)
+	}
+
+	// Approve & Reject Tier C review via Web UI.
+	appRec := doPost("/reviews/rev-job-1/approve", url.Values{}, "csrf-web-tok", "same-origin")
+	if appRec.Code != http.StatusSeeOther || len(revStub.approved) != 1 {
+		t.Fatalf("POST /reviews/rev-job-1/approve = %d approved=%v", appRec.Code, revStub.approved)
+	}
+	rejRec := doPost("/reviews/rev-job-1/reject", url.Values{"reason": {"outdated"}}, "csrf-web-tok", "same-origin")
+	if rejRec.Code != http.StatusSeeOther || len(revStub.rejected) != 1 {
+		t.Fatalf("POST /reviews/rev-job-1/reject = %d rejected=%v", rejRec.Code, revStub.rejected)
+	}
+
+	// Error & validation branches on POST mutations (bad PAT label, bad client redirect_uri, unknown review approve/reject, unauthenticated POST).
+	if r := doPost("/admin/tokens", url.Values{"label": {""}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty PAT label, got %d", r.Code)
+	}
+	if r := doPost("/admin/clients", url.Values{"client_id": {"x"}, "redirect_uris": {"http://bad.example/cb"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid OAuth redirect_uri, got %d", r.Code)
+	}
+	if r := doPost("/reviews/missing/approve", url.Values{}, "csrf-web-tok", "same-origin"); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on missing review approve, got %d", r.Code)
+	}
+	if r := doPost("/reviews/missing/reject", url.Values{}, "csrf-web-tok", "same-origin"); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on missing review reject, got %d", r.Code)
+	}
+	sessStub.sess = nil
+	if r := doPost("/admin/tokens", url.Values{"label": {"x"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated POST, got %d", r.Code)
+	}
+
+	// Nil-dependency handler guard branches.
+	bareH := NewHandler(Config{RepoRoot: t.TempDir(), PublicBaseURL: "https://wiki.example.com"})
+	bareRec := httptest.NewRecorder()
+	bareReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/", nil)
+	bareH.ServeHTTP(bareRec, bareReq)
+	if bareRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from bare handler GET /, got %d", bareRec.Code)
+	}
+	barePostRec := httptest.NewRecorder()
+	barePostReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/tokens", nil)
+	barePostReq.Header.Set("Origin", "https://wiki.example.com")
+	bareH.ServeHTTP(barePostRec, barePostReq)
+	if barePostRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 from bare handler POST, got %d", barePostRec.Code)
+	}
+	_ = os.RemoveAll(repoDir)
+}
+
+func TestM4WebAuditRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. M4-P1-6: Strip ?query before path.Clean in resolveRepoHref, strip unrouted /blobs/arch.png,
+	//    and allow content-addressed /blobs/sha256/<64-hex> image embeds.
+	r := NewMarkdownRenderer()
+	const pngSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	md := strings.Join([]string{
+		`[QueryLink](../entities/postgres.md?q=/../../raw/2026/12/secret.md#sec)`,
+		"",
+		`![Unrouted](../../blobs/arch.png)`,
+		"",
+		`![ContentAddressed](../../blobs/sha256/` + pngSHA + `)`,
+	}, "\n")
+	out := string(r.Render("wiki/concepts/storage.md", []byte(md)))
+	if !strings.Contains(out, `href="/wiki/entities/postgres.md#sec"`) {
+		t.Fatalf("M4-P1-6: expected ?query traversal stripped before path.Clean, got:\n%s", out)
+	}
+	if strings.Contains(out, `/blobs/arch.png`) {
+		t.Fatalf("M4-P1-6: expected unrouted /blobs/arch.png stripped, got:\n%s", out)
+	}
+	if !strings.Contains(out, `src="/blobs/sha256/`+pngSHA+`"`) {
+		t.Fatalf("M4-P1-6: expected content-addressed blob image rewritten, got:\n%s", out)
+	}
+
+	// 2. Authenticated GET /blobs/sha256/{hash}, client trust_level + static re-add, PAT ttl, and /admin/jobs/{id} events view!
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+
+	blobStore, err := blobs.NewStore(blobs.Opts{
+		Root:         t.TempDir(),
+		AllowedMIMEs: []string{"image/png", "application/pdf"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Minimal valid 1x1 PNG header + data so http.DetectContentType returns image/png.
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	pngRes, err := blobStore.PutStream(ctx, strings.NewReader(string(pngBytes)), "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfRes, err := blobStore.PutStream(ctx, strings.NewReader("%PDF-1.7 test"), "application/pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessStub := &stubWebSession{
+		configured: true,
+		sess:       &auth.SessionView{Subject: "owner-1", Email: "owner@example.com", CSRFToken: "csrf-reg"},
+	}
+	oauthAS, err := oauth.NewServer(ctx, oauth.Config{
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		BlobStore:     blobStore,
+		OAuthServer:   oauthAS,
+		Sessions:      sessStub,
+	})
+
+	// PNG blob serves 200 with sandbox CSP; PDF blob returns 415 on inline image route; missing blob returns 404.
+	pngRec := httptest.NewRecorder()
+	pngReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/"+pngRes.BlobSHA256, nil)
+	h.ServeHTTP(pngRec, pngReq)
+	if pngRec.Code != http.StatusOK || pngRec.Header().Get("Content-Type") != "image/png" || !strings.Contains(pngRec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("GET /blobs/sha256/<png> = %d ct=%q csp=%q", pngRec.Code, pngRec.Header().Get("Content-Type"), pngRec.Header().Get("Content-Security-Policy"))
+	}
+	pdfRec := httptest.NewRecorder()
+	pdfReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/"+pdfRes.BlobSHA256, nil)
+	h.ServeHTTP(pdfRec, pdfReq)
+	if pdfRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for non-image PDF blob on /blobs/sha256/, got %d", pdfRec.Code)
+	}
+	missBlobRec := httptest.NewRecorder()
+	missBlobReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/badhash", nil)
+	h.ServeHTTP(missBlobRec, missBlobReq)
+	if missBlobRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for invalid blob hash, got %d", missBlobRec.Code)
+	}
+
+	// PAT creation with optional TTL + invalid TTL check.
+	postWeb := func(target string, form url.Values) *httptest.ResponseRecorder {
+		form.Set("csrf_token", "csrf-reg")
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com"+target, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "https://wiki.example.com")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rBadTTL := postWeb("/admin/tokens", url.Values{"label": {"ttl-bad"}, "scopes": {"wiki:read"}, "trust_level": {"external_untrusted"}, "ttl": {"not-a-dur"}}); rBadTTL.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid PAT ttl, got %d", rBadTTL.Code)
+	}
+	if rGoodTTL := postWeb("/admin/tokens", url.Values{"label": {"ttl-ok"}, "scopes": {"wiki:read"}, "trust_level": {"owner_trusted"}, "ttl": {"720h"}}); rGoodTTL.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PAT with ttl=720h, got %d %s", rGoodTTL.Code, rGoodTTL.Body.String())
+	}
+
+	// Static client create -> revoke -> re-add (M4-P1-1 clears RevocationCache) -> trust update (M4-P1-6).
+	if rC1 := postWeb("/admin/clients", url.Values{"client_id": {"readd-ui"}, "client_name": {"UI C1"}, "redirect_uris": {"https://c.example/cb"}, "scopes": {"wiki:read"}, "trust_level": {"external_untrusted"}}); rC1.Code != http.StatusOK {
+		t.Fatalf("POST /admin/clients = %d", rC1.Code)
+	}
+	if rRev := postWeb("/admin/clients/revoke", url.Values{"client_id": {"readd-ui"}}); rRev.Code != http.StatusSeeOther || !oauthAS.Revocations.IsRevoked(time.Now(), "", "", "readd-ui") {
+		t.Fatalf("expected readd-ui revoked in RevocationCache")
+	}
+	if rReAdd := postWeb("/admin/clients", url.Values{"client_id": {"readd-ui"}, "client_name": {"UI C1 Re"}, "redirect_uris": {"https://c.example/cb"}, "scopes": {"wiki:read"}, "trust_level": {"external_untrusted"}}); rReAdd.Code != http.StatusOK || oauthAS.Revocations.IsRevoked(time.Now(), "", "", "readd-ui") {
+		t.Fatalf("M4-P1-1: expected re-adding static client via Web UI to unrevoke RevocationCache, code=%d", rReAdd.Code)
+	}
+	if rTrust := postWeb("/admin/clients/trust", url.Values{"client_id": {"readd-ui"}, "trust_level": {"owner_trusted"}}); rTrust.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/clients/trust = %d %s", rTrust.Code, rTrust.Body.String())
+	}
+	clAfter, err := stDB.GetOAuthClient(ctx, "readd-ui")
+	if err != nil || clAfter.TrustLevel != auth.TrustOwnerTrusted {
+		t.Fatalf("expected trust elevated to owner_trusted, got %+v (%v)", clAfter, err)
+	}
+
+	// RenderConsent renders unified Web UI consent view with strict CSP and AEAD consent_token.
+	consentRec := httptest.NewRecorder()
+	h.RenderConsent(consentRec, nil, oauth.ConsentData{
+		ClientID:     "readd-ui",
+		ClientName:   "UI C1 Re",
+		TrustLevel:   "owner_trusted",
+		CSRFToken:    "csrf-reg",
+		ConsentToken: "sealed-tok-123",
+	})
+	if consentRec.Code != http.StatusOK || consentRec.Header().Get("Content-Security-Policy") != StrictCSPHeader || !strings.Contains(consentRec.Body.String(), "sealed-tok-123") {
+		t.Fatalf("RenderConsent = %d csp=%q body=%s", consentRec.Code, consentRec.Header().Get("Content-Security-Policy"), consentRec.Body.String())
+	}
+
+	// Enqueue job + check /admin/jobs/{id} renders job_events log (and missing job returns 404).
+	jobRec, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType:     state.JobTypeProposeKnowledge,
+		SubmittedBy: "owner",
+		Provider:    "cli",
+		AuthMethod:  "pat",
+		TrustLevel:  auth.TrustOwnerTrusted,
+		Summary:     "Event log detail test",
+		PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobDetailRec := httptest.NewRecorder()
+	jobDetailReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs/"+jobRec.ID, nil)
+	h.ServeHTTP(jobDetailRec, jobDetailReq)
+	if jobDetailRec.Code != http.StatusOK || !strings.Contains(jobDetailRec.Body.String(), "enqueued") {
+		t.Fatalf("M4-P1-6: expected /admin/jobs/{id} detail page with job_events, got %d:\n%s", jobDetailRec.Code, jobDetailRec.Body.String())
+	}
+	missJobRec := httptest.NewRecorder()
+	missJobReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs/missing-id", nil)
+	h.ServeHTTP(missJobRec, missJobReq)
+	if missJobRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing /admin/jobs/{id}, got %d", missJobRec.Code)
+	}
+}

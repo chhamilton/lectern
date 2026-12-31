@@ -44,6 +44,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdRename(rest, stdout)
 	case "token":
 		err = cmdToken(rest, stdout)
+	case "oauth-client":
+		err = cmdOAuthClient(rest, stdout)
 	case "ingest":
 		err = cmdIngest(rest, stdout)
 	case "serve":
@@ -89,8 +91,9 @@ Commands:
   serve     Start public MCP/blobs (:8080) and TLS worker control/MCP (:8081) servers
   worker    Run isolated worker loop polling :8081 and spawning sandboxed CLI harnesses
   ingest    Stream optional archival blob and submit Markdown/text source via MCP
-  token     Create, list, or revoke scoped personal access tokens (PATs)
-  review    List, diff, approve, or reject Tier C human-review changes
+  token         Create, list, or revoke scoped personal access tokens (PATs)
+  oauth-client  Add, list, or remove pre-registered OAuth 2.1 clients
+  review        List, diff, approve, or reject Tier C human-review changes
   init      Initialize a Lectern wiki repository layout and schema files
   validate  Run Tier 1 deterministic validation against a wiki repository
   reindex   Rebuild or incrementally update the SQLite FTS5/graph index

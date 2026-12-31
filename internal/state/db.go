@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at   TEXT NOT NULL,
     expires_at   TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS oidc_transactions (
     state_hash       TEXT PRIMARY KEY,
@@ -90,6 +91,7 @@ CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
     replaced_by    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_family ON oauth_refresh_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_expires ON oauth_refresh_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS oauth_revoked_jti (
     jti        TEXT PRIMARY KEY,
