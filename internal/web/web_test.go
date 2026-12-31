@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -41,10 +42,12 @@ func (s *stubWebSession) AuthenticateRequest(_ *http.Request) (*auth.SessionView
 }
 
 type stubReviews struct {
-	items    []ReviewItem
-	detail   *ReviewDetail
-	approved []string
-	rejected []string
+	items     []ReviewItem
+	detail    *ReviewDetail
+	approved  []string
+	rejected  []string
+	revised   []string
+	reviseErr error
 }
 
 func (sr *stubReviews) ListReviews(_ context.Context) ([]ReviewItem, error) {
@@ -71,6 +74,20 @@ func (sr *stubReviews) RejectReview(_ context.Context, jobID, _, _ string) error
 		return state.ErrNotFound
 	}
 	sr.rejected = append(sr.rejected, jobID)
+	return nil
+}
+
+func (sr *stubReviews) ReviseReview(_ context.Context, jobID, _, comment, path string, _ int) error {
+	if sr.reviseErr != nil {
+		return sr.reviseErr
+	}
+	if strings.TrimSpace(comment) == "" {
+		return ErrReviewInvalidInput
+	}
+	if sr.detail == nil || sr.detail.ChangeID != jobID {
+		return state.ErrNotFound
+	}
+	sr.revised = append(sr.revised, jobID+":"+path+":"+comment)
 	return nil
 }
 
@@ -340,7 +357,47 @@ func TestWebUIHandlersCSPAuthCSRFWikiSearchReviewsTokensAndOAuthClients(t *testi
 		t.Fatalf("expected webui-connector immediately revoked in OAuth RevocationCache: code=%d", clRevRec.Code)
 	}
 
-	// Approve & Reject Tier C review via Web UI.
+	// Approve, Reject & Revise Tier C review via Web UI.
+	revStub.detail.T1Diagnostics = []markdown.Diagnostic{{RuleID: "T1-LINKS", Path: "wiki/concepts/mvcc.md", Severity: markdown.SeverityWarn, Message: "unresolved red link"}}
+	revStub.detail.PRComments = []workerapi.PRCommentView{{Kind: "owner_review", ID: 1, Path: "wiki/concepts/mvcc.md", Line: 4, Body: "Tighten wording"}}
+	revDetailRec := httptest.NewRecorder()
+	revDetailReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/reviews/rev-job-1", nil)
+	webH.ServeHTTP(revDetailRec, revDetailReq)
+	detailHTML := revDetailRec.Body.String()
+	for _, want := range []string{"Tier 1 Diagnostics", "unresolved red link", "Revision Instructions", "Tighten wording", "Request Worker Revision", `action="/reviews/rev-job-1/revise"`} {
+		if revDetailRec.Code != http.StatusOK || !strings.Contains(detailHTML, want) {
+			t.Fatalf("GET /reviews/rev-job-1 missing %q (code=%d)", want, revDetailRec.Code)
+		}
+	}
+	if strings.Contains(detailHTML, "style=") {
+		t.Fatalf("review_detail template must not emit inline styles")
+	}
+	if r := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {"Please revise"}}, "bad-csrf", "same-origin"); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad CSRF for revise, got %d", r.Code)
+	}
+	if r := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {"ok"}, "line": {"-1"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative line for revise, got %d", r.Code)
+	}
+	if r := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {" "}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty comment for revise, got %d", r.Code)
+	}
+	if r := doPost("/reviews/missing/revise", url.Values{"comment": {"ok"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing review revise, got %d", r.Code)
+	}
+	revStub.reviseErr = ErrReviewConflict
+	if r := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {"ok"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on conflict review revise, got %d", r.Code)
+	}
+	revStub.reviseErr = errors.New("unexpected backend error")
+	if r := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {"ok"}}, "csrf-web-tok", "same-origin"); r.Code != http.StatusInternalServerError {
+		t.Fatalf("R10-P1-2: expected 500 on unexpected review revise error, got %d", r.Code)
+	}
+	revStub.reviseErr = nil
+	revPostRec := doPost("/reviews/rev-job-1/revise", url.Values{"comment": {"Please expand"}, "path": {"wiki/concepts/mvcc.md"}, "line": {"2"}}, "csrf-web-tok", "same-origin")
+	if revPostRec.Code != http.StatusSeeOther || revPostRec.Header().Get("Location") != "/admin/jobs/rev-job-1" || len(revStub.revised) != 1 {
+		t.Fatalf("POST /reviews/rev-job-1/revise = %d loc=%q revised=%v", revPostRec.Code, revPostRec.Header().Get("Location"), revStub.revised)
+	}
+
 	appRec := doPost("/reviews/rev-job-1/approve", url.Values{}, "csrf-web-tok", "same-origin")
 	if appRec.Code != http.StatusSeeOther || len(revStub.approved) != 1 {
 		t.Fatalf("POST /reviews/rev-job-1/approve = %d approved=%v", appRec.Code, revStub.approved)

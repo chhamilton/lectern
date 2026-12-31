@@ -6,9 +6,11 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,8 +48,15 @@ type ReviewDetail struct {
 	ReviewerSummary  string
 	ReviewerFindings []workerapi.ReviewerFinding
 	T1Diagnostics    []markdown.Diagnostic
+	PRComments       []workerapi.PRCommentView
 	UnifiedDiff      string
 }
+
+// ErrReviewInvalidInput indicates a bad review revision submission (mapped to HTTP 400).
+var ErrReviewInvalidInput = errors.New("invalid review input")
+
+// ErrReviewConflict indicates a review state conflict (mapped to HTTP 409).
+var ErrReviewConflict = errors.New("review state conflict")
 
 // ReviewBackend provides Tier C review operations to the Web UI.
 type ReviewBackend interface {
@@ -55,6 +64,7 @@ type ReviewBackend interface {
 	GetReviewDiff(ctx context.Context, jobID string) (*ReviewDetail, error)
 	ApproveReview(ctx context.Context, jobID, actor string) error
 	RejectReview(ctx context.Context, jobID, actor, reason string) error
+	ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error
 }
 
 // ConsolidationBackend provides incremental consolidation triggers, batch listing, and quarantine reset to the Web UI.
@@ -140,6 +150,7 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /reviews/{id}", h.requireOwnerGET(h.handleReviewDetail))
 	h.mux.HandleFunc("POST /reviews/{id}/approve", h.requireOwnerPOST(h.handleReviewApprove))
 	h.mux.HandleFunc("POST /reviews/{id}/reject", h.requireOwnerPOST(h.handleReviewReject))
+	h.mux.HandleFunc("POST /reviews/{id}/revise", h.requireOwnerPOST(h.handleReviewRevise))
 
 	h.mux.HandleFunc("GET /admin/jobs", h.requireOwnerGET(h.handleJobsList))
 	h.mux.HandleFunc("GET /admin/jobs/{id}", h.requireOwnerGET(h.handleJobDetail))
@@ -418,6 +429,38 @@ func (h *Handler) handleReviewReject(w http.ResponseWriter, r *http.Request, _ *
 		return
 	}
 	http.Redirect(w, r, "/reviews", http.StatusSeeOther)
+}
+
+func (h *Handler) handleReviewRevise(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, p *auth.Principal) {
+	if h.cfg.Reviews == nil {
+		http.NotFound(w, r)
+		return
+	}
+	line := 0
+	if rawLine := strings.TrimSpace(r.PostFormValue("line")); rawLine != "" {
+		parsed, err := strconv.Atoi(rawLine)
+		if err != nil || parsed < 0 {
+			http.Error(w, "line must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		line = parsed
+	}
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	err := h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, r.PostFormValue("comment"), r.PostFormValue("path"), line)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrReviewInvalidInput):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, state.ErrNotFound):
+			http.NotFound(w, r)
+		case errors.Is(err, ErrReviewConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	http.Redirect(w, r, "/admin/jobs/"+url.PathEscape(jobID), http.StatusSeeOther)
 }
 
 func (h *Handler) handleBlobImage(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, _ *auth.Principal) {

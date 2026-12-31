@@ -45,6 +45,13 @@ func (c *Coordinator) ProposePatch(ctx context.Context, p *auth.Principal, in pu
 	if len(in.UpdatedMarkdown) > c.MaxInlineSourceBytes {
 		return nil, fmt.Errorf("updated_markdown exceeds %d byte limit", c.MaxInlineSourceBytes)
 	}
+	preflight := []preflightField{{"reason", reason}}
+	if !pol.IsSecretIgnored(cleanPath) {
+		preflight = append(preflight, preflightField{"updated_markdown", in.UpdatedMarkdown})
+	}
+	if secDiags := checkPreflightSecrets("wiki_propose_patch", p.ActorID, p.Provider, p.AuthMethod, cleanPath, preflight...); len(secDiags) > 0 {
+		return nil, fmt.Errorf("T1-SECRET preflight failed: %s", formatTier1Errors(secDiags))
+	}
 
 	// Serialize concurrent in-flight requests sharing (ActorID, Provider, IdempotencyKey).
 	releaseSlot, err := c.acquireIdempotencySlot(ctx, p.ActorID, p.Provider, in.IdempotencyKey)

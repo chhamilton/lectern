@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -205,6 +206,27 @@ func (db *DB) RecordT1Retry(ctx context.Context, jobID, workerID, detailJSON str
 		return 0, err
 	}
 	return retries, nil
+}
+
+// MarkJobSecretQuarantined transitions a leased compile job flagged by Gate 4 T1-SECRET
+// scanning to targetStatus (StatusFailed or StatusRevisionNeeded) without committing any
+// tainted worktree changes to Git.
+func (db *DB) MarkJobSecretQuarantined(ctx context.Context, jobID, actor, targetStatus, lastErr string, detail map[string]any) error {
+	if targetStatus != StatusFailed && targetStatus != StatusRevisionNeeded {
+		return fmt.Errorf("invalid quarantine target status %q", targetStatus)
+	}
+	return db.execJobTransition(ctx, jobID, actor, "t1_secret_quarantined", detail, func(tx *sql.Tx, now string) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, t1_retries = 0,
+			    lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
+			WHERE id = ? AND status = 'leased'
+		`, targetStatus, lastErr, now, jobID)
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
+	})
 }
 
 // MarkJobCommitReady transitions a validated job to phase='commit_ready', status='commit_ready'.

@@ -74,6 +74,11 @@ var (
 	}
 )
 
+// IsValidSlug reports whether name matches the lowercase ASCII kebab-case .md filename rule.
+func IsValidSlug(name string) bool {
+	return validSlugRe.MatchString(name)
+}
+
 // DirToPageType returns the canonical frontmatter type for a standard wiki/<dir>/ subdirectory.
 func DirToPageType(dir string) (string, bool) {
 	t, ok := standardDirToType[dir]
@@ -121,7 +126,7 @@ func validateRepoInternal(repoRoot, blobsRoot string, policy *schema.Policy) ([]
 		if rerr != nil {
 			return nil, nil, rerr
 		}
-		diags = append(diags, validateRawFile(rel, data, blobsRoot)...)
+		diags = append(diags, validateRawFile(rel, data, blobsRoot, policy)...)
 	}
 
 	// Parse & validate wiki/ files.
@@ -136,6 +141,9 @@ func validateRepoInternal(repoRoot, blobsRoot string, policy *schema.Policy) ([]
 		data, rerr := os.ReadFile(wikiFiles[rel])
 		if rerr != nil {
 			return nil, nil, rerr
+		}
+		if !policy.IsSecretIgnored(rel) {
+			diags = append(diags, ScanSecrets(rel, data)...)
 		}
 		pg, perr := ParseWikiPage(rel, data)
 		if perr != nil {
@@ -494,8 +502,11 @@ func validateLinksAndSources(pg *ParsedPage, allExisting map[string]struct{}) []
 	return diags
 }
 
-func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
+func validateRawFile(rel string, data []byte, blobsRoot string, policy *schema.Policy) []Diagnostic {
 	var diags []Diagnostic
+	if !policy.IsSecretIgnored(rel) {
+		diags = append(diags, ScanSecrets(rel, data)...)
+	}
 	if !validRawPathRe.MatchString(rel) {
 		diags = append(diags, Diagnostic{
 			RuleID:   "T1-PATH",
@@ -560,6 +571,21 @@ func validateRawFile(rel string, data []byte, blobsRoot string) []Diagnostic {
 					Severity: SeverityError,
 					Message:  fmt.Sprintf("referenced blob %s missing or invalid in %s", fm.BlobSHA256, blobsRoot),
 				})
+			} else if !policy.IsSecretIgnored(rel) {
+				bDiags, berr := ScanTextualBlobFile(rel, blobPath, fm.BlobMime, 32<<20)
+				if berr != nil {
+					diags = append(diags, Diagnostic{
+						RuleID:   "T1-RAW-BLOB",
+						Path:     rel,
+						Severity: SeverityError,
+						Message:  fmt.Sprintf("failed to inspect referenced blob %s: %v", fm.BlobSHA256, berr),
+					})
+				} else {
+					for _, bd := range bDiags {
+						bd.Message = "referenced blob " + bd.Message
+						diags = append(diags, bd)
+					}
+				}
 			}
 		}
 	}

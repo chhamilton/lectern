@@ -3,8 +3,12 @@ package ingest
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/chhamilton/lectern/internal/auth"
@@ -159,5 +163,141 @@ func TestIngestClientStreamsBlobAndSubmitsSourceOverMCP(t *testing.T) {
 	}
 	if msg := extractToolErrorText(&mcp.CallToolResult{}); msg != "tool call failed" {
 		t.Fatalf("extractToolErrorText empty = %q", msg)
+	}
+}
+
+func TestIngestClientGate1BlocksSecretBeforeBlobUpload(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	blobPath := filepath.Join(tmpDir, "doc.pdf")
+	_ = os.WriteFile(blobPath, []byte("%PDF-1.7"), 0o644)
+
+	secretVal := "sk-ant-" + "api03-Ab3dEf7hIj9kLm2nOp4qRs6t"
+	cleanMD := filepath.Join(tmpDir, "clean.md")
+	_ = os.WriteFile(cleanMD, []byte("# Clean\n\nNo secrets here.\n"), 0o644)
+	secretMD := filepath.Join(tmpDir, "secret.md")
+	_ = os.WriteFile(secretMD, []byte("# Leak\n\nkey="+secretVal+"\n"), 0o644)
+
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"markdown", Options{MarkdownPath: secretMD, Title: "Ok"}},
+		{"title", Options{MarkdownPath: cleanMD, Title: "Key " + secretVal}},
+		{"source_uri", Options{MarkdownPath: cleanMD, SourceURI: "https://user:" + "SuperSecretPass99" + "@host.local/a"}},
+		{"notes", Options{MarkdownPath: cleanMD, Notes: "note " + secretVal}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.opts.ServerURL = srv.URL
+			tc.opts.BearerToken = "pat"
+			tc.opts.BlobPath = blobPath
+			_, err := Run(context.Background(), tc.opts)
+			if err == nil || !strings.Contains(err.Error(), "T1-SECRET") {
+				t.Fatalf("expected T1-SECRET rejection for %s, got %v", tc.name, err)
+			}
+			if strings.Contains(err.Error(), secretVal) {
+				t.Fatalf("Gate 1 error leaked secret value: %v", err)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests before Gate 1 rejection, got %d", hits.Load())
+	}
+}
+
+func TestR10_P1_1_IngestBlocksSecretInTextualBlob(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	cleanMD := filepath.Join(tmpDir, "clean.md")
+	_ = os.WriteFile(cleanMD, []byte("# Clean\n\nClean summary text.\n"), 0o644)
+
+	secretTok := "ghp_" + "Ab3dEf7hIj9kLm2nOp4qRs6tUv8wXy0z1234"
+	jsonBlob := filepath.Join(tmpDir, "creds.json")
+	_ = os.WriteFile(jsonBlob, []byte(`{"token":"`+secretTok+`"}`), 0o644)
+	txtBlob := filepath.Join(tmpDir, "notes.txt")
+	_ = os.WriteFile(txtBlob, []byte("password = \"correct horse battery staple\"\n"), 0o644)
+
+	for _, tc := range []struct {
+		name string
+		blob string
+	}{
+		{"json_blob", jsonBlob},
+		{"txt_blob", txtBlob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Run(context.Background(), Options{
+				ServerURL:    srv.URL,
+				BearerToken:  "pat",
+				MarkdownPath: cleanMD,
+				BlobPath:     tc.blob,
+			})
+			if err == nil || !strings.Contains(err.Error(), "T1-SECRET") {
+				t.Fatalf("expected T1-SECRET pre-upload rejection for %s, got %v", tc.name, err)
+			}
+			if strings.Contains(err.Error(), secretTok) {
+				t.Fatalf("Gate 1 blob error leaked secret: %v", err)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests before Gate 1 textual blob rejection, got %d", hits.Load())
+	}
+
+	// Clean JSON and clean PDF blobs still succeed against a live server.
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatal(err)
+	}
+	pubAddr := pubLn.Addr().String()
+	inst, err := server.New(context.Background(), server.Config{
+		DataDir:             t.TempDir(),
+		PublicAddr:          pubAddr,
+		WorkerAddr:          wrkLn.Addr().String(),
+		PublicBaseURL:       "http://" + pubAddr,
+		WorkerSecret:        "s1",
+		AutoGenerateSelfTLS: true,
+	})
+	if err != nil {
+		_ = pubLn.Close()
+		_ = wrkLn.Close()
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	srvCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.ServeListeners(srvCtx, pubLn, wrkLn) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	pat, _, err := inst.StateDB.CreatePAT(context.Background(), state.CreatePATOpts{
+		Label: "ok-ingest", Scopes: []string{auth.ScopeIngest, auth.ScopeRead}, TrustLevel: auth.TrustOwnerTrusted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanJSON := filepath.Join(tmpDir, "clean.json")
+	_ = os.WriteFile(cleanJSON, []byte(`{"status":"ok","count":3}`), 0o644)
+	if _, err := Run(context.Background(), Options{
+		ServerURL: "http://" + pubAddr, BearerToken: pat, MarkdownPath: cleanMD, BlobPath: cleanJSON,
+	}); err != nil {
+		t.Fatalf("expected clean JSON blob to succeed, got %v", err)
 	}
 }

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
@@ -84,6 +86,7 @@ func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*we
 		ReviewerSummary:  d.ReviewerSummary,
 		ReviewerFindings: d.ReviewerFindings,
 		T1Diagnostics:    d.T1Diagnostics,
+		PRComments:       d.PRComments,
 		UnifiedDiff:      d.UnifiedDiff,
 	}, nil
 }
@@ -96,6 +99,28 @@ func (w *webReviewAdapter) ApproveReview(ctx context.Context, jobID, actor strin
 func (w *webReviewAdapter) RejectReview(ctx context.Context, jobID, actor, reason string) error {
 	_, err := w.coord.RejectReviewJob(ctx, jobID, actor, reason)
 	return err
+}
+
+func (w *webReviewAdapter) ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error {
+	_, err := w.coord.ReviseReviewJob(ctx, jobID, actor, ReviseReviewRequest{
+		Comment: comment,
+		Path:    path,
+		Line:    line,
+	})
+	if err == nil {
+		return nil
+	}
+	msg := w.coord.redactHostPaths(err.Error())
+	if errors.Is(err, ErrInvalidReviewInput) {
+		return fmt.Errorf("%w: %s", web.ErrReviewInvalidInput, msg)
+	}
+	if errors.Is(err, state.ErrNotFound) {
+		return fmt.Errorf("%w: %s", state.ErrNotFound, msg)
+	}
+	if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+		return fmt.Errorf("%w: %s", web.ErrReviewConflict, msg)
+	}
+	return errors.New(msg)
 }
 
 func toWebReviewItem(r ReviewSummary) web.ReviewItem {

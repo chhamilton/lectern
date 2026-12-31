@@ -17,7 +17,18 @@ const (
 	OutcomeAwaitingHuman    CompleteOutcome = "awaiting_human"
 	OutcomeRequeuedConflict CompleteOutcome = "requeued_conflict"
 	OutcomeNoop             CompleteOutcome = "noop"
+	OutcomeFailed           CompleteOutcome = "failed"
 )
+
+// PRCommentView represents one verified owner review or comment surfaced to pr_revision compiler turns and review views.
+type PRCommentView struct {
+	Kind  string `json:"kind"`
+	ID    int64  `json:"id"`
+	State string `json:"state,omitempty"`
+	Path  string `json:"path,omitempty"`
+	Line  int    `json:"line,omitempty"`
+	Body  string `json:"body"`
+}
 
 // ClaimRequest is sent by lectern worker to POST /internal/jobs/claim.
 type ClaimRequest struct {

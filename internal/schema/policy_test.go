@@ -133,3 +133,36 @@ func TestV9Audit_LoadRepoPolicyRejectsSchemaDirSymlink(t *testing.T) {
 		t.Fatal("ADOPT-P0-1: expected LoadRepoPolicy to reject symlinked schema/ directory")
 	}
 }
+
+func TestSecretIgnorePathsValidation(t *testing.T) {
+	base := string(DefaultPolicyYAML())
+	p, err := ParsePolicy([]byte(base + "\nsecret_ignore_paths:\n  - wiki/concepts/fixtures.md\n  - raw/2026/12/sample.md\n"))
+	if err != nil {
+		t.Fatalf("expected valid secret_ignore_paths, got %v", err)
+	}
+	if !p.IsSecretIgnored("wiki/concepts/fixtures.md") || p.IsSecretIgnored("wiki/concepts/other.md") {
+		t.Fatalf("unexpected IsSecretIgnored result: %+v", p.SecretIgnorePaths)
+	}
+	var nilPol *Policy
+	if nilPol.IsSecretIgnored("wiki/concepts/fixtures.md") {
+		t.Fatal("nil policy must not ignore secrets")
+	}
+
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"traversal", "  - wiki/../secret.md\n"},
+		{"absolute", "  - /etc/passwd.md\n"},
+		{"backslash", `  - wiki\concepts\a.md` + "\n"},
+		{"outside prefix", "  - schema/policy.md\n"},
+		{"non md", "  - wiki/concepts/a.txt\n"},
+		{"duplicate", "  - wiki/concepts/a.md\n  - wiki/concepts/a.md\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParsePolicy([]byte(base + "\nsecret_ignore_paths:\n" + tc.line)); err == nil {
+				t.Fatalf("expected error for secret_ignore_paths %s", tc.name)
+			}
+		})
+	}
+}

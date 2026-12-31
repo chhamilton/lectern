@@ -346,3 +346,66 @@ func TestPutStreamQuotaSelfHealAfterOutOfProcessDelete(t *testing.T) {
 		t.Fatalf("M5-P0-3: expected PutStream quota self-heal after external delete, got %v", err)
 	}
 }
+
+func TestR10_P1_1_PutStreamAndHTTPRejectSecretInTextualBlob(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewStore(Opts{Root: root, MaxBlobBytes: 4096, MaxTotalBytes: 8192})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewUploadHandler(store)
+	secretTok := "ghp_" + "Ab3dEf7hIj9kLm2nOp4qRs6tUv8wXy0z1234"
+	passPhrase := "correct horse battery staple"
+
+	for _, tc := range []struct {
+		name string
+		mime string
+		body string
+		leak string
+	}{
+		{"text_plain_token", "text/plain", "export TOKEN=" + secretTok + "\n", secretTok},
+		{"json_token", "application/json", `{"token":"` + secretTok + `"}`, secretTok},
+		{"spoofed_pdf_plaintext", "application/pdf", `password = "` + passPhrase + `"` + "\n", passPhrase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/blobs", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.mime)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: expected 400 Bad Request, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "T1-SECRET") {
+				t.Fatalf("%s: expected T1-SECRET in response, got %s", tc.name, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), tc.leak) {
+				t.Fatalf("%s: response leaked secret value: %s", tc.name, rec.Body.String())
+			}
+		})
+	}
+
+	if used, _ := store.TotalBytes(); used != 0 {
+		t.Fatalf("expected 0 stored bytes after rejected textual blobs, got %d", used)
+	}
+	tmpEntries, err := os.ReadDir(filepath.Join(root, ".tmp"))
+	if err != nil || len(tmpEntries) != 0 {
+		t.Fatalf("expected empty .tmp dir after rejections, got %v (err=%v)", tmpEntries, err)
+	}
+
+	// Clean text/plain and clean PDF still succeed with 201 Created.
+	for _, tc := range []struct {
+		mime string
+		body string
+	}{
+		{"text/plain", "hello clean archival notes\n"},
+		{"application/pdf", "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/blobs", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", tc.mime)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for clean %s, got %d (%s)", tc.mime, rec.Code, rec.Body.String())
+		}
+	}
+}

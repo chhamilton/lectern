@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -142,6 +143,7 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
 
 	var diags []markdown.Diagnostic
+	pol := c.loadPolicy()
 
 	// 1. Cryptographically verify server-materialized raw/ file was not altered or deleted.
 	if payload.RawPath != "" && payload.RawSHA256 != "" {
@@ -155,6 +157,9 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 				Severity: markdown.SeverityError,
 				Message:  "server-materialized raw/ file is immutable and cannot be modified by workers",
 			})
+		} else if !pol.IsSecretIgnored(payload.RawPath) {
+			// Gate 4: ComputeWorktreeDiff omits payload.RawPath, so scan raw/ explicitly here.
+			diags = append(diags, markdown.ScanSecrets(payload.RawPath, rawBytes)...)
 		}
 	}
 
@@ -163,7 +168,6 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": derr.Error()})
 		return
 	}
-	pol := c.loadPolicy()
 	deletes := worker.MergeDeleteChecks(diff.DeletedPaths, c.Deletions.List(job.ID))
 
 	vDiags, verr := markdown.ValidateWorktreeChanges(markdown.ValidateChangesOpts{
@@ -178,11 +182,103 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
 		return
 	}
+	cleanRaw := ""
+	if payload.RawPath != "" {
+		cleanRaw = markdown.CleanCanonicalPath(payload.RawPath)
+	}
+	modifiedSet := make(map[string]struct{}, len(diff.ModifiedPaths))
+	for _, mp := range diff.ModifiedPaths {
+		modifiedSet[markdown.CleanCanonicalPath(mp)] = struct{}{}
+	}
+	isJobTouched := func(p string) bool {
+		cp := markdown.CleanCanonicalPath(p)
+		if cleanRaw != "" && cp == cleanRaw {
+			return true
+		}
+		_, ok := modifiedSet[cp]
+		return ok
+	}
+	// When the worker modified/deleted 0 wiki files, ValidateWorktreeChanges returns full-repo
+	// diagnostics; keep only symlink T1-PATH errors and diagnostics for this job's own raw file
+	// so untouched legacy files on main cannot fail unrelated clean jobs.
+	if len(diff.ModifiedPaths) == 0 && len(deletes) == 0 {
+		filtered := make([]markdown.Diagnostic, 0, len(vDiags))
+		for _, d := range vDiags {
+			if (d.RuleID == "T1-PATH" && strings.Contains(d.Message, "symbolic link")) ||
+				(cleanRaw != "" && markdown.CleanCanonicalPath(d.Path) == cleanRaw) {
+				filtered = append(filtered, d)
+			}
+		}
+		vDiags = filtered
+	}
 	diags = append(diags, vDiags...)
 
-	// 2. In-place retry_t1 loop: preserve dirty worktree and mint a fresh compiler token while t1_retries < MaxT1Retries.
+	// 2. Gate 4 fail-closed T1-SECRET quarantine & in-place retry_t1 loop.
 	if markdown.HasErrors(diags) {
+		var secretDiags []markdown.Diagnostic
+		seenSecret := make(map[string]struct{})
+		rawSecretHit := false
+		for _, d := range diags {
+			if d.Severity == markdown.SeverityError && d.RuleID == "T1-SECRET" && isJobTouched(d.Path) {
+				key := d.Path + "\x00" + d.Message
+				if _, dup := seenSecret[key]; dup {
+					continue
+				}
+				seenSecret[key] = struct{}{}
+				secretDiags = append(secretDiags, d)
+				if cleanRaw != "" && markdown.CleanCanonicalPath(d.Path) == cleanRaw {
+					rawSecretHit = true
+				}
+			}
+		}
+		if rawSecretHit || (len(secretDiags) > 0 && job.T1Retries >= c.MaxT1Retries) {
+			detailText := formatTier1Errors(secretDiags)
+			lastErr := "T1-SECRET quarantine: " + detailText
+			isReviewJob := job.JobType == state.JobTypePRRevision || strings.TrimSpace(job.PRBranch) != ""
+			preserveReview := false
+			if !rawSecretHit && isReviewJob {
+				_, revSHA := c.resolveLocalReviewBranch(ctx, job.ID, job.PRBranch)
+				preserveReview = revSHA != ""
+			}
+			targetStatus := state.StatusFailed
+			if preserveReview {
+				targetStatus = state.StatusRevisionNeeded
+			}
+			detail := map[string]any{
+				"worker_id":               req.WorkerID,
+				"t1_retries":              job.T1Retries,
+				"worktree_wiped":          true,
+				"target_status":           targetStatus,
+				"review_branch_preserved": preserveReview,
+				"diagnostics":             secretDiags,
+			}
+			if err := c.StateDB.MarkJobSecretQuarantined(ctx, job.ID, "server", targetStatus, lastErr, detail); err != nil {
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			log.Printf("SECURITY [T1-SECRET] QUARANTINE job=%s type=%s worker=%q submitted_by=%q provider=%q status=%s review_branch_preserved=%t worktree_wiped=true git_committed=false detail=%q",
+				job.ID, job.JobType, req.WorkerID, job.SubmittedBy, job.Provider, targetStatus, preserveReview, detailText)
+			if preserveReview {
+				// Wipe only the tainted ephemeral worktree/job branch; keep clean review/<id> intact.
+				c.Deletions.Clear(job.ID)
+				_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
+			} else if isReviewJob {
+				c.cleanupReviewArtifacts(ctx, job.ID, job.PRBranch, true)
+			} else {
+				c.Deletions.Clear(job.ID)
+				_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
+			}
+			writeControlJSON(w, http.StatusOK, CompleteResponse{
+				Outcome:     workerapi.OutcomeFailed,
+				Diagnostics: secretDiags,
+			})
+			return
+		}
 		if job.T1Retries < c.MaxT1Retries {
+			if len(secretDiags) > 0 {
+				log.Printf("SECURITY [T1-SECRET] worker retry_t1 job=%s worker=%q attempt=%d detail=%q",
+					job.ID, req.WorkerID, job.T1Retries+1, formatTier1Errors(secretDiags))
+			}
 			now := c.nowUTC()
 			nextExp := now.Add(c.LeaseDuration)
 			hardDeadline := now.Add(c.JobHardTimeout)

@@ -111,6 +111,34 @@ func (db *DB) SchedulePRRevision(ctx context.Context, jobID, payloadJSON string,
 	})
 }
 
+// ScheduleOwnerReviewRevision queues a local owner-requested pr_revision compile turn for a Tier C
+// job in either awaiting_human or revision_needed, recording the verified actor without raw comment text.
+func (db *DB) ScheduleOwnerReviewRevision(ctx context.Context, jobID, actor, payloadJSON string, hasTargetPath bool) error {
+	if actor == "" {
+		actor = "cli:owner"
+	}
+	detail := map[string]any{
+		"source":   "local_review",
+		"has_path": hasTargetPath,
+	}
+	return db.execJobTransition(ctx, jobID, actor, "pr_revision_queued", detail, func(tx *sql.Tx, now string) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET job_type = ?, phase = 'compile', status = 'queued', review_tier = 'C',
+			    payload_json = ?,
+			    pr_revision_count = pr_revision_count + 1,
+			    attempts = 0, t1_retries = 0,
+			    lease_owner = NULL, lease_expires = NULL, last_error = NULL,
+			    updated_at = ?
+			WHERE id = ? AND status IN ('awaiting_human', 'revision_needed')
+		`, JobTypePRRevision, payloadJSON, now, jobID)
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
+	})
+}
+
 // MarkJobRevisionCapReached transitions an open Tier C PR job to status='revision_needed'
 // once pr_revision_count >= maxRevisions, advancing PR cursors so subsequent polls do not re-fire.
 func (db *DB) MarkJobRevisionCapReached(ctx context.Context, jobID string, lastReviewID, lastCommentID, lastReviewCommentID int64, maxRevisions int) error {

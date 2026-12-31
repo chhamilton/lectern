@@ -339,12 +339,24 @@ func parseWebTemplates() *template.Template {
       {{if .Diff.PRURL}}<dt>GitHub PR</dt><dd><a href="{{.Diff.PRURL}}" rel="noopener noreferrer">{{.Diff.PRURL}}</a></dd>{{end}}
       {{if .Diff.ReviewNotes}}<dt>Escalation Notes</dt><dd>{{.Diff.ReviewNotes}}</dd>{{end}}
     </dl>
+    {{if .Diff.T1Diagnostics}}
+      <div class="alert warn">
+        <strong>Tier 1 Diagnostics:</strong>
+        <ul>{{range .Diff.T1Diagnostics}}<li><strong>[{{.Severity}} / {{.RuleID}}]</strong> <code>{{.Path}}</code>: {{.Message}}</li>{{end}}</ul>
+      </div>
+    {{end}}
     {{if .Diff.ReviewerSummary}}
       <div class="alert warn">
         <strong>Tier B Reviewer Summary:</strong> {{.Diff.ReviewerSummary}}
         {{if .Diff.ReviewerFindings}}
         <ul>{{range .Diff.ReviewerFindings}}<li><strong>[{{.Severity}}]</strong> <code>{{.Path}}</code>: {{.Issue}}</li>{{end}}</ul>
         {{end}}
+      </div>
+    {{end}}
+    {{if .Diff.PRComments}}
+      <div class="alert">
+        <strong>Revision Instructions:</strong>
+        <ul>{{range .Diff.PRComments}}<li><strong>[{{.Kind}}]</strong>{{if .Path}} <code>{{.Path}}{{if .Line}}:{{.Line}}{{end}}</code>:{{end}} {{.Body}}</li>{{end}}</ul>
       </div>
     {{end}}
     <div class="actions-row">
@@ -358,6 +370,16 @@ func parseWebTemplates() *template.Template {
         <button type="submit" class="btn danger">Reject</button>
       </form>
     </div>
+  </section>
+  <section class="card">
+    <h2>Request Worker Revision</h2>
+    <form method="post" action="/reviews/{{.Diff.ChangeID}}/revise" class="form-grid">
+      <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+      <div class="form-row"><label>Revision Comment</label><textarea name="comment" rows="4" required placeholder="Describe the edits the worker should apply to this review branch..."></textarea></div>
+      <div class="form-row"><label>Target Wiki Path (optional)</label><input type="text" name="path" placeholder="wiki/concepts/example.md"></div>
+      <div class="form-row"><label>Line Number (optional)</label><input type="number" name="line" min="0" placeholder="0"></div>
+      <div class="form-row"><button type="submit" class="btn primary">Queue Worker Revision</button></div>
+    </form>
   </section>
   <section class="card">
     <h2>Unified Git Diff</h2>

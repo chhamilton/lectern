@@ -9,16 +9,24 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/github"
 	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/state"
 	"github.com/chhamilton/lectern/internal/workerapi"
 )
 
+// MaxReviewCommentBytes caps owner review revision comments submitted via REST API, Web UI, or CLI.
+const MaxReviewCommentBytes = 16384
+
 // ErrInvalidReviewState signals that a job is not in an actionable Tier C human-review state.
 var ErrInvalidReviewState = errors.New("job is not awaiting human Tier C review")
+
+// ErrInvalidReviewInput signals invalid owner review revision input (including T1-SECRET rejection).
+var ErrInvalidReviewInput = errors.New("invalid review input")
 
 // ReviewSummary represents one Tier C human-review item returned by ListReviews / `lectern review list`.
 type ReviewSummary struct {
@@ -47,14 +55,22 @@ type ReviewDiff struct {
 	ReviewerSummary  string                      `json:"reviewer_summary,omitempty"`
 	ReviewerFindings []workerapi.ReviewerFinding `json:"reviewer_findings,omitempty"`
 	T1Diagnostics    []markdown.Diagnostic       `json:"t1_diagnostics,omitempty"`
+	PRComments       []workerapi.PRCommentView   `json:"pr_comments,omitempty"`
 	UnifiedDiff      string                      `json:"unified_diff"`
 }
 
-// ReviewActionResult summarizes a completed `approve` or `reject` action on a Tier C review job.
+// ReviewActionResult summarizes a completed `approve`, `reject`, or `revise` action on a Tier C review job.
 type ReviewActionResult struct {
 	ChangeID     string `json:"change_id"`
 	Status       string `json:"status"`
 	ResultCommit string `json:"result_commit,omitempty"`
+}
+
+// ReviseReviewRequest is accepted by POST /api/v1/reviews/{id}/revise.
+type ReviseReviewRequest struct {
+	Comment string `json:"comment"`
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
 }
 
 // RejectReviewRequest is accepted by POST /api/v1/reviews/{id}/reject.
@@ -96,6 +112,20 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 	}
 	var payload StoredJobPayload
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
+	var prComments []workerapi.PRCommentView
+	if len(payload.PRComments) > 0 {
+		prComments = make([]workerapi.PRCommentView, 0, len(payload.PRComments))
+		for _, item := range payload.PRComments {
+			prComments = append(prComments, workerapi.PRCommentView{
+				Kind:  item.Kind,
+				ID:    item.ID,
+				State: item.State,
+				Path:  item.Path,
+				Line:  item.Line,
+				Body:  item.Body,
+			})
+		}
+	}
 	return &ReviewDiff{
 		ReviewSummary:    toReviewSummary(job),
 		BaseCommit:       baseSHA,
@@ -103,6 +133,7 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 		ReviewerSummary:  payload.ReviewerSummary,
 		ReviewerFindings: payload.ReviewerFindings,
 		T1Diagnostics:    payload.T1Diagnostics,
+		PRComments:       prComments,
 		UnifiedDiff:      diffText,
 	}, nil
 }
@@ -235,6 +266,100 @@ func (c *Coordinator) RejectReviewJob(ctx context.Context, jobID, actor, reason 
 	}, nil
 }
 
+// ReviseReviewJob queues an owner-requested local pr_revision compile turn on review/<jobID>
+// for a Tier C job in either awaiting_human or revision_needed, bypassing unattended GitHub polling caps.
+func (c *Coordinator) ReviseReviewJob(ctx context.Context, jobID, actor string, req ReviseReviewRequest) (*ReviewActionResult, error) {
+	id := strings.TrimSpace(jobID)
+	release, lerr := c.acquireIdempotencySlot(ctx, "__review__", "action", id)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer release()
+
+	if strings.TrimSpace(actor) == "" {
+		actor = "cli:owner"
+	}
+	comment := strings.TrimSpace(req.Comment)
+	if comment == "" {
+		return nil, fmt.Errorf("%w: comment is required", ErrInvalidReviewInput)
+	}
+	if !utf8.ValidString(comment) {
+		return nil, fmt.Errorf("%w: comment must be valid UTF-8", ErrInvalidReviewInput)
+	}
+	if len(comment) > MaxReviewCommentBytes {
+		return nil, fmt.Errorf("%w: comment exceeds %d byte limit", ErrInvalidReviewInput, MaxReviewCommentBytes)
+	}
+	if secDiags := checkPreflightSecrets("review_revise", actor, "owner", "local_review", id,
+		preflightField{"review_comment", comment},
+	); len(secDiags) > 0 {
+		return nil, fmt.Errorf("%w: T1-SECRET preflight failed: %s", ErrInvalidReviewInput, formatTier1Errors(secDiags))
+	}
+
+	if req.Line < 0 {
+		return nil, fmt.Errorf("%w: line must be >= 0", ErrInvalidReviewInput)
+	}
+	rawPath := strings.TrimSpace(req.Path)
+	cleanPath := ""
+	if rawPath != "" {
+		if strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "..") {
+			return nil, fmt.Errorf("%w: path must be a relative wiki/ path without '..'", ErrInvalidReviewInput)
+		}
+		cleanPath = markdown.CleanCanonicalPath(rawPath)
+		pol := c.loadPolicy()
+		if msg := markdown.CheckWorkerWritePath(cleanPath, pol); msg != "" {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidReviewInput, msg)
+		}
+		baseName := cleanPath
+		if idx := strings.LastIndexByte(cleanPath, '/'); idx >= 0 {
+			baseName = cleanPath[idx+1:]
+		}
+		if !markdown.IsValidSlug(baseName) {
+			return nil, fmt.Errorf("%w: filename %q must be lowercase ASCII kebab-case ending in .md", ErrInvalidReviewInput, baseName)
+		}
+	}
+	if req.Line > 0 && cleanPath == "" {
+		return nil, fmt.Errorf("%w: line requires a non-empty path", ErrInvalidReviewInput)
+	}
+
+	job, _, err := c.StateDB.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if job.Status != state.StatusAwaitingHuman && job.Status != state.StatusRevisionNeeded {
+		return nil, fmt.Errorf("%w: current status is %q", ErrInvalidReviewState, job.Status)
+	}
+	if _, _, err := c.ensureLocalReviewBranch(ctx, job); err != nil {
+		return nil, err
+	}
+
+	var payload StoredJobPayload
+	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
+	payload.PRComments = []github.FeedbackItem{{
+		Kind:  "owner_review",
+		ID:    int64(job.PRRevisionCount + 1),
+		State: "CHANGES_REQUESTED",
+		Path:  cleanPath,
+		Line:  req.Line,
+		Body:  comment,
+	}}
+	payload.T1Diagnostics = nil
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.StateDB.ScheduleOwnerReviewRevision(ctx, job.ID, actor, string(payloadBytes), cleanPath != ""); err != nil {
+		if errors.Is(err, state.ErrInvalidTransition) {
+			return nil, fmt.Errorf("%w: concurrent review transition", ErrInvalidReviewState)
+		}
+		return nil, err
+	}
+	c.notifyJobAvailable()
+	return &ReviewActionResult{
+		ChangeID: job.ID,
+		Status:   state.StatusQueued,
+	}, nil
+}
+
 // NewAdminReviewHandler mounts wiki:admin-scoped Tier C review management endpoints on /api/v1/reviews*.
 func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -307,6 +432,41 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 			return
 		}
 		res, err := c.RejectReviewJob(r.Context(), r.PathValue("id"), actor, req.Reason)
+		if errors.Is(err, state.ErrNotFound) {
+			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
+			return
+		}
+		if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+			writeControlJSON(w, http.StatusConflict, map[string]string{"error": c.redactHostPaths(err.Error())})
+			return
+		}
+		if err != nil {
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": c.redactHostPaths(err.Error())})
+			return
+		}
+		writeControlJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/v1/reviews/{id}/revise", func(w http.ResponseWriter, r *http.Request) {
+		actor := "admin"
+		if p := auth.PrincipalFromContext(r.Context()); p != nil && p.ActorID != "" {
+			actor = p.ActorID
+		}
+		var req ReviseReviewRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeControlJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds size limit"})
+				return
+			}
+			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+			return
+		}
+		res, err := c.ReviseReviewJob(r.Context(), r.PathValue("id"), actor, req)
+		if errors.Is(err, ErrInvalidReviewInput) {
+			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": c.redactHostPaths(err.Error())})
+			return
+		}
 		if errors.Is(err, state.ErrNotFound) {
 			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
 			return

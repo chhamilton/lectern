@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/chhamilton/lectern/internal/markdown"
 )
 
 // Default limits for sidecar archival blobs.
@@ -31,7 +33,30 @@ var (
 	ErrQuotaExceeded   = errors.New("blob store total quota exceeded")
 	ErrUnsupportedMIME = errors.New("unsupported blob Content-Type")
 	ErrInvalidHash     = errors.New("invalid SHA-256 digest")
+	ErrSecretDetected  = errors.New("T1-SECRET: potential secret detected in textual blob")
 )
+
+// SecretDetectedError wraps zero-entropy T1-SECRET diagnostics raised before a textual blob is committed.
+type SecretDetectedError struct {
+	Diagnostics []markdown.Diagnostic
+}
+
+func (e *SecretDetectedError) Error() string {
+	return ErrSecretDetected.Error() + ": " + e.Detail()
+}
+
+func (e *SecretDetectedError) Unwrap() error {
+	return ErrSecretDetected
+}
+
+// Detail formats the redacted diagnostic summary for structured logging.
+func (e *SecretDetectedError) Detail() string {
+	parts := make([]string, 0, len(e.Diagnostics))
+	for _, d := range e.Diagnostics {
+		parts = append(parts, fmt.Sprintf("[%s] %s: %s", d.RuleID, d.Path, d.Message))
+	}
+	return strings.Join(parts, "; ")
+}
 
 var validSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -219,6 +244,13 @@ func (s *Store) PutStream(ctx context.Context, r io.Reader, contentType string) 
 	}
 	if written > s.MaxBlobBytes {
 		return nil, ErrBlobTooLarge
+	}
+
+	// Gate 2: Scan textual blobs (declared or sniffed) before committing to sha256/.
+	if bDiags, berr := markdown.ScanTextualBlobFile("blob", tmpPath, mediaType, s.MaxBlobBytes); berr != nil {
+		return nil, berr
+	} else if len(bDiags) > 0 {
+		return nil, &SecretDetectedError{Diagnostics: bDiags}
 	}
 
 	digest := hex.EncodeToString(hasher.Sum(nil))

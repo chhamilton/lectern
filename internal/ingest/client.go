@@ -73,6 +73,29 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		title = strings.TrimSuffix(base, filepath.Ext(base))
 	}
 
+	// Gate 1: Block potential live secrets locally before uploading archival blobs or calling MCP.
+	var secretDiags []markdown.Diagnostic
+	for _, fld := range []struct {
+		name string
+		data []byte
+	}{
+		{"title", []byte(title)},
+		{"source_uri", []byte(opts.SourceURI)},
+		{"notes", []byte(opts.Notes)},
+		{filepath.Base(opts.MarkdownPath), mdBytes},
+	} {
+		if len(fld.data) > 0 {
+			secretDiags = append(secretDiags, markdown.ScanSecrets(fld.name, fld.data)...)
+		}
+	}
+	if len(secretDiags) > 0 {
+		parts := make([]string, 0, len(secretDiags))
+		for _, d := range secretDiags {
+			parts = append(parts, fmt.Sprintf("[%s] %s: %s", d.RuleID, d.Path, d.Message))
+		}
+		return nil, fmt.Errorf("T1-SECRET pre-upload check failed: %s", strings.Join(parts, "; "))
+	}
+
 	baseClient := opts.HTTPClient
 	if baseClient == nil {
 		baseClient = &http.Client{}
@@ -93,6 +116,16 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		blobMime = strings.TrimSpace(opts.BlobMime)
 		if blobMime == "" {
 			blobMime = detectMimeFromExt(opts.BlobPath)
+		}
+		// Gate 1: Scan textual archival blobs locally before uploading.
+		if bDiags, berr := markdown.ScanTextualBlobFile(filepath.Base(opts.BlobPath), opts.BlobPath, blobMime, blobs.DefaultMaxBlobBytes); berr != nil {
+			return nil, berr
+		} else if len(bDiags) > 0 {
+			parts := make([]string, 0, len(bDiags))
+			for _, d := range bDiags {
+				parts = append(parts, fmt.Sprintf("[%s] %s: %s", d.RuleID, d.Path, d.Message))
+			}
+			return nil, fmt.Errorf("T1-SECRET pre-upload check failed: %s", strings.Join(parts, "; "))
 		}
 
 		putRes, localHash, uerr := streamUploadBlob(ctx, baseClient, serverURL+"/api/v1/blobs", token, opts.BlobPath, blobMime)

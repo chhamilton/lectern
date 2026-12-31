@@ -101,7 +101,7 @@ Commands:
   ingest    Stream optional archival blob and submit Markdown/text source via MCP
   token         Create, list, or revoke scoped personal access tokens (PATs)
   oauth-client  Add, list, or remove pre-registered OAuth 2.1 clients
-  review        List, diff, approve, or reject Tier C human-review changes
+  review        List, diff, revise, approve, or reject Tier C human-review changes
   consolidate   Trigger incremental wiki consolidation or list recent batches
   gc-blobs      Sweep unreferenced archival blobs older than grace period
   backup        Create a verified online SQLite snapshot of state.db

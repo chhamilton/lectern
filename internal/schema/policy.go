@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"regexp"
 	"slices"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -23,6 +25,7 @@ type Policy struct {
 	TierAMaxPagesModified int      `yaml:"tier_a_max_pages_modified"`
 	TierAMaxDeletionRatio float64  `yaml:"tier_a_max_deletion_ratio"`
 	TierCDeletionRatio    float64  `yaml:"tier_c_deletion_ratio"`
+	SecretIgnorePaths     []string `yaml:"secret_ignore_paths,omitempty"`
 }
 
 // DefaultPolicy parses and returns the embedded default policy.
@@ -153,6 +156,19 @@ func (p *Policy) Validate() error {
 	if p.TierCDeletionRatio < p.TierAMaxDeletionRatio || p.TierCDeletionRatio > 1 {
 		return errors.New("tier_c_deletion_ratio must be in [tier_a_max_deletion_ratio, 1]")
 	}
+	ignoreSeen := make(map[string]struct{}, len(p.SecretIgnorePaths))
+	for _, entry := range p.SecretIgnorePaths {
+		if entry == "" || strings.HasPrefix(entry, "/") || strings.Contains(entry, `\`) || strings.Contains(entry, "..") || path.Clean(entry) != entry {
+			return fmt.Errorf("invalid secret_ignore_paths entry %q: must be a clean relative path without '..'", entry)
+		}
+		if (!strings.HasPrefix(entry, "wiki/") && !strings.HasPrefix(entry, "raw/")) || !strings.HasSuffix(entry, ".md") {
+			return fmt.Errorf("invalid secret_ignore_paths entry %q: must target a .md file under wiki/ or raw/", entry)
+		}
+		if _, dup := ignoreSeen[entry]; dup {
+			return fmt.Errorf("duplicate secret_ignore_paths entry %q", entry)
+		}
+		ignoreSeen[entry] = struct{}{}
+	}
 	return nil
 }
 
@@ -164,4 +180,9 @@ func (p *Policy) IsApprovedWikiDir(dir string) bool {
 // IsSizeExemptType reports whether pageType bypasses the hard page line ceiling.
 func (p *Policy) IsSizeExemptType(pageType string) bool {
 	return slices.Contains(p.SizeExemptTypes, pageType)
+}
+
+// IsSecretIgnored reports whether relPath is explicitly exempted from T1-SECRET scanning.
+func (p *Policy) IsSecretIgnored(relPath string) bool {
+	return p != nil && slices.Contains(p.SecretIgnorePaths, relPath)
 }

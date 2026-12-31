@@ -320,6 +320,7 @@ trust_level: external_untrusted  # computed effective_trust: min(actor, source)
 | `T1-RAW-BLOB` | Any `raw/` stub declaring non-empty `blob_sha256` resolves to an existing file in `blobs/sha256/`. | Hard reject |
 | `T1-SIZE` | Soft warning above 350 lines (queued for consolidation split); hard ceiling at 800 lines except `type: hub` and server-generated `indices/`/`logs/`. | Warn (350) / Hard reject (800) |
 | `T1-DELETE` | When `worktree_delete_file(path, replaced_by_paths)` supplies replacement targets: every target exists in the worktree, zero inbound links remain pointing to `path` (worktree-overlaid graph), and every `sources:` entry from `path` is retained across the union of `replaced_by_paths`. | Hard reject if violated (verified → Tier B; bare delete → Tier C) |
+| `T1-SECRET` | Pure-Go deterministic scan across private key blocks/Age identities, provider tokens & webhook capability URLs, URI basic-auth passwords, Bearer headers, secret assignments (camelCase, prefixed env vars, quoted values), XML secret elements, and textual archival blobs (`text/*`, `application/json`, `application/xml`, `+json`/`+xml` declared or sniffed). Emits zero-entropy `[REDACTED]` diagnostics. Path-only exemptions via `secret_ignore_paths` in `schema/policy.yaml`. | Hard reject across Gates 1–3; Gate 4 in-place retry then fail-closed `t1_secret_quarantined` |
 
 ### Atomic `rename_page` & Mask-Based CommonMark/GFM Inline Span Scanner
 
@@ -630,7 +631,8 @@ Both listeners reuse `github.com/modelcontextprotocol/go-sdk` (`mcp.NewStreamabl
 
 | Endpoint / Tool | Scope | Parameters | Returns / Behavior |
 | :--- | :--- | :--- | :--- |
-| `POST /api/v1/blobs` | `wiki:ingest` | Streaming HTTP body + `Content-Type` | Web UI & local CLI (`lectern ingest`) archival upload endpoint. Streams attachment directly to `blobs/sha256/`, validates MIME allowlist & quotas, refreshes `mtime` (`os.Chtimes`) on dedup, returns `{blob_sha256, bytes, mime}`. |
+| `POST /api/v1/blobs` | `wiki:ingest` | Streaming HTTP body + `Content-Type` | Web UI & local CLI (`lectern ingest`) archival upload endpoint. Streams attachment directly to `blobs/sha256/`, validates MIME allowlist & quotas, scans textual blobs (`text/*`, `application/json`, `application/xml`, `+json`/`+xml` declared or sniffed) with `T1-SECRET` before commit (`400` + `SECURITY [T1-SECRET]`), refreshes `mtime` (`os.Chtimes`) on dedup, returns `{blob_sha256, bytes, mime}`. |
+| `POST /api/v1/reviews/{id}/revise` | `wiki:admin` | `{comment, path?, line?}` | Local Tier C revision endpoint (`awaiting_human` / `revision_needed` → `queued` `pr_revision`). Validates non-empty UTF-8 `comment` (≤ `16 KiB`), runs Gate 2 `T1-SECRET` scan, validates optional `path` via `CheckWorkerWritePath` + kebab-case `.md` slug, and never logs raw comment bodies in `job_events`. |
 | `wiki_get_index` | `wiki:read` | `{}` | Bounded top-level `wiki/index.md`, links to `wiki/indices/*.md`, `head_commit`, page counts, red-link count. |
 | `wiki_get_schema` | `wiki:read` | `{}` | `schema/SCHEMA.md` contents and summary of allowed types/tags/trust rules. |
 | `wiki_search` | `wiki:read` | `{query, page_type?, tags?, limit?=10, include_pending?=true}` | Sanitized tiered FTS5 BM25 hits with `snippet()`, canonical paths, aliases, and matching active proposals flagged `status: "pending"`. `include_pending=true` queries `state.db` exclusively via `idx_jobs_status` (`WHERE status IN ('queued','leased','review_queued','review_leased','commit_ready','awaiting_human','revision_needed')`) and merges in Go memory (never scanning terminal rows). |
@@ -651,7 +653,7 @@ Coordinates multi-phase job execution (`compile` → in-place `retry_t1` → `re
 | :--- | :--- | :--- |
 | `POST /internal/jobs/claim` | `{worker_id, roles: ["compile"\|"review"]}` (optional `?wait=25s` long-poll) | Enforces `max_concurrent_mutators = 1` (parallel read-only reviews allowed via `max_concurrent_reviewers = 2`). Claiming `status = 'queued'` (`phase = 'compile'`) creates/resets worktree at `base_commit`, materializes server-side `raw/` file if `ingest_source`/`propose_knowledge`, sets `status = 'leased'`, and returns `{job_id, phase, role, ephemeral_token, lease_expires, deadline, retry_diagnostics?}`. Claiming `status = 'review_queued'` (`phase = 'review'`) **preserves the compiled worktree untouched**, sets `status = 'review_leased'`, and mints a read-only `reviewer` token. |
 | `POST /internal/jobs/{id}/heartbeat` | `{worker_id}` | Extends `lease_expires` while `< deadline`; returns `{lease_expires, cancel: bool}`. |
-| `POST /internal/jobs/{id}/complete` | `{worker_id, agent_output_json}` | Revokes current ephemeral token. For `phase = 'compile'`: runs Tier 1; if diagnostics remain and `t1_retries < 2`, keeps the dirty worktree intact, increments `t1_retries`, mints a fresh `compiler` token, and returns `{outcome: "retry_t1", diagnostics, ephemeral_token, lease_expires, deadline}` for an in-place fix-up turn. On Tier 1 pass: Tier A → `commit_ready` (runs 4-step Git protocol); Tier B → preserves worktree, sets `phase = 'review'`, `status = 'review_queued'`; Tier C → pushes `review/<id>` + opens PR (`awaiting_human`). For `phase = 'review'`: `approve` → `phase = 'commit_ready'`, `status = 'commit_ready'`; `escalate_human` → Tier C PR. |
+| `POST /internal/jobs/{id}/complete` | `{worker_id, agent_output_json}` | Revokes current ephemeral token. For `phase = 'compile'`: runs Tier 1 scoped to job-touched files (`payload.RawPath` + `diff.ModifiedPaths`); if Gate 4 detects `T1-SECRET` on `payload.RawPath` or after `t1_retries >= MaxT1Retries`, wipes the tainted worktree and records `t1_secret_quarantined` without committing (reverting `pr_revision` jobs with a clean `review/<id>` branch to `revision_needed`, otherwise `failed` with review-artifact cleanup). For other Tier 1 diagnostics while `t1_retries < 2`, keeps the dirty worktree intact, increments `t1_retries`, mints a fresh `compiler` token, and returns `{outcome: "retry_t1", diagnostics, ephemeral_token, lease_expires, deadline}` for an in-place fix-up turn. On Tier 1 pass: Tier A → `commit_ready` (runs 4-step Git protocol); Tier B → preserves worktree, sets `phase = 'review'`, `status = 'review_queued'`; Tier C → pushes `review/<id>` + opens PR (`awaiting_human`). For `phase = 'review'`: `approve` → `phase = 'commit_ready'`, `status = 'commit_ready'`; `escalate_human` → Tier C PR. |
 | `POST /internal/jobs/{id}/fail` | `{worker_id, error, retryable}` | Revokes ephemeral token and executes phase-aware failure recovery (same rules as lease reaper in §8). |
 
 ### Internal Worker MCP (`/worker/mcp`, `:8081`, Ephemeral Per-Job Token)
@@ -696,8 +698,11 @@ Coordinates multi-phase job execution (`compile` → in-place `retry_t1` → `re
       │
       └── semantic / conflict job ──▶ worker agent ──▶ POST /internal/jobs/{id}/complete
                                          ▲  │            │
-                                         └──┘            ├── T1 fail & t1_retries < 2:
-                                     (in-place           │     keep dirty worktree, return `retry_t1`
+                                         └──┘            ├── Gate 4 T1-SECRET (raw/ or retries exhausted):
+                                     (in-place           │     wipe worktree, audit t1_secret_quarantined
+                                      retry_t1)          │     (pr_revision w/ clean review/<id> → revision_needed; else failed)
+                                                         ├── T1 fail & t1_retries < 2:
+                                                         │     keep dirty worktree, return `retry_t1`
                                       retry_t1)          ├── T1 exhausted / Tier C ──▶ push review/<id>, open PR (awaiting_human)
                                                          ├── Tier B ──▶ keep worktree intact:
                                                          │              phase='review', status='review_queued'
@@ -840,13 +845,13 @@ lectern/
 | `lectern backup --out <path>` | Writes a `0600` online `VACUUM INTO` snapshot of `state.db` verified with `PRAGMA integrity_check`. |
 | `lectern token create\|list\|revoke` | Manages scoped PATs with explicit `trust_level`. |
 | `lectern oauth-client add\|list\|remove` | Manages pre-registered OAuth 2.1 clients. |
-| `lectern review list\|diff\|approve\|reject` | CLI mirror of Web UI Tier C review actions (auto-detects checked-out branch in local mode or honors `--git-branch` / `LECTERN_GIT_BRANCH` and `--git-token` / `LECTERN_GIT_TOKEN`). |
+| `lectern review list\|diff\|revise\|approve\|reject` | CLI mirror of Web UI Tier C review actions, including local `pr_revision` requests (`-m`/`--comment`, bounded `--comment-file`, `--path`, `--line`). Auto-detects checked-out branch in local mode or honors `--git-branch` / `LECTERN_GIT_BRANCH` and `--git-token` / `LECTERN_GIT_TOKEN`. |
 
 ### Web UI Security & Scope
 
 Server-rendered Go templates + embedded static CSS/JS assets (zero external JS frameworks, zero CDN, zero inline scripts/styles):
 * **Wiki Browser:** Markdown rendered strictly without `html.WithUnsafe()`, passed through `bluemonday` allowlist sanitization (blocking `javascript:`/`data:` URIs and external image embeds), served with strict `Content-Security-Policy` headers (`default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`).
-* **Control Plane Views:** Upstream OIDC login, `/oauth/consent`, PAT & OAuth client management (including per-client `trust_level` controls), live worker queue & `/admin/jobs/{id}` event logs, manual consolidation trigger (M5), and Tier C review dashboard linking to GitHub PRs with Approve/Reject controls.
+* **Control Plane Views:** Upstream OIDC login, `/oauth/consent`, PAT & OAuth client management (including per-client `trust_level` controls), live worker queue & `/admin/jobs/{id}` event logs, manual consolidation trigger (M5), and Tier C review dashboard (`/reviews/{id}`) displaying `T1Diagnostics`, `PRComments`, revision request form (`POST /reviews/{id}/revise`), optional GitHub PR links, and Approve/Reject controls.
 
 ---
 

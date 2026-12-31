@@ -15,6 +15,7 @@ import (
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
+	"github.com/chhamilton/lectern/internal/workerapi"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -23,15 +24,8 @@ const maxRepoHealthItems = 50
 // EmptyInput represents a zero-parameter MCP tool call.
 type EmptyInput struct{}
 
-// PRCommentView represents one verified owner review or comment surfaced to pr_revision compiler turns.
-type PRCommentView struct {
-	Kind  string `json:"kind"`
-	ID    int64  `json:"id"`
-	State string `json:"state,omitempty"`
-	Path  string `json:"path,omitempty"`
-	Line  int    `json:"line,omitempty"`
-	Body  string `json:"body"`
-}
+// PRCommentView aliases workerapi.PRCommentView for compatibility with worker MCP callers.
+type PRCommentView = workerapi.PRCommentView
 
 // WorktreeJobPayload projects ONLY sanitized non-body job metadata for worktree_get_job.
 // Raw untrusted document bodies (raw_markdown, updated_markdown) are intentionally omitted

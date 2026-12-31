@@ -24,6 +24,16 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 	if err != nil {
 		return nil, err
 	}
+	sourceURI := strings.TrimSpace(in.SourceURI)
+	notes := strings.TrimSpace(in.Notes)
+	if secDiags := checkPreflightSecrets("wiki_submit_source", p.ActorID, p.Provider, p.AuthMethod, title,
+		preflightField{"title", title},
+		preflightField{"source_uri", sourceURI},
+		preflightField{"notes", notes},
+		preflightField{"content_markdown", in.ContentMarkdown},
+	); len(secDiags) > 0 {
+		return nil, fmt.Errorf("T1-SECRET preflight failed: %s", formatTier1Errors(secDiags))
+	}
 
 	blobSHA := strings.ToLower(strings.TrimSpace(in.BlobSHA256))
 	blobMime := strings.TrimSpace(in.BlobMime)
@@ -40,7 +50,6 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 
 	effectiveTrust := auth.ComputeEffectiveSourceTrust(p.TrustLevel, in.SourceURI, in.SelfAuthored)
 	now := c.nowUTC()
-	sourceURI := strings.TrimSpace(in.SourceURI)
 	hash8 := markdown.SHA256Hex([]byte(title + "\n" + sourceURI + "\n" + in.ContentMarkdown))[:8]
 	slug := slugify(title, "source")
 	rawPath := fmt.Sprintf("raw/%s/%s--%s.md", now.Format("2006/01"), slug, hash8)
@@ -61,7 +70,7 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 			pl.SourceURI = sourceURI
 			pl.BlobSHA256 = blobSHA
 			pl.BlobMime = blobMime
-			pl.Notes = strings.TrimSpace(in.Notes)
+			pl.Notes = notes
 		},
 	)
 }
@@ -72,6 +81,12 @@ func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, i
 	summary, err := validateInlineSubmission("summary", in.Summary, "claims_markdown", in.ClaimsMarkdown, c.MaxInlineSourceBytes)
 	if err != nil {
 		return nil, err
+	}
+	if secDiags := checkPreflightSecrets("wiki_propose_knowledge", p.ActorID, p.Provider, p.AuthMethod, summary,
+		preflightField{"summary", summary},
+		preflightField{"claims_markdown", in.ClaimsMarkdown},
+	); len(secDiags) > 0 {
+		return nil, fmt.Errorf("T1-SECRET preflight failed: %s", formatTier1Errors(secDiags))
 	}
 
 	var refTrusts []string

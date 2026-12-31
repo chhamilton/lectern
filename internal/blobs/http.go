@@ -3,7 +3,10 @@ package blobs
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
+
+	"github.com/chhamilton/lectern/internal/auth"
 )
 
 // NewUploadHandler returns an http.Handler for streaming POST /api/v1/blobs uploads.
@@ -21,7 +24,16 @@ func NewUploadHandler(store *Store) http.Handler {
 		res, err := store.PutStream(r.Context(), r.Body, r.Header.Get("Content-Type"))
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
+			var secErr *SecretDetectedError
 			switch {
+			case errors.As(err, &secErr):
+				actor, provider, authMethod := "", "", ""
+				if p := auth.PrincipalFromContext(r.Context()); p != nil {
+					actor, provider, authMethod = p.ActorID, p.Provider, p.AuthMethod
+				}
+				log.Printf("SECURITY [T1-SECRET] preflight rejected surface=post_blob actor=%q provider=%q auth=%s findings=%d detail=%q",
+					actor, provider, authMethod, len(secErr.Diagnostics), secErr.Detail())
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": secErr.Error()})
 			case errors.Is(err, ErrUnsupportedMIME):
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})
 			case errors.Is(err, ErrEmptyBlob):

@@ -452,6 +452,30 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 		t.Fatalf("local review approve failed: %d %s %s", code, out, errOut)
 	}
 
+	// Test `lectern review revise` in both --server and --data-dir modes plus mutual exclusion & diff output.
+	idRevSrv := seedTierC("cli-rev-srv", "CLI Revise Server")
+	idRevLoc := seedTierC("cli-rev-loc", "CLI Revise Local")
+	commentFile := filepath.Join(t.TempDir(), "comment.txt")
+	_ = os.WriteFile(commentFile, []byte("Revision from file"), 0o644)
+	for _, badArgs := range [][]string{
+		{"review", "revise"},
+		{"review", "revise", "-m", "a", "--comment-file", commentFile, idRevLoc},
+		{"review", "revise", "--comment-file", filepath.Join(t.TempDir(), "missing.txt"), idRevLoc},
+	} {
+		if code, _, _ := execRun(t, badArgs...); code == 0 {
+			t.Fatalf("expected error for %v", badArgs)
+		}
+	}
+	if code, out, errOut := execRun(t, "review", "revise", "--server", srvURL, "--token", adminTok, "-m", "Expand section", "--path", "wiki/concepts/cli-rev-srv.md", "--line", "3", idRevSrv); code != 0 || !strings.Contains(out, "queued revision for "+idRevSrv) {
+		t.Fatalf("remote review revise failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "revise", "--data-dir", dataDir, "--comment-file", commentFile, "--json", idRevLoc); code != 0 || !strings.Contains(out, `"status": "queued"`) {
+		t.Fatalf("local review revise failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "diff", "--data-dir", dataDir, idRevLoc); code != 0 || !strings.Contains(out, "Comment [owner_review]: Revision from file") {
+		t.Fatalf("local review diff missing owner_review comment: %d %s %s", code, out, errOut)
+	}
+
 	// M3-P1-2: CLI `review diff --server` MUST escape path traversal characters in jobID (`../healthz` -> 404, not /healthz)!
 	if code, out, errOut := execRun(t, "review", "diff", "--server", srvURL, "--token", adminTok, "../../healthz"); code == 0 {
 		t.Fatalf("M3-P1-2: expected escaped path traversal jobID to fail with 404, got code=0 out=%q err=%q", out, errOut)
@@ -844,5 +868,27 @@ func TestV9Audit_P21_P22_AdoptGitTokenEnvInitBranchAndMissingLocalFrom(t *testin
 	t.Setenv("LECTERN_GIT_TOKEN", tok)
 	if code, out, errOut := execRun(t, "adopt", "--data-dir", t.TempDir(), "--from", srv.URL+"/wiki.git"); code != 0 {
 		t.Fatalf("ADOPT-P2-1: expected LECTERN_GIT_TOKEN to authenticate adopt, code=%d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+}
+
+func TestR10_P2_1_ReviewReviseUpfrontAndBoundedCommentFile(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "nonexistent", "lectern", "data")
+
+	// Empty comment fails fast BEFORE opening SQLite/Git or dialing --server.
+	if code, _, errOut := execRun(t, "review", "revise", "--data-dir", missingDir, "job-1"); code == 0 || !strings.Contains(strings.ToLower(errOut), "comment") {
+		t.Fatalf("R10-P2-1: expected upfront missing-comment error (local), code=%d err=%q", code, errOut)
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("R10-P2-1: empty comment must fail before creating/opening --data-dir %s", missingDir)
+	}
+	if code, _, errOut := execRun(t, "review", "revise", "--server", "http://127.0.0.1:1", "--token", "tok", "job-1"); code == 0 || !strings.Contains(strings.ToLower(errOut), "comment") {
+		t.Fatalf("R10-P2-1: expected upfront missing-comment error (remote), code=%d err=%q", code, errOut)
+	}
+
+	// Oversized --comment-file fails fast with size-limit error BEFORE opening SQLite/Git.
+	bigFile := filepath.Join(t.TempDir(), "big-comment.txt")
+	_ = os.WriteFile(bigFile, bytes.Repeat([]byte("a"), server.MaxReviewCommentBytes+1024), 0o644)
+	if code, _, errOut := execRun(t, "review", "revise", "--data-dir", missingDir, "--comment-file", bigFile, "job-1"); code == 0 || (!strings.Contains(strings.ToLower(errOut), "limit") && !strings.Contains(strings.ToLower(errOut), "exceed")) {
+		t.Fatalf("R10-P2-1: expected upfront size-limit error for --comment-file, code=%d err=%q", code, errOut)
 	}
 }

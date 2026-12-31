@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chhamilton/lectern/internal/blobs"
 	"github.com/chhamilton/lectern/internal/github"
@@ -25,7 +26,7 @@ import (
 
 func cmdReview(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: lectern review <list|diff|approve|reject> [flags]")
+		return errors.New("usage: lectern review <list|diff|revise|approve|reject> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -35,12 +36,14 @@ func cmdReview(args []string, stdout io.Writer) error {
 		return cmdReviewList(rest, stdout)
 	case "diff":
 		return cmdReviewDiff(rest, stdout)
+	case "revise":
+		return cmdReviewRevise(rest, stdout)
 	case "approve":
 		return cmdReviewApprove(rest, stdout)
 	case "reject":
 		return cmdReviewReject(rest, stdout)
 	default:
-		return fmt.Errorf("unknown review subcommand %q (expected list, diff, approve, or reject)", sub)
+		return fmt.Errorf("unknown review subcommand %q (expected list, diff, revise, approve, or reject)", sub)
 	}
 }
 
@@ -169,7 +172,95 @@ func cmdReviewDiff(args []string, stdout io.Writer) error {
 	if diff.ReviewNotes != "" {
 		_, _ = fmt.Fprintf(stdout, "Notes:     %s\n", diff.ReviewNotes)
 	}
+	for _, d := range diff.T1Diagnostics {
+		_, _ = fmt.Fprintf(stdout, "T1 [%s/%s] %s: %s\n", d.Severity, d.RuleID, d.Path, d.Message)
+	}
+	for _, cm := range diff.PRComments {
+		loc := cm.Path
+		if loc != "" && cm.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", loc, cm.Line)
+		}
+		if loc != "" {
+			_, _ = fmt.Fprintf(stdout, "Comment [%s] %s: %s\n", cm.Kind, loc, cm.Body)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "Comment [%s]: %s\n", cm.Kind, cm.Body)
+		}
+	}
 	_, _ = fmt.Fprintf(stdout, "\n%s", diff.UnifiedDiff)
+	return nil
+}
+
+func cmdReviewRevise(args []string, stdout io.Writer) error {
+	fs := newFlagSet("review revise")
+	tf := bindReviewTargetFlags(fs)
+	comment := fs.String("comment", "", "revision instructions for the worker")
+	fs.StringVar(comment, "m", "", "shorthand for --comment")
+	commentFile := fs.String("comment-file", "", "read revision instructions from a regular UTF-8 file")
+	targetPath := fs.String("path", "", "optional wiki/ target path for the revision instruction")
+	line := fs.Int("line", 0, "optional line number (requires --path)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: lectern review revise [flags] <change-id>")
+	}
+	var commentSet, commentFileSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "comment", "m":
+			commentSet = true
+		case "comment-file":
+			commentFileSet = true
+		}
+	})
+	if commentSet && commentFileSet {
+		return errors.New("--comment/-m and --comment-file are mutually exclusive")
+	}
+	text := *comment
+	if commentFileSet {
+		raw, err := readBoundedRegularFile(*commentFile, server.MaxReviewCommentBytes)
+		if err != nil {
+			return err
+		}
+		text = string(raw)
+	}
+	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" {
+		return errors.New("revision comment is required (pass --comment/-m or --comment-file)")
+	}
+	if len(text) > server.MaxReviewCommentBytes {
+		return fmt.Errorf("revision comment exceeds %d byte limit", server.MaxReviewCommentBytes)
+	}
+	req := server.ReviseReviewRequest{
+		Comment: text,
+		Path:    *targetPath,
+		Line:    *line,
+	}
+	jobID := strings.TrimSpace(fs.Arg(0))
+	ctx := context.Background()
+
+	var res *server.ReviewActionResult
+	if strings.TrimSpace(*tf.serverURL) != "" {
+		var out server.ReviewActionResult
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/revise", req, &out); err != nil {
+			return err
+		}
+		res = &out
+	} else {
+		coord, cleanup, err := openLocalReviewCoordinator(ctx, tf)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		res, err = coord.ReviseReviewJob(ctx, jobID, "cli:owner", req)
+		if err != nil {
+			return err
+		}
+	}
+
+	if *tf.jsonOutput {
+		return writePrettyJSON(stdout, res)
+	}
+	_, _ = fmt.Fprintf(stdout, "queued revision for %s (%s)\n", res.ChangeID, res.Status)
 	return nil
 }
 
@@ -394,4 +485,31 @@ func callAdminAPIJSON(ctx context.Context, serverURL, token, method, path string
 		return json.Unmarshal(data, respDst)
 	}
 	return nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular non-symlink file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		return nil, fmt.Errorf("%s changed or is not a regular file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("revision comment exceeds %d byte limit", maxBytes)
+	}
+	return raw, nil
 }

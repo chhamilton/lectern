@@ -674,3 +674,90 @@ func TestM3P01_M3P14_M3P23_StateGuardsAndFixedWidthTimestamps(t *testing.T) {
 		t.Fatalf("M3-P1-4: terminal merged job status was overwritten to %q", mergedRec.Status)
 	}
 }
+
+func TestScheduleOwnerReviewRevisionAndSecretQuarantine(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.ScheduleOwnerReviewRevision(ctx, "missing", "owner", `{}`, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	j1, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat", AuthMethod: "pat",
+		TrustLevel: "owner_trusted", Summary: "Revise A", PayloadJSON: `{}`, BaseCommit: "sha1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ScheduleOwnerReviewRevision(ctx, j1.ID, "", `{}`, false); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition on queued job, got %v", err)
+	}
+	if err := db.MarkJobAwaitingHuman(ctx, j1.ID, "server", "review/"+j1.ID, "", 0, "tier c"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ScheduleOwnerReviewRevision(ctx, j1.ID, "", `{"comment":"private body"}`, true); err != nil {
+		t.Fatalf("ScheduleOwnerReviewRevision from awaiting_human failed: %v", err)
+	}
+	got, events, err := db.GetJob(ctx, j1.ID)
+	if err != nil || got.Status != StatusQueued || got.JobType != JobTypePRRevision || got.PRRevisionCount != 1 {
+		t.Fatalf("unexpected revised job state: %+v err=%v", got, err)
+	}
+	lastEv := events[len(events)-1]
+	if lastEv.EventType != "pr_revision_queued" || lastEv.Actor != "cli:owner" || strings.Contains(lastEv.Detail, "private body") {
+		t.Fatalf("unexpected pr_revision_queued event: %+v", lastEv)
+	}
+
+	if err := db.MarkJobAwaitingHuman(ctx, j1.ID, "server", "review/"+j1.ID, "", 0, "tier c again"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkJobRevisionCapReached(ctx, j1.ID, 1, 1, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ScheduleOwnerReviewRevision(ctx, j1.ID, "oidc:owner@example.com", `{}`, false); err != nil {
+		t.Fatalf("ScheduleOwnerReviewRevision from revision_needed failed: %v", err)
+	}
+	got2, _, _ := db.GetJob(ctx, j1.ID)
+	if got2.Status != StatusQueued || got2.PRRevisionCount != 2 {
+		t.Fatalf("expected queued rev count 2, got %+v", got2)
+	}
+
+	claimed, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: time.Minute})
+	if err != nil || claimed == nil || claimed.ID != j1.ID {
+		t.Fatalf("ClaimNextJob failed: %+v %v", claimed, err)
+	}
+	if err := db.MarkJobSecretQuarantined(ctx, j1.ID, "server", StatusQueued, "bad", nil); err == nil {
+		t.Fatal("expected error for invalid quarantine target status")
+	}
+	if err := db.MarkJobSecretQuarantined(ctx, j1.ID, "server", StatusRevisionNeeded, "T1-SECRET quarantine: rev preserved", map[string]any{"worktree_wiped": true, "review_branch_preserved": true}); err != nil {
+		t.Fatalf("MarkJobSecretQuarantined(revision_needed) failed: %v", err)
+	}
+	gotR, evR, _ := db.GetJob(ctx, j1.ID)
+	if gotR.Status != StatusRevisionNeeded || !strings.Contains(gotR.LastError, "T1-SECRET") {
+		t.Fatalf("unexpected revision_needed quarantined job: %+v", gotR)
+	}
+	if evR[len(evR)-1].EventType != "t1_secret_quarantined" {
+		t.Fatalf("expected t1_secret_quarantined event, got %+v", evR[len(evR)-1])
+	}
+
+	// Re-claim and verify terminal StatusFailed quarantine transition.
+	if err := db.ScheduleOwnerReviewRevision(ctx, j1.ID, "oidc:owner@example.com", `{}`, false); err != nil {
+		t.Fatalf("ScheduleOwnerReviewRevision after quarantine failed: %v", err)
+	}
+	if claimed2, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w2", Roles: []string{"compile"}, LeaseDuration: time.Minute}); err != nil || claimed2 == nil || claimed2.ID != j1.ID {
+		t.Fatalf("re-claim after quarantine failed: %+v %v", claimed2, err)
+	}
+	if err := db.MarkJobSecretQuarantined(ctx, j1.ID, "server", StatusFailed, "T1-SECRET quarantine: redacted", map[string]any{"worktree_wiped": true}); err != nil {
+		t.Fatalf("MarkJobSecretQuarantined(failed) failed: %v", err)
+	}
+	gotQ, evQ, _ := db.GetJob(ctx, j1.ID)
+	if gotQ.Status != StatusFailed || !strings.Contains(gotQ.LastError, "T1-SECRET") {
+		t.Fatalf("unexpected quarantined job: %+v", gotQ)
+	}
+	if evQ[len(evQ)-1].EventType != "t1_secret_quarantined" {
+		t.Fatalf("expected t1_secret_quarantined event, got %+v", evQ[len(evQ)-1])
+	}
+}
