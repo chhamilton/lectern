@@ -382,6 +382,107 @@ printf '{"response":"{\\"verdict\\":\\"approve\\",\\"summary\\":\\"agy preset re
 	}
 }
 
+func TestM3P01_And_M3P21_RunnerHeartbeatCancelSkipsFailAndAgyCompilerJSONStdinAuthAllowlist(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. M3-P0-1: When server /heartbeat returns Cancel: true, Runner MUST cancel turn and NOT call /fail!
+	var failCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/jobs/claim", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(workerapi.ClaimResponse{
+			JobID:          "job-hb-cancel",
+			JobType:        state.JobTypeIngestSource,
+			Phase:          state.PhaseCompile,
+			Role:           auth.RoleCompiler,
+			EphemeralToken: "lectern_job_1",
+		})
+	})
+	mux.HandleFunc("POST /internal/jobs/job-hb-cancel/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(workerapi.HeartbeatResponse{Cancel: true})
+	})
+	mux.HandleFunc("POST /internal/jobs/job-hb-cancel/fail", func(w http.ResponseWriter, _ *http.Request) {
+		failCalls++
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	runner, err := NewRunner(RunnerConfig{
+		ServerBaseURL:     "http://" + ln.Addr().String(),
+		WorkerID:          "w1",
+		WorkerSecret:      "sec",
+		HTTPClient:        &http.Client{Timeout: 5 * time.Second},
+		HeartbeatInterval: 10 * time.Millisecond,
+		Executor:          &waitCancelExecutor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = runner.RunOnce(ctx)
+	if failCalls != 0 {
+		t.Fatalf("M3-P0-1: expected 0 /fail calls when server heartbeat returned Cancel:true, got %d", failCalls)
+	}
+
+	// 2. M3-P2-1: HarnessAgy compiler turn passes --output-format json, feeds RetryDiagnostics on stdin (not argv),
+	// and copyMinimalAgyAuthFiles copies only allowlisted credential files!
+	authDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(authDir, "oauth_creds.json"), []byte(`{"token":"ok"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(authDir, "random_host_notes.txt"), []byte(`secret host note`), 0o600)
+
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-compiler")
+	script := `#!/bin/sh
+set -e
+if [ -f "$HOME/.gemini/random_host_notes.txt" ]; then echo "non-allowlisted file copied from AgyAuthDir" >&2; exit 1; fi
+if [ ! -f "$HOME/.gemini/oauth_creds.json" ]; then echo "missing allowlisted oauth_creds.json" >&2; exit 1; fi
+case "$*" in
+  *"SECRET_DIAG_SENTINEL"*) echo "diagnostic prompt leaked in argv" >&2; exit 1 ;;
+esac
+case "$*" in
+  *"--output-format json"*) ;;
+  *) echo "missing --output-format json on compiler turn: $*" >&2; exit 1 ;;
+esac
+stdin_data="$(cat)"
+case "$stdin_data" in
+  *"SECRET_DIAG_SENTINEL"*) ;;
+  *) echo "missing prompt/diagnostics on stdin" >&2; exit 1 ;;
+esac
+printf '{"response":"{\\"summary\\":\\"agy compiler summary ok\\"}"}\n'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := (&CommandExecutor{
+		Harness:    HarnessAgy,
+		AgyBinary:  fakeAgy,
+		AgyAuthDir: authDir,
+	}).ExecuteTurn(ctx, TurnInput{
+		JobID:       "job-agy-comp",
+		JobType:     state.JobTypeIngestSource,
+		Phase:       state.PhaseCompile,
+		Role:        auth.RoleCompiler,
+		AttemptTurn: 1,
+		RetryDiagnostics: []markdown.Diagnostic{
+			{RuleID: "T1-HEADING", Path: "wiki/concepts/a.md", Severity: markdown.SeverityError, Message: "SECRET_DIAG_SENTINEL"},
+		},
+	})
+	if err != nil || out.Summary != "agy compiler summary ok" {
+		t.Fatalf("M3-P2-1: expected non-empty agy compiler summary with stdin prompt & auth allowlist, got out=%+v err=%v", out, err)
+	}
+}
+
+type waitCancelExecutor struct{}
+
+func (w *waitCancelExecutor) ExecuteTurn(ctx context.Context, _ TurnInput) (*TurnOutput, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 type failingOnceExecutor struct {
 	calls int
 	done  chan struct{}

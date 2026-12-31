@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // Job types.
@@ -290,7 +289,7 @@ func (db *DB) EnqueueJob(ctx context.Context, opts EnqueueJobOpts) (*JobRecord, 
 		escInt = 1
 	}
 	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO jobs (
@@ -357,7 +356,7 @@ func (db *DB) ReserveFastPathJob(ctx context.Context, opts FastPathCommitOpts) (
 	}
 	targetsJSON, _ := json.Marshal(targets)
 	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO jobs (
@@ -416,7 +415,7 @@ func (db *DB) PromoteReservedJobToQueued(ctx context.Context, jobID string, opts
 		escInt = 1
 	}
 	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 
 	_, err = tx.ExecContext(ctx, `
 		UPDATE jobs
@@ -481,7 +480,7 @@ func (db *DB) recordFastPathJob(ctx context.Context, opts FastPathCommitOpts, st
 		errNull = sql.NullString{String: lastErr, Valid: true}
 	}
 	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE jobs
@@ -598,11 +597,12 @@ func (db *DB) ListCommitReadyJobs(ctx context.Context) ([]JobRecord, error) {
 }
 
 // ListWorktreeHoldingJobIDs returns the set of job IDs whose active status legitimately retains a directory under worktrees/.
+// Idle Tier C human-review jobs ('awaiting_human', 'revision_needed') persist exclusively on refs/heads/review/<job_id>.
 func (db *DB) ListWorktreeHoldingJobIDs(ctx context.Context) (map[string]struct{}, error) {
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT id
 		FROM jobs
-		WHERE status IN ('leased','review_queued','review_leased','commit_ready','awaiting_human','revision_needed')
+		WHERE status IN ('leased','review_queued','review_leased','commit_ready')
 	`)
 	if err != nil {
 		return nil, err

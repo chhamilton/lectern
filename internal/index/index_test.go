@@ -385,19 +385,6 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 		t.Fatalf("expected 1 unresolved red link after deleting target, got %+v %v", red, err)
 	}
 
-	// Corrupt wiki file returns error in RebuildFull, ApplyIncremental, and GenerateIndices.
-	corrupt := filepath.Join(repo, "wiki/concepts/bad.md")
-	_ = os.WriteFile(corrupt, []byte("no frontmatter\n"), 0o644)
-	if err := db.RebuildFull(ctx, repo, "s3"); err == nil {
-		t.Fatal("expected RebuildFull error on corrupt file")
-	}
-	if err := db.ApplyIncremental(ctx, repo, "s3", []FileChange{{Status: "A", Path: "wiki/concepts/bad.md"}}); err == nil {
-		t.Fatal("expected ApplyIncremental error on corrupt file")
-	}
-	if _, err := GenerateIndices(repo); err == nil {
-		t.Fatal("expected GenerateIndices error on corrupt file")
-	}
-
 	// AppendMonthlyLog with zero timestamp and pre-existing file missing trailing newline.
 	logAbs := filepath.Join(repo, "wiki/logs", time.Now().UTC().Format("2006-01")+".md")
 	_ = os.MkdirAll(filepath.Dir(logAbs), 0o755)
@@ -498,5 +485,45 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 	}
 	if outEdges, err := bootDB.GetOutgoingLinks(ctx, "wiki/concepts/c1.md"); err != nil || len(outEdges) != 1 || outEdges[0].Resolved {
 		t.Fatalf("GetOutgoingLinks = %+v, %v", outEdges, err)
+	}
+}
+
+func TestM3P03_MalformedMarkdownFaultToleranceInGenerateAndIndex(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, d := range []string{"wiki/concepts", "wiki/entities", "wiki/sources", "wiki/syntheses", "wiki/hubs", "wiki/indices"} {
+		_ = os.MkdirAll(filepath.Join(repo, d), 0o755)
+	}
+	writeMD(t, repo, "wiki/concepts/valid.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-31", Sources: []string{},
+		Status: "stub", Summary: "Valid surviving concept.", Tags: []string{"ok"}, Title: "Valid Concept", Type: "concept", Updated: "2026-12-31",
+	}, "# Valid Concept\n\nSearchable valid content.\n")
+	// Malformed YAML frontmatter merged externally onto main via GitHub PR.
+	_ = os.WriteFile(filepath.Join(repo, "wiki/concepts/broken.md"), []byte("---\ntitle: [unclosed\n---\n# Broken\n"), 0o644)
+
+	if _, err := GenerateIndices(repo); err != nil {
+		t.Fatalf("M3-P0-3 GenerateIndices should skip malformed page on main instead of failing: %v", err)
+	}
+
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.RebuildFull(ctx, repo, "sha-1"); err != nil {
+		t.Fatalf("M3-P0-3 RebuildFull should skip malformed page instead of crash-looping startup: %v", err)
+	}
+	if err := db.ApplyIncremental(ctx, repo, "sha-2", []FileChange{{Status: "M", Path: "wiki/concepts/broken.md"}}); err != nil {
+		t.Fatalf("M3-P0-3 ApplyIncremental should skip malformed page and advance SHA: %v", err)
+	}
+	var gotSHA string
+	_ = db.Reader.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'indexed_commit_sha'`).Scan(&gotSHA)
+	if gotSHA != "sha-2" {
+		t.Fatalf("expected indexed_commit_sha=sha-2, got %q", gotSHA)
+	}
+	hits, err := db.Search(ctx, SearchOpts{Query: "Searchable valid", Limit: 5})
+	if err != nil || len(hits) != 1 || hits[0].Path != "wiki/concepts/valid.md" {
+		t.Fatalf("expected valid.md indexed cleanly alongside broken.md, got %+v (%v)", hits, err)
 	}
 }

@@ -52,6 +52,28 @@ const reviewerVerdictJSONSchema = `{
   }
 }`
 
+const compilerSummaryJSONSchema = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary"],
+  "properties": {
+    "summary": { "type": "string" }
+  }
+}`
+
+// allowedAgyAuthFilenames restricts copyMinimalAgyAuthFiles to credential/account token files,
+// preventing arbitrary top-level host files (such as GEMINI.md, settings.json, or mcp_config.json)
+// from leaking into the worker's isolated HOME/.gemini directory.
+var allowedAgyAuthFilenames = map[string]bool{
+	"oauth_creds.json":     true,
+	"google_accounts.json": true,
+	"accounts.json":        true,
+	"credentials.json":     true,
+	"auth.json":            true,
+	"installation_id":      true,
+}
+
 // TurnInput carries per-turn context for a leased worker job (initial turn or in-place retry_t1).
 type TurnInput struct {
 	JobID            string
@@ -240,6 +262,10 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 	if err := os.WriteFile(schemaPath, []byte(reviewerVerdictJSONSchema), 0o600); err != nil {
 		return nil, err
 	}
+	compSchemaPath := filepath.Join(sandboxRoot, "compiler_schema.json")
+	if err := os.WriteFile(compSchemaPath, []byte(compilerSummaryJSONSchema), 0o600); err != nil {
+		return nil, err
+	}
 	outJSONPath := filepath.Join(sandboxRoot, "output.json")
 
 	var cmd *exec.Cmd
@@ -250,8 +276,13 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 		if agyBin == "" {
 			agyBin = "agy"
 		}
+		activeSchema := compSchemaPath
+		if in.Role == "reviewer" {
+			activeSchema = schemaPath
+		}
 		args := []string{
-			"-p", promptText,
+			"--print",
+			"--input-format", "text",
 			"--mode", "auto",
 			"--sandbox",
 			"--disable-slash-commands",
@@ -263,10 +294,9 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 		if eff := strings.TrimSpace(ce.AgyEffort); eff != "" {
 			args = append(args, "--effort", eff)
 		}
-		if in.Role == "reviewer" {
-			args = append(args, "--output-format", "json", "--json-schema", schemaPath)
-		}
+		args = append(args, "--output-format", "json", "--json-schema", activeSchema)
 		cmd = exec.CommandContext(ctx, agyBin, args...)
+		cmd.Stdin = strings.NewReader(promptText)
 	}
 	cmd.Dir = workDir
 	cmd.Env = ce.buildScrubbedEnv(homeDir, sandboxRoot, mcpCfgPath, agySettingsPath, schemaPath, promptPath, outJSONPath, in)
@@ -289,10 +319,18 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 	}
 
 	var parsed struct {
-		Summary string `json:"summary"`
+		Summary  string `json:"summary"`
+		Response string `json:"response"`
 	}
 	if len(agentJSON) > 0 {
 		_ = json.Unmarshal(agentJSON, &parsed)
+	}
+	summaryText := strings.TrimSpace(parsed.Summary)
+	if summaryText == "" && strings.TrimSpace(parsed.Response) != "" {
+		summaryText = strings.Join(strings.Fields(parsed.Response), " ")
+		if len(summaryText) > 200 {
+			summaryText = summaryText[:200]
+		}
 	}
 	model := strings.TrimSpace(ce.WorkerModel)
 	if model == "" || (harness == HarnessAgy && model == "cli-harness") {
@@ -307,14 +345,14 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 		}
 	}
 	return &TurnOutput{
-		Summary:     strings.TrimSpace(parsed.Summary),
+		Summary:     summaryText,
 		WorkerModel: model,
 		AgentOutput: agentJSON,
 	}, nil
 }
 
-// copyMinimalAgyAuthFiles copies top-level regular non-symlink credential files from srcDir into
-// dstGeminiDir while strictly skipping config/, plugins/, skills/, rules/, and mcp_config.json.
+// copyMinimalAgyAuthFiles copies only explicitly allowlisted regular non-symlink credential files from srcDir
+// into dstGeminiDir while strictly excluding config/, plugins/, skills/, rules/, and arbitrary host files.
 func copyMinimalAgyAuthFiles(srcDir, dstGeminiDir string) error {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
@@ -325,11 +363,11 @@ func copyMinimalAgyAuthFiles(srcDir, dstGeminiDir string) error {
 		if ent.IsDir() || ent.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		lower := strings.ToLower(name)
-		if lower == "mcp_config.json" || lower == "settings.json" {
+		if !allowedAgyAuthFilenames[strings.ToLower(name)] {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(srcDir, name))
+		srcPath := filepath.Join(srcDir, name)
+		data, rerr := markdown.ReadRegularFile(srcPath, name)
 		if rerr != nil {
 			return fmt.Errorf("read agy auth file %s: %w", name, rerr)
 		}

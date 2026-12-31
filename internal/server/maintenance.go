@@ -2,14 +2,13 @@ package server
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/workerapi"
 )
 
 // RetryCommitReadyJobs attempts to push and fast-forward any jobs preserved in commit_ready state
@@ -20,7 +19,8 @@ func (c *Coordinator) RetryCommitReadyJobs(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	completed := 0
-	for _, job := range ready {
+	for i := range ready {
+		job := &ready[i]
 		wtPath := filepath.Join(c.WorktreesRoot, job.ID)
 		if _, serr := os.Stat(wtPath); serr != nil {
 			continue
@@ -29,32 +29,11 @@ func (c *Coordinator) RetryCommitReadyJobs(ctx context.Context) (int, error) {
 		if tier == "" {
 			tier = "A"
 		}
-		summary := summarizeJob(&job)
+		summary := summarizeJob(job)
 		msg := formatJobCommitMessage("wiki: ", summary, job.SubmittedBy, job.Provider, job.AuthMethod, job.TrustLevel, job.ID, tier, "")
-		newSHA, cerr := c.commitWorktree(ctx, wtPath, "job/"+job.ID, msg, job.ID, job.SubmittedBy, tier, summary, job.TargetPaths)
-		if cerr == nil {
-			if err := c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, newSHA, job.TargetPaths); err == nil {
-				c.Deletions.Clear(job.ID)
-				completed++
-			}
-			continue
-		}
-		if errors.Is(cerr, gitops.ErrNoChanges) {
-			headSHA, _ := c.Repo.HeadSHA(ctx)
-			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
-			c.Deletions.Clear(job.ID)
-			if err := c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, job.TargetPaths); err == nil {
-				completed++
-			}
-			continue
-		}
-		var rce *gitops.RebaseConflictError
-		if errors.As(cerr, &rce) {
-			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
-			c.Deletions.Clear(job.ID)
-			if err := c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error()); err == nil {
-				c.notifyJobAvailable()
-			}
+		resp, cerr := c.commitJobWorktree(ctx, job, wtPath, tier, job.ReviewNotes, msg, summary, job.TargetPaths)
+		if cerr == nil && (resp.Outcome == workerapi.OutcomeCommitted || resp.Outcome == workerapi.OutcomeNoop) {
+			completed++
 		}
 	}
 	return completed, nil
@@ -95,7 +74,7 @@ func (c *Coordinator) cleanupFailedOrRequeuedLease(ctx context.Context, jobID, n
 			job, _, _ = c.StateDB.GetJob(ctx, jobID)
 		}
 		if job != nil {
-			c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
+			_ = c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
 		}
 		c.Deletions.Clear(jobID)
 	}

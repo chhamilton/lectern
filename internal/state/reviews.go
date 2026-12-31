@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"time"
 )
 
 // ListHumanReviewJobs returns all Tier C jobs waiting for human approval or manual revision
@@ -39,7 +38,7 @@ func (db *DB) UpdateJobPRMetadata(ctx context.Context, jobID, prBranch, prURL st
 	if syncErr != "" {
 		errNull = sql.NullString{String: syncErr, Valid: true}
 	}
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 	_, err := db.Writer.ExecContext(ctx, `
 		UPDATE jobs
 		SET pr_number = COALESCE(?, pr_number),
@@ -54,7 +53,7 @@ func (db *DB) UpdateJobPRMetadata(ctx context.Context, jobID, prBranch, prURL st
 
 // AdvanceJobPRCursors advances monotonic GitHub review/comment integer cursors without enqueueing a revision.
 func (db *DB) AdvanceJobPRCursors(ctx context.Context, jobID string, lastReviewID, lastCommentID, lastReviewCommentID int64) error {
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 	_, err := db.Writer.ExecContext(ctx, `
 		UPDATE jobs
 		SET last_pr_review_id = MAX(last_pr_review_id, ?),
@@ -66,6 +65,23 @@ func (db *DB) AdvanceJobPRCursors(ctx context.Context, jobID string, lastReviewI
 	return err
 }
 
+func requireSingleRowTx(ctx context.Context, tx *sql.Tx, res sql.Result, jobID string) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
+		return nil
+	}
+	var exists int
+	if qerr := tx.QueryRowContext(ctx, `SELECT 1 FROM jobs WHERE id = ?`, jobID).Scan(&exists); errors.Is(qerr, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if qerr != nil {
+		return qerr
+	}
+	return ErrInvalidTransition
+}
+
 // SchedulePRRevision transitions an awaiting_human Tier C job into a queued pr_revision compile turn,
 // incrementing pr_revision_count, resetting per-turn retry counters, and advancing monotonic PR cursors.
 func (db *DB) SchedulePRRevision(ctx context.Context, jobID, payloadJSON string, lastReviewID, lastCommentID, lastReviewCommentID int64) error {
@@ -75,7 +91,7 @@ func (db *DB) SchedulePRRevision(ctx context.Context, jobID, payloadJSON string,
 		"last_pr_review_comment_id": lastReviewCommentID,
 	}
 	return db.execJobTransition(ctx, jobID, "github-poller", "pr_revision_queued", detail, func(tx *sql.Tx, now string) error {
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET job_type = ?, phase = 'compile', status = 'queued', review_tier = 'C',
 			    payload_json = ?,
@@ -86,9 +102,12 @@ func (db *DB) SchedulePRRevision(ctx context.Context, jobID, payloadJSON string,
 			    attempts = 0, t1_retries = 0,
 			    lease_owner = NULL, lease_expires = NULL, last_error = NULL,
 			    updated_at = ?
-			WHERE id = ?
+			WHERE id = ? AND status = 'awaiting_human'
 		`, JobTypePRRevision, payloadJSON, lastReviewID, lastCommentID, lastReviewCommentID, now, jobID)
-		return err
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
 	})
 }
 
@@ -97,16 +116,19 @@ func (db *DB) SchedulePRRevision(ctx context.Context, jobID, payloadJSON string,
 func (db *DB) MarkJobRevisionCapReached(ctx context.Context, jobID string, lastReviewID, lastCommentID, lastReviewCommentID int64, maxRevisions int) error {
 	detail := map[string]any{"max_pr_revisions": maxRevisions}
 	return db.execJobTransition(ctx, jobID, "github-poller", "pr_revision_cap_reached", detail, func(tx *sql.Tx, now string) error {
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = ?,
 			    last_pr_review_id = MAX(last_pr_review_id, ?),
 			    last_pr_comment_id = MAX(last_pr_comment_id, ?),
 			    last_pr_review_comment_id = MAX(last_pr_review_comment_id, ?),
 			    updated_at = ?
-			WHERE id = ?
+			WHERE id = ? AND status = 'awaiting_human'
 		`, StatusRevisionNeeded, lastReviewID, lastCommentID, lastReviewCommentID, now, jobID)
-		return err
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
 	})
 }
 
@@ -114,13 +136,16 @@ func (db *DB) MarkJobRevisionCapReached(ctx context.Context, jobID string, lastR
 func (db *DB) MarkJobMerged(ctx context.Context, jobID, actor, resultCommit string) error {
 	detail := map[string]any{"result_commit": resultCommit}
 	return db.execJobTransition(ctx, jobID, actor, "merged", detail, func(tx *sql.Tx, now string) error {
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET phase = 'commit_ready', status = ?, review_tier = 'C', result_commit = ?,
 			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
-			WHERE id = ?
+			WHERE id = ? AND status IN ('awaiting_human', 'revision_needed')
 		`, StatusMerged, resultCommit, now, jobID)
-		return err
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
 	})
 }
 
@@ -132,13 +157,16 @@ func (db *DB) MarkJobRejected(ctx context.Context, jobID, actor, reason string) 
 		notesNull = sql.NullString{String: reason, Valid: true}
 	}
 	return db.execJobTransition(ctx, jobID, actor, "rejected", detail, func(tx *sql.Tx, now string) error {
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = ?, review_notes = COALESCE(?, review_notes),
 			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
-			WHERE id = ?
+			WHERE id = ? AND status IN ('awaiting_human', 'revision_needed')
 		`, StatusRejected, notesNull, now, jobID)
-		return err
+		if err != nil {
+			return err
+		}
+		return requireSingleRowTx(ctx, tx, res, jobID)
 	})
 }
 

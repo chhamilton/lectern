@@ -10,8 +10,8 @@ import (
 )
 
 var (
-	externalImgSyntaxRe = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 	atMentionRe         = regexp.MustCompile(`(^|[\s(])@([A-Za-z0-9_-]+)`)
+	externalImgSyntaxRe = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 )
 
 // PRBodyInput provides structured metadata rendered into a Tier C GitHub Pull Request description.
@@ -38,7 +38,7 @@ type PRBodyInput struct {
 }
 
 // FormatTierCPRBody renders a structured, sanitized Tier C PR description with provenance,
-// diff metrics, cited raw/ sources, and Tier B findings (neutralizing @mentions and external image beacons).
+// diff metrics, cited raw/ sources, and Tier B findings (neutralizing @mentions, raw HTML, and image beacons).
 func FormatTierCPRBody(in PRBodyInput) string {
 	var b strings.Builder
 	b.WriteString("## Lectern Tier C Human Review\n\n")
@@ -53,7 +53,7 @@ func FormatTierCPRBody(in PRBodyInput) string {
 	if in.RevisionCount > 0 {
 		fmt.Fprintf(&b, "| **PR Revisions** | `%d` |\n", in.RevisionCount)
 	}
-	fmt.Fprintf(&b, "| **Escalation Reason** | %s |\n\n", SanitizeUntrustedPRProse(in.EscalationReason))
+	fmt.Fprintf(&b, "| **Escalation Reason** | %s |\n\n", sanitizeTableCellProse(in.EscalationReason))
 
 	b.WriteString("### Diff Metrics\n\n")
 	fmt.Fprintf(&b, "- **Pages Modified:** `%d` (`%d` existing)\n", in.PagesModified, in.ExistingWikiModified)
@@ -104,26 +104,58 @@ func FormatTierCPRBody(in PRBodyInput) string {
 	return b.String()
 }
 
-// SanitizeUntrustedPRProse strips Markdown image embeds and neutralizes @mentions
-// so untrusted payloads cannot inject tracking pixels or spam GitHub notifications.
-func SanitizeUntrustedPRProse(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = externalImgSyntaxRe.ReplaceAllString(s, "[image-stripped]")
-	s = strings.ReplaceAll(s, "<img", "&lt;img")
-	s = strings.ReplaceAll(s, "<IMG", "&lt;IMG")
-	s = atMentionRe.ReplaceAllString(s, "$1`@$2`")
-	s = strings.TrimSpace(s)
-	if len(s) > 600 {
-		s = s[:600] + "..."
+// SanitizePRTitle strips newlines and ASCII control characters from a PR title and bounds its length.
+func SanitizePRTitle(s string) string {
+	s = stripControlChars(s)
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 200 {
+		s = s[:200]
 	}
 	return s
 }
 
+// SanitizeUntrustedPRProse neutralizes all raw HTML tags (`<`/`>`), inline and reference Markdown image syntax (`![`),
+// and unbalanced backticks before wrapping `@mentions` in balanced code spans.
+func SanitizeUntrustedPRProse(s string) string {
+	s = stripControlChars(s)
+	// Replace pre-existing backticks first so untrusted text can never close our `@mention` code span.
+	s = strings.ReplaceAll(s, "`", "'")
+	// Disable all raw HTML tags (<Img>, <picture>, <source>, <svg>, etc.) regardless of casing.
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	// Strip standard Markdown image embeds completely and neutralize any remaining inline/reference `![` syntax.
+	s = externalImgSyntaxRe.ReplaceAllString(s, "[external-image-stripped]")
+	s = strings.ReplaceAll(s, "![", `\[`)
+	s = atMentionRe.ReplaceAllString(s, "$1`@$2`")
+	s = strings.TrimSpace(s)
+	if len(s) > 600 {
+		// Ensure truncation never splits inside a newly inserted `@mention` backtick pair.
+		s = s[:600]
+		if strings.Count(s, "`")%2 != 0 {
+			s += "`"
+		}
+		s += "..."
+	}
+	return s
+}
+
+func sanitizeTableCellProse(s string) string {
+	clean := SanitizeUntrustedPRProse(s)
+	return strings.ReplaceAll(clean, "|", `\|`)
+}
+
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func sanitizeCodeSpan(s string) string {
+	s = stripControlChars(s)
 	s = strings.ReplaceAll(s, "`", "")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "|", "/")
 	return strings.TrimSpace(s)
 }

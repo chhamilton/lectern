@@ -87,7 +87,8 @@ func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error
 		}
 		pg, perr := markdown.ParseWikiPage(rel, data)
 		if perr != nil {
-			return fmt.Errorf("index %s: %w", rel, perr)
+			// Fault-tolerant post-commit indexing: skip malformed files on main so server startup never crash-loops.
+			continue
 		}
 		if err := upsertPageTx(ctx, tx, pg, func(target string) (bool, error) {
 			_, ok := existingTargets[target]
@@ -146,7 +147,9 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 		}
 		pg, perr := markdown.ParseWikiPage(ch.Path, data)
 		if perr != nil {
-			return fmt.Errorf("parse %s: %w", ch.Path, perr)
+			// Remove any stale indexed row for a corrupted file on main and continue advancing indexed_commit_sha.
+			_, _ = tx.ExecContext(ctx, `DELETE FROM pages WHERE path = ?`, ch.Path)
+			continue
 		}
 		targetCache[ch.Path] = true
 		if err := upsertPageTx(ctx, tx, pg, resolveTarget); err != nil {

@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/markdown"
@@ -169,6 +171,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 
 	for turn := 0; ; turn++ {
 		turnCtx, cancelTurn := context.WithCancel(ctx)
+		var canceledByServer atomic.Bool
 		hbDone := make(chan struct{})
 		go func() {
 			defer close(hbDone)
@@ -181,6 +184,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 				case <-ticker.C:
 					hbResp, herr := r.sendHeartbeat(turnCtx, claim.JobID)
 					if herr == nil && hbResp != nil && hbResp.Cancel {
+						canceledByServer.Store(true)
 						cancelTurn()
 						return
 					}
@@ -204,13 +208,17 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 		<-hbDone
 
 		if err != nil {
-			_ = r.sendFail(context.Background(), claim.JobID, err.Error(), true)
+			if !canceledByServer.Load() && ctx.Err() == nil {
+				_ = r.sendFail(context.Background(), claim.JobID, err.Error(), true)
+			}
 			return err
 		}
 
 		compResp, cerr := r.sendComplete(ctx, claim.JobID, turnOut)
 		if cerr != nil {
-			_ = r.sendFail(context.Background(), claim.JobID, cerr.Error(), true)
+			if !canceledByServer.Load() && ctx.Err() == nil {
+				_ = r.sendFail(context.Background(), claim.JobID, cerr.Error(), true)
+			}
 			return cerr
 		}
 		if compResp.Outcome == workerapi.OutcomeRetryT1 && compResp.EphemeralToken != "" {
@@ -224,7 +232,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 
 func (r *Runner) sendHeartbeat(ctx context.Context, jobID string) (*workerapi.HeartbeatResponse, error) {
 	var out workerapi.HeartbeatResponse
-	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/heartbeat", workerapi.HeartbeatRequest{WorkerID: r.cfg.WorkerID}, &out); err != nil {
+	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+url.PathEscape(jobID)+"/heartbeat", workerapi.HeartbeatRequest{WorkerID: r.cfg.WorkerID}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -238,14 +246,14 @@ func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOu
 		payload.AgentOutputJSON = turnOut.AgentOutput
 	}
 	var out workerapi.CompleteResponse
-	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/complete", payload, &out); err != nil {
+	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+url.PathEscape(jobID)+"/complete", payload, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (r *Runner) sendFail(ctx context.Context, jobID, errMsg string, retryable bool) error {
-	_, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/fail", workerapi.FailRequest{
+	_, err := r.postControlJSON(ctx, "/internal/jobs/"+url.PathEscape(jobID)+"/fail", workerapi.FailRequest{
 		WorkerID:  r.cfg.WorkerID,
 		Error:     errMsg,
 		Retryable: retryable,

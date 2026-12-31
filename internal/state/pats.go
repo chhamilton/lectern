@@ -22,8 +22,12 @@ const PATPrefix = "lectern_pat_"
 // PATLastUsedThrottle bounds how frequently VerifyBearer writes last_used_at to the synchronous=FULL writer pool.
 const PATLastUsedThrottle = 5 * time.Minute
 
-// ErrNotFound is returned when a requested PAT or job record does not exist.
-var ErrNotFound = errors.New("record not found")
+// Sentinel errors for state.db lookups and state-machine guards.
+var (
+	ErrNotFound          = errors.New("record not found")
+	ErrLeaseConflict     = errors.New("job lease owner or status mismatch")
+	ErrInvalidTransition = errors.New("invalid job state transition")
+)
 
 // CreatePATOpts configures PAT generation.
 type CreatePATOpts struct {
@@ -91,11 +95,11 @@ func (db *DB) CreatePAT(ctx context.Context, opts CreatePATOpts) (string, *PATRe
 	tokenHash := markdown.SHA256Hex([]byte(rawToken))
 
 	now := db.nowUTC()
-	createdAt := now.Format(time.RFC3339Nano)
+	createdAt := FormatTimestamp(now)
 	var expiresAt sql.NullString
 	var expiresOut string
 	if opts.TTL > 0 {
-		expiresOut = now.Add(opts.TTL).Format(time.RFC3339Nano)
+		expiresOut = FormatTimestamp(now.Add(opts.TTL))
 		expiresAt = sql.NullString{String: expiresOut, Valid: true}
 	}
 
@@ -168,7 +172,7 @@ func (db *DB) VerifyBearer(ctx context.Context, rawToken string) (*auth.Principa
 		}
 	}
 	if shouldTouch {
-		_, _ = db.Writer.ExecContext(ctx, `UPDATE pat_tokens SET last_used_at = ? WHERE id = ?`, now.Format(time.RFC3339Nano), id)
+		_, _ = db.Writer.ExecContext(ctx, `UPDATE pat_tokens SET last_used_at = ? WHERE id = ?`, FormatTimestamp(now), id)
 	}
 
 	return &auth.Principal{
@@ -213,7 +217,7 @@ func (db *DB) ListPATs(ctx context.Context) ([]PATRecord, error) {
 
 // RevokePAT marks a PAT revoked by ID or label.
 func (db *DB) RevokePAT(ctx context.Context, idOrLabel string) error {
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 	res, err := db.Writer.ExecContext(ctx, `
 		UPDATE pat_tokens SET revoked_at = COALESCE(revoked_at, ?)
 		WHERE id = ? OR label = ?

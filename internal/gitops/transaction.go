@@ -155,6 +155,11 @@ func (r *Repo) commitWorktreeAttempt(ctx context.Context, opts CommitWorktreeOpt
 	if ahead == 0 {
 		return "", false, ErrNoChanges
 	}
+	if ahead > 1 {
+		if serr := r.SquashOntoInWorktree(ctx, opts.WorktreePath, targetRef, opts.Message); serr != nil {
+			return "", false, serr
+		}
+	}
 
 	// Re-run Tier 1 validation after rebase.
 	if opts.ValidateFn != nil {

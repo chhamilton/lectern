@@ -261,3 +261,43 @@ func TestGitHubClientPRLifecycleNumericOwnerFilterPaginationAndBodySanitization(
 		t.Fatal("expected ListNewOwnerFeedback(0) error")
 	}
 }
+
+func TestM3P11_SanitizeUntrustedPRProseBypasses(t *testing.T) {
+	body := FormatTierCPRBody(PRBodyInput{
+		ChangeID:         "019b7012-2222",
+		JobType:          "ingest_source",
+		SubmittedBy:      "pat:ext",
+		Provider:         "pat:ext",
+		AuthMethod:       "pat",
+		EffectiveTrust:   "external_untrusted",
+		EscalationReason: "bad | injected-col | `unclosed @everyone ![nested [1]](https://attacker.tld/leak.png) ![ref][1] <Img src=\"https://attacker.tld/i.png\"><picture><source srcset=\"https://attacker.tld/p.png\"></picture>",
+	})
+	if strings.Contains(body, "<Img") || strings.Contains(body, "<picture") || strings.Contains(body, "<source") {
+		t.Fatalf("M3-P1-1 HTML bypass: raw HTML tags survived sanitization:\n%s", body)
+	}
+	if strings.Contains(body, "![") {
+		t.Fatalf("M3-P1-1 Markdown image bypass: '![' survived sanitization:\n%s", body)
+	}
+	// Verify backtick breakout cannot leave @everyone outside backticks (e.g. "`unclosed `@everyone`").
+	if strings.Contains(body, "`@everyone`") && strings.Count(body, "`")%2 != 0 {
+		t.Fatalf("M3-P1-1 unbalanced backticks in PR body:\n%s", body)
+	}
+	if strings.Contains(body, "`unclosed `@everyone`") {
+		t.Fatalf("M3-P1-1 backtick @mention breakout survived:\n%s", body)
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "| **Escalation Reason**") {
+			// Count unescaped '|' delimiters: must be strictly 3 (`| col1 | col2 |`).
+			unescapedPipes := strings.Count(strings.ReplaceAll(line, `\|`, ""), "|")
+			if unescapedPipes != 3 {
+				t.Fatalf("M3-P1-1 GFM table pipe injection: expected 3 unescaped pipes, got %d in line: %s", unescapedPipes, line)
+			}
+		}
+	}
+	if got := SanitizePRTitle("Wiki review:\r\n  injected\x00header\tline  "); got != "Wiki review: injected header line" {
+		t.Fatalf("M3-P1-1 SanitizePRTitle = %q", got)
+	}
+	if got := SanitizePRTitle(strings.Repeat("x", 250)); len(got) != 200 {
+		t.Fatalf("M3-P1-1 SanitizePRTitle length = %d, want 200", len(got))
+	}
+}

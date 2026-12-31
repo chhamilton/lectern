@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -111,6 +112,12 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 // and transitions the job to `merged`.
 func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string) (*ReviewActionResult, error) {
 	id := strings.TrimSpace(jobID)
+	release, lerr := c.acquireIdempotencySlot(ctx, "__review__", "action", id)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer release()
+
 	job, _, err := c.StateDB.GetJob(ctx, id)
 	if err != nil {
 		return nil, err
@@ -148,6 +155,16 @@ func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string)
 	}
 	commitMsg := gitops.FormatCommitMessage("wiki: "+summary, trailers, commitTrailerOrder)
 
+	// Squash multi-commit review/<id> branches onto merge-base(main, revSHA) before rebase so
+	// rebasing onto main replays only the single net tree change and leaves zero intermediate draft commits.
+	if mb, merr := c.Repo.MergeBase(ctx, "main", revSHA); merr == nil && mb != "" {
+		if ahead, aerr := c.Repo.RevListCount(ctx, approveWT, mb+"..HEAD"); aerr == nil && ahead > 1 {
+			if serr := c.Repo.SquashOntoInWorktree(ctx, approveWT, mb, commitMsg); serr != nil && !errors.Is(serr, gitops.ErrNoChanges) {
+				return nil, serr
+			}
+		}
+	}
+
 	newSHA, cerr := c.commitWorktree(ctx, approveWT, approveBranch, commitMsg, job.ID, job.SubmittedBy, "C", summary, job.TargetPaths)
 	if errors.Is(cerr, gitops.ErrNoChanges) {
 		newSHA, _ = c.Repo.HeadSHA(ctx)
@@ -161,10 +178,10 @@ func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string)
 		_ = c.GitHub.ClosePullRequest(ctx, job.PRNumber, fmt.Sprintf("Approved and merged locally as `%s` by `%s`.", newSHA, actor))
 	}
 	c.cleanupReviewArtifacts(ctx, job.ID, reviewBranch, true)
-	if c.HasRemote && newSHA != "" {
-		_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
-	}
 	if err := c.StateDB.MarkJobMerged(ctx, job.ID, actor, newSHA); err != nil {
+		if errors.Is(err, state.ErrInvalidTransition) {
+			return nil, fmt.Errorf("%w: concurrent review transition", ErrInvalidReviewState)
+		}
 		return nil, err
 	}
 	return &ReviewActionResult{
@@ -178,6 +195,12 @@ func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string)
 // and marks the job `rejected`.
 func (c *Coordinator) RejectReviewJob(ctx context.Context, jobID, actor, reason string) (*ReviewActionResult, error) {
 	id := strings.TrimSpace(jobID)
+	release, lerr := c.acquireIdempotencySlot(ctx, "__review__", "action", id)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer release()
+
 	job, _, err := c.StateDB.GetJob(ctx, id)
 	if err != nil {
 		return nil, err
@@ -194,10 +217,15 @@ func (c *Coordinator) RejectReviewJob(ctx context.Context, jobID, actor, reason 
 	}
 
 	if c.GitHub != nil && job.PRNumber > 0 {
-		_ = c.GitHub.ClosePullRequest(ctx, job.PRNumber, fmt.Sprintf("Rejected locally by `%s`: %s", actor, reason))
+		if err := c.GitHub.ClosePullRequest(ctx, job.PRNumber, fmt.Sprintf("Rejected locally by `%s`: %s", actor, reason)); err != nil {
+			return nil, fmt.Errorf("close GitHub PR #%d: %w", job.PRNumber, err)
+		}
 	}
 	c.cleanupReviewArtifacts(ctx, job.ID, job.PRBranch, true)
 	if err := c.StateDB.MarkJobRejected(ctx, job.ID, actor, reason); err != nil {
+		if errors.Is(err, state.ErrInvalidTransition) {
+			return nil, fmt.Errorf("%w: concurrent review transition", ErrInvalidReviewState)
+		}
 		return nil, err
 	}
 	return &ReviewActionResult{
@@ -213,7 +241,7 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/reviews", func(w http.ResponseWriter, r *http.Request) {
 		list, err := c.ListReviews(r.Context())
 		if err != nil {
-			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
 		}
 		writeControlJSON(w, http.StatusOK, map[string]any{"reviews": list})
@@ -226,7 +254,7 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 			return
 		}
 		if err != nil {
-			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
 		}
 		writeControlJSON(w, http.StatusOK, diff)
@@ -242,12 +270,21 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
 			return
 		}
-		if errors.Is(err, ErrInvalidReviewState) {
-			writeControlJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+			writeControlJSON(w, http.StatusConflict, map[string]string{"error": c.redactHostPaths(err.Error())})
+			return
+		}
+		var rce *gitops.RebaseConflictError
+		if errors.As(err, &rce) {
+			status := http.StatusConflict
+			if strings.Contains(rce.Reason, "post-rebase validation failed:") {
+				status = http.StatusUnprocessableEntity
+			}
+			writeControlJSON(w, status, map[string]string{"error": c.redactHostPaths(rce.Error())})
 			return
 		}
 		if err != nil {
-			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
 		}
 		writeControlJSON(w, http.StatusOK, res)
@@ -259,20 +296,26 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 			actor = p.ActorID
 		}
 		var req RejectReviewRequest
-		if r.ContentLength != 0 {
-			_ = decodeJSONBody(w, r, &req)
+		if err := decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeControlJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds size limit"})
+				return
+			}
+			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+			return
 		}
 		res, err := c.RejectReviewJob(r.Context(), r.PathValue("id"), actor, req.Reason)
 		if errors.Is(err, state.ErrNotFound) {
 			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
 			return
 		}
-		if errors.Is(err, ErrInvalidReviewState) {
-			writeControlJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+			writeControlJSON(w, http.StatusConflict, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
 		}
 		if err != nil {
-			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
 		}
 		writeControlJSON(w, http.StatusOK, res)
@@ -281,17 +324,18 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 	return mux
 }
 
-func (c *Coordinator) ensureLocalReviewBranch(ctx context.Context, job *state.JobRecord) (string, string, error) {
-	branch := job.PRBranch
-	if branch == "" {
-		branch = "review/" + job.ID
-	}
-	sha, _ := c.Repo.RefSHA(ctx, branch)
-	if sha == "" && c.HasRemote {
-		if ferr := c.Repo.FetchBranch(ctx, branch, branch); ferr == nil {
-			sha, _ = c.Repo.RefSHA(ctx, branch)
+func (c *Coordinator) redactHostPaths(msg string) string {
+	for _, p := range []string{c.WorktreesRoot, c.RepoRoot, c.blobsRootPath(), filepath.Dir(c.RepoRoot)} {
+		clean := strings.TrimSpace(p)
+		if clean != "" && clean != "/" && clean != "." {
+			msg = strings.ReplaceAll(msg, clean, "<redacted>")
 		}
 	}
+	return msg
+}
+
+func (c *Coordinator) ensureLocalReviewBranch(ctx context.Context, job *state.JobRecord) (string, string, error) {
+	branch, sha := c.resolveLocalReviewBranch(ctx, job.ID, job.PRBranch)
 	if sha == "" {
 		return "", "", fmt.Errorf("review branch %q not found in repository", branch)
 	}
@@ -299,10 +343,6 @@ func (c *Coordinator) ensureLocalReviewBranch(ctx context.Context, job *state.Jo
 }
 
 func toReviewSummary(job *state.JobRecord) ReviewSummary {
-	branch := job.PRBranch
-	if branch == "" {
-		branch = "review/" + job.ID
-	}
 	return ReviewSummary{
 		ChangeID:        job.ID,
 		JobType:         job.JobType,
@@ -313,7 +353,7 @@ func toReviewSummary(job *state.JobRecord) ReviewSummary {
 		Summary:         summarizeJob(job),
 		ReviewNotes:     job.ReviewNotes,
 		PRNumber:        job.PRNumber,
-		PRBranch:        branch,
+		PRBranch:        reviewBranchName(job.ID, job.PRBranch),
 		PRURL:           job.PRURL,
 		PRRevisionCount: job.PRRevisionCount,
 		TargetPaths:     job.TargetPaths,

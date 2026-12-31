@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -108,6 +109,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, errors.New("worker secret (LECTERN_WORKER_SECRET) is required")
 	}
 
+	if cfg.GitHubOwnerID < 0 {
+		return nil, fmt.Errorf("invalid negative GitHubOwnerID %d", cfg.GitHubOwnerID)
+	}
 	var ghClient *github.Client
 	if strings.TrimSpace(cfg.GitHubRepo) != "" || strings.TrimSpace(cfg.GitHubToken) != "" {
 		var ghErr error
@@ -119,6 +123,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		})
 		if ghErr != nil {
 			return nil, ghErr
+		}
+		if cfg.GitHubOwnerID == 0 {
+			log.Printf("WARN: GitHub PR sync configured for %s with LECTERN_GITHUB_OWNER_ID=0; all PR review comments will be ignored (fail-closed)", cfg.GitHubRepo)
 		}
 	}
 

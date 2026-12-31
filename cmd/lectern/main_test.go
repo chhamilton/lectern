@@ -444,4 +444,46 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 	if code, out, errOut := execRun(t, "review", "approve", "--data-dir", dataDir, idLocalApp); code != 0 || !strings.Contains(out, "approved and merged "+idLocalApp) {
 		t.Fatalf("local review approve failed: %d %s %s", code, out, errOut)
 	}
+
+	// M3-P1-2: CLI `review diff --server` MUST escape path traversal characters in jobID (`../healthz` -> 404, not /healthz)!
+	if code, out, errOut := execRun(t, "review", "diff", "--server", srvURL, "--token", adminTok, "../../healthz"); code == 0 {
+		t.Fatalf("M3-P1-2: expected escaped path traversal jobID to fail with 404, got code=0 out=%q err=%q", out, errOut)
+	}
+
+	// M3-P0-4: Local `lectern review approve --data-dir` (WITHOUT --has-remote flag!) MUST auto-detect configured `origin` remote and push `origin/main`!
+	bareOrigin := filepath.Join(t.TempDir(), "cli-origin.git")
+	runGitForCLI := func(dir string, args ...string) string {
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		b, cerr := c.CombinedOutput()
+		if cerr != nil {
+			t.Fatalf("git %v in %s failed: %v (%s)", args, dir, cerr, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	runGitForCLI(filepath.Dir(bareOrigin), "init", "--bare", "-b", "main", bareOrigin)
+	runGitForCLI(inst.Config.RepoRoot, "remote", "add", "origin", bareOrigin)
+	runGitForCLI(inst.Config.RepoRoot, "push", "-u", "origin", "main")
+	headSHA, _ = inst.Coordinator.Repo.HeadSHA(ctx)
+
+	idRemoteAuto := seedTierC("cli-auto-remote", "CLI Auto Remote")
+	if code, out, errOut := execRun(t, "review", "approve", "--data-dir", dataDir, idRemoteAuto); code != 0 {
+		t.Fatalf("local review approve with origin failed: %d %s %s", code, out, errOut)
+	}
+	localTip, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	remoteTip := runGitForCLI(bareOrigin, "rev-parse", "main")
+	if localTip != remoteTip {
+		t.Fatalf("M3-P0-4 split-brain: local main (%s) diverged ahead of origin/main (%s) after `lectern review approve --data-dir`!", localTip, remoteTip)
+	}
+	t.Setenv("LECTERN_HAS_REMOTE", "true")
+	if val, set := envBool("LECTERN_HAS_REMOTE", false); !val || !set {
+		t.Fatalf("envBool(true) = %v, %v", val, set)
+	}
+	t.Setenv("LECTERN_HAS_REMOTE", "not-a-bool")
+	if val, set := envBool("LECTERN_HAS_REMOTE", false); val || set {
+		t.Fatalf("envBool(invalid) = %v, %v", val, set)
+	}
+	if code, _, _ := execRun(t, "review", "list", "--data-dir", dataDir, "--has-remote=false"); code != 0 {
+		t.Fatal("expected review list --has-remote=false to succeed")
+	}
 }

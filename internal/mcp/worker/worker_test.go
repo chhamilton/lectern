@@ -405,4 +405,25 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if strings.Contains(prJobOut, "STILL_STRIPPED") || !strings.Contains(prJobOut, "Clarify WAL durability") || !strings.Contains(prJobOut, "PR revision compiler role") {
 		t.Fatalf("unexpected pr_revision worktree_get_job output: %s", prJobOut)
 	}
+
+	// 11. M3-P2-3: search_index MUST rank MatchTier ("and") ahead of dirty overlay ("or") regardless of raw score magnitude!
+	// clean-peer.md in index.db contains both "Clean" and "PostgreSQL" (MatchTier="and", small BM25 score),
+	// while dirty missing-red.md contains "Missing" (1 of 2 tokens in "Clean Missing" -> dirty MatchTier="or" with score 11.0,
+	// whereas let's query "Clean Peer" where clean-peer.md is "and"/"exact" and write a dirty page matching ONLY "Clean"!).
+	dirtyOrHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status: "active", Summary: "Dirty partial match.", Tags: []string{"databases"}, Title: "Partial Dirty", Type: "concept", Updated: "2026-12-30",
+	})
+	mustCall(prSess, "worktree_write_file", map[string]any{
+		"path":    "wiki/concepts/partial-dirty.md",
+		"content": string(dirtyOrHdr) + "# Partial Dirty\n\nMentions PostgreSQL once without the second keyword.\n",
+	})
+	// clean-peer.md in index.db has body "Links to PostgreSQL and Missing" -> matches BOTH "PostgreSQL" and "Links" ("and" tier, BM25 ~1.0),
+	// whereas partial-dirty.md matches ONLY "PostgreSQL" ("or" tier, raw overlay score 11.0)!
+	tierOrderOut := mustCall(prSess, "search_index", map[string]any{"query": "PostgreSQL Links"})
+	var srchRes SearchIndexOutput
+	_ = json.Unmarshal([]byte(tierOrderOut), &srchRes)
+	if len(srchRes.Hits) < 2 || srchRes.Hits[0].MatchTier != "and" || srchRes.Hits[0].Path != "wiki/concepts/clean-peer.md" {
+		t.Fatalf("M3-P2-3 tier rank inversion: expected 'and' hit clean-peer.md before 'or' hit partial-dirty.md, got %+v", srchRes.Hits)
+	}
 }

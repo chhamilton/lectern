@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -43,32 +44,36 @@ func cmdReview(args []string, stdout io.Writer) error {
 }
 
 type reviewTargetFlags struct {
-	dataDir    *string
-	serverURL  *string
-	token      *string
-	hasRemote  *bool
-	ghRepo     *string
-	ghToken    *string
-	ghAPIURL   *string
-	jsonOutput *bool
+	fs              *flag.FlagSet
+	dataDir         *string
+	serverURL       *string
+	token           *string
+	hasRemote       *bool
+	hasRemoteEnvSet bool
+	ghRepo          *string
+	ghToken         *string
+	ghAPIURL        *string
+	jsonOutput      *bool
 }
 
 func bindReviewTargetFlags(fs *flag.FlagSet) reviewTargetFlags {
+	defaultHasRemote, envSet := envBool("LECTERN_HAS_REMOTE", false)
 	return reviewTargetFlags{
-		dataDir:    fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory (used in local mode when --server is unset)"),
-		serverURL:  fs.String("server", envOrDefault("LECTERN_SERVER_URL", ""), "optional Lectern public server URL (requires --token with wiki:admin)"),
-		token:      fs.String("token", envOrDefault("LECTERN_TOKEN", ""), "wiki:admin bearer token when --server is set"),
-		hasRemote:  fs.Bool("has-remote", false, "fetch/push origin when operating directly on --data-dir"),
-		ghRepo:     fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> in local mode"),
-		ghToken:    fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token in local mode"),
-		ghAPIURL:   fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL in local mode"),
-		jsonOutput: fs.Bool("json", false, "output as JSON"),
+		fs:              fs,
+		dataDir:         fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory (used in local mode when --server is unset)"),
+		serverURL:       fs.String("server", envOrDefault("LECTERN_SERVER_URL", ""), "optional Lectern public server URL (requires --token with wiki:admin)"),
+		token:           fs.String("token", envOrDefault("LECTERN_TOKEN", ""), "wiki:admin bearer token when --server is set"),
+		hasRemote:       fs.Bool("has-remote", defaultHasRemote, "fetch/push origin when operating directly on --data-dir (auto-detected if unset)"),
+		hasRemoteEnvSet: envSet,
+		ghRepo:          fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> in local mode"),
+		ghToken:         fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token in local mode"),
+		ghAPIURL:        fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL in local mode"),
+		jsonOutput:      fs.Bool("json", false, "output as JSON"),
 	}
 }
 
 func cmdReviewList(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review list", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("review list")
 	tf := bindReviewTargetFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -97,9 +102,7 @@ func cmdReviewList(args []string, stdout io.Writer) error {
 	}
 
 	if *tf.jsonOutput {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(reviews)
+		return writePrettyJSON(stdout, reviews)
 	}
 	if len(reviews) == 0 {
 		_, _ = fmt.Fprintln(stdout, "no Tier C changes awaiting human review")
@@ -117,8 +120,7 @@ func cmdReviewList(args []string, stdout io.Writer) error {
 }
 
 func cmdReviewDiff(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review diff", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("review diff")
 	tf := bindReviewTargetFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -132,7 +134,7 @@ func cmdReviewDiff(args []string, stdout io.Writer) error {
 	var diff *server.ReviewDiff
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewDiff
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews/"+jobID+"/diff", nil, &out); err != nil {
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews/"+url.PathEscape(jobID)+"/diff", nil, &out); err != nil {
 			return err
 		}
 		diff = &out
@@ -149,9 +151,7 @@ func cmdReviewDiff(args []string, stdout io.Writer) error {
 	}
 
 	if *tf.jsonOutput {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(diff)
+		return writePrettyJSON(stdout, diff)
 	}
 	_, _ = fmt.Fprintf(stdout, "Change-Id: %s\nStatus:    %s\nTrust:     %s\nBranch:    %s (%s..%s)\nSummary:   %s\n",
 		diff.ChangeID, diff.Status, diff.EffectiveTrust, diff.PRBranch, diff.BaseCommit, diff.ReviewCommit, diff.Summary)
@@ -166,8 +166,7 @@ func cmdReviewDiff(args []string, stdout io.Writer) error {
 }
 
 func cmdReviewApprove(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review approve", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("review approve")
 	tf := bindReviewTargetFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -181,7 +180,7 @@ func cmdReviewApprove(args []string, stdout io.Writer) error {
 	var res *server.ReviewActionResult
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewActionResult
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+jobID+"/approve", nil, &out); err != nil {
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/approve", nil, &out); err != nil {
 			return err
 		}
 		res = &out
@@ -198,17 +197,14 @@ func cmdReviewApprove(args []string, stdout io.Writer) error {
 	}
 
 	if *tf.jsonOutput {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		return writePrettyJSON(stdout, res)
 	}
 	_, _ = fmt.Fprintf(stdout, "approved and merged %s -> %s\n", res.ChangeID, res.ResultCommit)
 	return nil
 }
 
 func cmdReviewReject(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review reject", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("review reject")
 	tf := bindReviewTargetFlags(fs)
 	reason := fs.String("reason", "rejected via lectern review CLI", "rejection reason recorded in audit log")
 	if err := fs.Parse(args); err != nil {
@@ -223,7 +219,7 @@ func cmdReviewReject(args []string, stdout io.Writer) error {
 	var res *server.ReviewActionResult
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewActionResult
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+jobID+"/reject", server.RejectReviewRequest{Reason: *reason}, &out); err != nil {
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/reject", server.RejectReviewRequest{Reason: *reason}, &out); err != nil {
 			return err
 		}
 		res = &out
@@ -240,9 +236,7 @@ func cmdReviewReject(args []string, stdout io.Writer) error {
 	}
 
 	if *tf.jsonOutput {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		return writePrettyJSON(stdout, res)
 	}
 	_, _ = fmt.Fprintf(stdout, "rejected %s (%s)\n", res.ChangeID, res.Status)
 	return nil
@@ -284,11 +278,25 @@ func openLocalReviewCoordinator(ctx context.Context, tf reviewTargetFlags) (*ser
 		}
 	}
 
+	repo := gitops.NewRepo(repoRoot)
+	hasRemoteExplicit := tf.hasRemoteEnvSet
+	if tf.fs != nil {
+		tf.fs.Visit(func(f *flag.Flag) {
+			if f.Name == "has-remote" {
+				hasRemoteExplicit = true
+			}
+		})
+	}
+	useRemote := *tf.hasRemote
+	if !hasRemoteExplicit && repo.HasRemoteConfigured(ctx) {
+		useRemote = true
+	}
+
 	coord := server.NewCoordinator(server.CoordinatorOpts{
 		RepoRoot:      repoRoot,
 		WorktreesRoot: worktreesRoot,
-		HasRemote:     *tf.hasRemote,
-		Repo:          gitops.NewRepo(repoRoot),
+		HasRemote:     useRemote,
+		Repo:          repo,
 		IndexDB:       indexDB,
 		StateDB:       stateDB,
 		BlobStore:     blobStore,

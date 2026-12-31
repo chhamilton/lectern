@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -103,8 +101,7 @@ Commands:
 }
 
 func cmdInit(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("init")
 	repoPath := fs.String("repo", ".", "path to wiki repository")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -117,8 +114,7 @@ func cmdInit(args []string, stdout io.Writer) error {
 }
 
 func cmdValidate(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("validate")
 	repoPath := fs.String("repo", ".", "path to wiki repository")
 	blobsPath := fs.String("blobs", "", "optional path to blobs/ root")
 	jsonOut := fs.Bool("json", false, "output diagnostics as JSON")
@@ -135,9 +131,7 @@ func cmdValidate(args []string, stdout io.Writer) error {
 		return err
 	}
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(diags); err != nil {
+		if err := writePrettyJSON(stdout, diags); err != nil {
 			return err
 		}
 	} else {
@@ -155,8 +149,7 @@ func cmdValidate(args []string, stdout io.Writer) error {
 }
 
 func cmdReindex(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("reindex", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("reindex")
 	repoPath := fs.String("repo", ".", "path to wiki repository")
 	dbPath := fs.String("db", "index.db", "path to SQLite index database")
 	full := fs.Bool("full", false, "force a full rebuild")
@@ -194,8 +187,7 @@ func cmdReindex(args []string, stdout io.Writer) error {
 }
 
 func cmdSearch(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("search", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("search")
 	dbPath := fs.String("db", "index.db", "path to SQLite index database")
 	pageType := fs.String("type", "", "filter by page type")
 	tag := fs.String("tag", "", "filter by tag")
@@ -230,9 +222,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 		return err
 	}
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(hits)
+		return writePrettyJSON(stdout, hits)
 	}
 	for _, h := range hits {
 		_, _ = fmt.Fprintf(stdout, "[%s] %s (%s) — %s\n  %s\n", h.MatchTier, h.Path, h.Title, h.Summary, h.Snippet)
@@ -241,8 +231,7 @@ func cmdSearch(args []string, stdout io.Writer) error {
 }
 
 func cmdRename(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("rename", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("rename")
 	repoPath := fs.String("repo", ".", "path to wiki repository")
 	if err := fs.Parse(args); err != nil {
 		return err

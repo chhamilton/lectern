@@ -22,11 +22,35 @@ import (
 	"github.com/chhamilton/lectern/internal/worker"
 )
 
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+func writePrettyJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
 func envOrDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string, fallback bool) (bool, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, false
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback, false
+	}
+	return parsed, true
 }
 
 func splitCSV(raw string) []string {
@@ -55,8 +79,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 
 	switch sub {
 	case "create":
-		fs := flag.NewFlagSet("token create", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
+		fs := newFlagSet("token create")
 		dbPath := fs.String("state-db", defaultDB, "path to state.db")
 		label := fs.String("label", "", "unique PAT label")
 		scopes := fs.String("scopes", "wiki:read,wiki:propose,wiki:ingest", "comma-separated scopes")
@@ -92,9 +115,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 			return err
 		}
 		if *jsonOut {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(map[string]any{
+			return writePrettyJSON(stdout, map[string]any{
 				"token":  rawTok,
 				"record": rec,
 			})
@@ -104,8 +125,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 		return nil
 
 	case "list":
-		fs := flag.NewFlagSet("token list", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
+		fs := newFlagSet("token list")
 		dbPath := fs.String("state-db", defaultDB, "path to state.db")
 		jsonOut := fs.Bool("json", false, "output JSON")
 		if err := fs.Parse(rest); err != nil {
@@ -126,9 +146,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 			pats = []state.PATRecord{}
 		}
 		if *jsonOut {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(pats)
+			return writePrettyJSON(stdout, pats)
 		}
 		for _, p := range pats {
 			status := "active"
@@ -141,8 +159,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 		return nil
 
 	case "revoke":
-		fs := flag.NewFlagSet("token revoke", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
+		fs := newFlagSet("token revoke")
 		dbPath := fs.String("state-db", defaultDB, "path to state.db")
 		if err := fs.Parse(rest); err != nil {
 			return err
@@ -169,8 +186,7 @@ func cmdToken(args []string, stdout io.Writer) error {
 }
 
 func cmdIngest(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("ingest")
 	serverURL := fs.String("server", envOrDefault("LECTERN_SERVER_URL", "http://127.0.0.1:8080"), "Lectern public server base URL")
 	token := fs.String("token", envOrDefault("LECTERN_PAT", ""), "Personal access token with wiki:ingest scope")
 	title := fs.String("title", "", "source title (defaults to filename stem)")
@@ -204,9 +220,7 @@ func cmdIngest(args []string, stdout io.Writer) error {
 		return err
 	}
 	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		return writePrettyJSON(stdout, res)
 	}
 	_, _ = fmt.Fprintf(stdout, "queued change %s (%s, trust=%s, raw=%s)\n",
 		res.ChangeID, res.Status, res.EffectiveTrust, res.RawPath)
@@ -214,8 +228,7 @@ func cmdIngest(args []string, stdout io.Writer) error {
 }
 
 func cmdServe(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("serve")
 	dataDir := fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory")
 	pubAddr := fs.String("public-addr", envOrDefault("LECTERN_PUBLIC_ADDR", ":8080"), "public MCP/blobs listen address")
 	wrkAddr := fs.String("worker-addr", envOrDefault("LECTERN_WORKER_ADDR", ":8081"), "TLS worker API/MCP listen address")
@@ -227,7 +240,8 @@ func cmdServe(args []string, stdout io.Writer) error {
 	tlsKey := fs.String("tls-key", envOrDefault("LECTERN_TLS_KEY", ""), "TLS private key path for :8081")
 	selfTLS := fs.Bool("tls-self-signed", false, "auto-generate self-signed ECDSA TLS keypair for :8081 if absent")
 	sanHosts := fs.String("tls-san-hosts", envOrDefault("LECTERN_TLS_SAN_HOSTS", ""), "comma-separated extra SAN DNS/IPs when generating self-signed TLS")
-	hasRemote := fs.Bool("has-remote", false, "fetch and push origin/main during 4-step Git transactions")
+	defaultHasRemote, _ := envBool("LECTERN_HAS_REMOTE", false)
+	hasRemote := fs.Bool("has-remote", defaultHasRemote, "fetch and push origin/main during 4-step Git transactions")
 	ghRepo := fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> for Tier C PR sync")
 	ghToken := fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token for Tier C PR sync")
 	ghAPIURL := fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL override")
@@ -279,8 +293,7 @@ func cmdServe(args []string, stdout io.Writer) error {
 }
 
 func cmdWorker(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs := newFlagSet("worker")
 	serverURL := fs.String("server", envOrDefault("LECTERN_WORKER_API_URL", "https://127.0.0.1:8081"), "worker TLS base URL")
 	workerID := fs.String("worker-id", envOrDefault("LECTERN_WORKER_ID", ""), "worker identifier")
 	wrkSecret := fs.String("worker-secret", envOrDefault("LECTERN_WORKER_SECRET", ""), "shared worker control-plane secret")

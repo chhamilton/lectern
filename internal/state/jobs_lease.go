@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -43,8 +44,8 @@ func (db *DB) ClaimNextJob(ctx context.Context, opts ClaimOpts) (*JobRecord, err
 	defer func() { _ = tx.Rollback() }()
 
 	now := db.nowUTC()
-	nowStr := now.Format(time.RFC3339Nano)
-	expStr := now.Add(leaseDur).Format(time.RFC3339Nano)
+	nowStr := FormatTimestamp(now)
+	expStr := FormatTimestamp(now.Add(leaseDur))
 
 	// Prefer draining review_queued first (work-conserving; finishes already-compiled jobs).
 	if wantReview {
@@ -108,14 +109,18 @@ func (db *DB) UpdateJobBaseAndPayload(ctx context.Context, jobID, baseCommit, pa
 	}
 	targetsJSON, _ := json.Marshal(targetPaths)
 	summary := resolveSummary("", payloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	var baseNull sql.NullString
+	if baseCommit != "" {
+		baseNull = sql.NullString{String: baseCommit, Valid: true}
+	}
+	now := FormatTimestamp(db.nowUTC())
 	_, err := db.Writer.ExecContext(ctx, `
 		UPDATE jobs
-		SET base_commit = ?, payload_json = ?, target_paths = ?,
+		SET base_commit = COALESCE(?, base_commit), payload_json = ?, target_paths = ?,
 		    summary = CASE WHEN ? != '' THEN ? ELSE summary END,
 		    updated_at = ?
 		WHERE id = ?
-	`, baseCommit, payloadJSON, string(targetsJSON), summary, summary, now, jobID)
+	`, baseNull, payloadJSON, string(targetsJSON), summary, summary, now, jobID)
 	return err
 }
 
@@ -146,8 +151,8 @@ func (db *DB) HeartbeatJob(ctx context.Context, jobID, workerID string, extend t
 	if !now.Before(next) {
 		return next, true, nil
 	}
-	nextStr := next.Format(time.RFC3339Nano)
-	_, err = tx.ExecContext(ctx, `UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?`, nextStr, now.Format(time.RFC3339Nano), jobID)
+	nextStr := FormatTimestamp(next)
+	_, err = tx.ExecContext(ctx, `UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?`, nextStr, FormatTimestamp(now), jobID)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -165,8 +170,8 @@ func (db *DB) RecordT1Retry(ctx context.Context, jobID, workerID, detailJSON str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := db.nowUTC().Format(time.RFC3339Nano)
-	expStr := nextExpires.UTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
+	expStr := FormatTimestamp(nextExpires)
 	_, err = tx.ExecContext(ctx, `
 		UPDATE jobs
 		SET t1_retries = t1_retries + 1, lease_expires = ?, last_error = ?, updated_at = ?
@@ -254,17 +259,21 @@ func (db *DB) MarkJobReviewQueued(ctx context.Context, jobID, actor, reason stri
 }
 
 // MarkJobAwaitingHuman transitions a job to Tier C awaiting_human.
+// When reason is empty (e.g. after a pr_revision turn), any existing review_notes escalation reason is preserved.
 func (db *DB) MarkJobAwaitingHuman(ctx context.Context, jobID, actor, prBranch, prURL string, prNumber int, reason string) error {
 	var prNumNull sql.NullInt64
 	if prNumber > 0 {
 		prNumNull = sql.NullInt64{Int64: int64(prNumber), Valid: true}
 	}
-	var branchNull, urlNull sql.NullString
+	var branchNull, urlNull, reasonNull sql.NullString
 	if prBranch != "" {
 		branchNull = sql.NullString{String: prBranch, Valid: true}
 	}
 	if prURL != "" {
 		urlNull = sql.NullString{String: prURL, Valid: true}
+	}
+	if reason != "" {
+		reasonNull = sql.NullString{String: reason, Valid: true}
 	}
 	return db.execJobTransition(ctx, jobID, actor, "awaiting_human", map[string]any{"reason": reason}, func(tx *sql.Tx, now string) error {
 		_, err := tx.ExecContext(ctx, `
@@ -273,9 +282,10 @@ func (db *DB) MarkJobAwaitingHuman(ctx context.Context, jobID, actor, prBranch, 
 			    pr_number = COALESCE(?, pr_number),
 			    pr_branch = COALESCE(?, pr_branch),
 			    pr_url = COALESCE(?, pr_url),
-			    review_notes = ?, lease_owner = NULL, lease_expires = NULL, updated_at = ?
+			    review_notes = COALESCE(?, review_notes),
+			    lease_owner = NULL, lease_expires = NULL, updated_at = ?
 			WHERE id = ?
-		`, prNumNull, branchNull, urlNull, reason, now, jobID)
+		`, prNumNull, branchNull, urlNull, reasonNull, now, jobID)
 		return err
 	})
 }
@@ -302,7 +312,7 @@ func (db *DB) execJobTransition(ctx context.Context, jobID, actor, eventType str
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 	if err := updateFn(tx, now); err != nil {
 		return err
 	}
@@ -312,10 +322,30 @@ func (db *DB) execJobTransition(ctx context.Context, jobID, actor, eventType str
 	return tx.Commit()
 }
 
+// FailOrRequeueWorkerLease handles a worker-initiated `/fail` report, enforcing that the job is currently
+// in an active leased status (`leased` or `review_leased`) AND `lease_owner` strictly matches `workerID`.
+func (db *DB) FailOrRequeueWorkerLease(ctx context.Context, jobID, workerID, errMsg string, retryable bool) (newStatus, phase string, err error) {
+	if strings.TrimSpace(workerID) == "" {
+		return "", "", ErrLeaseConflict
+	}
+	return db.failOrRequeueLease(ctx, jobID, workerID, workerID, errMsg, retryable)
+}
+
 // FailOrRequeueLease performs phase-aware failure/lease-expiry transitions:
 //   - compile ('leased'): requeues to 'queued' while attempts < max_attempts (else 'failed')
 //   - review ('review_leased'): requeues to 'review_queued' preserving worktree while review_attempts < max_attempts (else 'awaiting_human' Tier C)
+//
+// Requires status IN ('leased', 'review_leased'), and enforces lease_owner == actor unless actor is an internal server recovery role.
 func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg string, retryable bool) (newStatus, phase string, err error) {
+	expectedOwner := actor
+	switch actor {
+	case "reaper", "lease-reaper", "startup-recovery", "server":
+		expectedOwner = ""
+	}
+	return db.failOrRequeueLease(ctx, jobID, actor, expectedOwner, errMsg, retryable)
+}
+
+func (db *DB) failOrRequeueLease(ctx context.Context, jobID, actor, expectedOwner, errMsg string, retryable bool) (newStatus, phase string, err error) {
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		return "", "", err
@@ -329,11 +359,18 @@ func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg strin
 	if err != nil {
 		return "", "", err
 	}
+	if rec.Status != StatusLeased && rec.Status != StatusReviewLeased {
+		return "", "", ErrLeaseConflict
+	}
+	if expectedOwner != "" && rec.LeaseOwner != expectedOwner {
+		return "", "", ErrLeaseConflict
+	}
 
-	now := db.nowUTC().Format(time.RFC3339Nano)
+	now := FormatTimestamp(db.nowUTC())
 	phase = rec.Phase
 
-	if rec.Phase == PhaseReview || rec.Status == StatusReviewLeased {
+	var res sql.Result
+	if rec.Status == StatusReviewLeased {
 		if retryable && rec.ReviewAttempts < rec.MaxAttempts {
 			newStatus = StatusReviewQueued
 		} else {
@@ -345,12 +382,12 @@ func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg strin
 			tier = "C"
 			prBranch = sql.NullString{String: "review/" + jobID, Valid: true}
 		}
-		_, err = tx.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = ?, review_tier = ?, pr_branch = COALESCE(?, pr_branch),
 			    lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
-			WHERE id = ?
-		`, newStatus, tier, prBranch, errMsg, now, jobID)
+			WHERE id = ? AND status = ? AND COALESCE(lease_owner, '') = ?
+		`, newStatus, tier, prBranch, errMsg, now, jobID, rec.Status, rec.LeaseOwner)
 	} else {
 		if retryable && rec.Attempts < rec.MaxAttempts {
 			newStatus = StatusQueued
@@ -359,14 +396,20 @@ func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg strin
 		} else {
 			newStatus = StatusFailed
 		}
-		_, err = tx.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = ?, t1_retries = 0, lease_owner = NULL, lease_expires = NULL, last_error = ?, updated_at = ?
-			WHERE id = ?
-		`, newStatus, errMsg, now, jobID)
+			WHERE id = ? AND status = ? AND COALESCE(lease_owner, '') = ?
+		`, newStatus, errMsg, now, jobID, rec.Status, rec.LeaseOwner)
 	}
 	if err != nil {
 		return "", "", err
+	}
+	if n, rerr := res.RowsAffected(); rerr != nil || n != 1 {
+		if rerr != nil {
+			return "", "", rerr
+		}
+		return "", "", ErrLeaseConflict
 	}
 	if err := insertEventTx(ctx, tx, jobID, "lease_"+newStatus, actor, marshalDetail(map[string]any{"error": errMsg}), now); err != nil {
 		return "", "", err

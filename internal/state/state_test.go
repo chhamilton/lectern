@@ -557,7 +557,14 @@ func TestTierCReviewPRCursorTransitionsAndSyncState(t *testing.T) {
 	if err != nil || revA.JobType != JobTypePRRevision || revA.Status != StatusQueued || revA.PRRevisionCount != 1 || revA.LastPRReviewID != 11 {
 		t.Fatalf("SchedulePRRevision = %+v (%v)", revA, err)
 	}
-	// Cap reached -> StatusRevisionNeeded, still returned by ListHumanReviewJobs until merged or rejected!
+	// Return jA to awaiting_human with empty reason (preserving original review_notes="escalated"), then hit cap -> StatusRevisionNeeded!
+	if err := db.MarkJobAwaitingHuman(ctx, jA.ID, "server", "", "", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	revA2, _, _ := db.GetJob(ctx, jA.ID)
+	if revA2.ReviewNotes != "escalated" {
+		t.Fatalf("expected empty reason on MarkJobAwaitingHuman to preserve review_notes='escalated', got %q", revA2.ReviewNotes)
+	}
 	if err := db.MarkJobRevisionCapReached(ctx, jA.ID, 15, 25, 35, 3); err != nil {
 		t.Fatal(err)
 	}
@@ -579,5 +586,91 @@ func TestTierCReviewPRCursorTransitionsAndSyncState(t *testing.T) {
 	afterReviews, err := db.ListHumanReviewJobs(ctx)
 	if err != nil || len(afterReviews) != 0 {
 		t.Fatalf("expected 0 open human review jobs after merge/reject, got %+v (%v)", afterReviews, err)
+	}
+}
+
+func TestM3P01_M3P14_M3P23_StateGuardsAndFixedWidthTimestamps(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// M3-P2-3: Exact zero-nanosecond timestamp MUST sort before +100ns timestamp in the same second!
+	t0 := time.Date(2026, 12, 31, 1, 0, 1, 0, time.UTC)
+	db.Now = func() time.Time { return t0 }
+	jFirst, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeIngestSource, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "First at .000000000Z", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Now = func() time.Time { return t0.Add(100 * time.Nanosecond) }
+	_, _, err = db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeIngestSource, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "Second at .000000100Z", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimedW1, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: time.Minute})
+	if err != nil || claimedW1 == nil || claimedW1.ID != jFirst.ID {
+		gotID := ""
+		if claimedW1 != nil {
+			gotID = claimedW1.ID
+		}
+		t.Fatalf("M3-P2-3 timestamp ordering inversion: expected jFirst (%s) claimed first, got %s (err=%v)", jFirst.ID, gotID, err)
+	}
+
+	// M3-P0-1: Reap w1's lease and re-claim as w2; delayed FailOrRequeueLease from w1 MUST fail without overwriting w2!
+	// (Note: server reaper passes actor="lease-reaper", whereas handleFail passes workerID="w1").
+	_, _, err = db.FailOrRequeueLease(ctx, jFirst.ID, "lease-reaper", "expired", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedW2, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w2", Roles: []string{"compile"}, LeaseDuration: time.Minute})
+	if err != nil || claimedW2 == nil || claimedW2.ID != jFirst.ID {
+		t.Fatalf("expected w2 to re-claim jFirst, got %+v (%v)", claimedW2, err)
+	}
+	if _, _, err := db.FailOrRequeueWorkerLease(ctx, jFirst.ID, "w1", "stale cancel", true); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("M3-P0-1: expected stale w1 FailOrRequeueWorkerLease ErrLeaseConflict, got %v", err)
+	}
+	if _, _, err := db.FailOrRequeueWorkerLease(ctx, jFirst.ID, "lease-reaper", "spoofed reaper actor", true); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("M3-P0-1: expected spoofed workerID='lease-reaper' ErrLeaseConflict, got %v", err)
+	}
+	if _, _, err := db.FailOrRequeueWorkerLease(ctx, jFirst.ID, "", "empty worker", true); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("M3-P0-1: expected empty workerID ErrLeaseConflict, got %v", err)
+	}
+	if _, _, err := db.FailOrRequeueLease(ctx, jFirst.ID, "w1", "stale cancel", true); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("M3-P0-1: expected stale w1 FailOrRequeueLease ErrLeaseConflict, got %v", err)
+	}
+	stillW2, _, _ := db.GetJob(ctx, jFirst.ID)
+	if stillW2.Status != StatusLeased || stillW2.LeaseOwner != "w2" {
+		t.Fatalf("M3-P0-1: w2 lease was corrupted by w1: %+v", stillW2)
+	}
+
+	// M3-P1-4: Once a Tier C job is terminal ('merged'), MarkJobRejected and SchedulePRRevision MUST reject status overwrite!
+	_ = db.MarkJobAwaitingHuman(ctx, jFirst.ID, "server", "review/"+jFirst.ID, "", 1, "escalated")
+	if err := db.MarkJobMerged(ctx, jFirst.ID, "owner", "sha-merged"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkJobRejected(ctx, jFirst.ID, "late", "stale reject"); err == nil {
+		t.Fatal("M3-P1-4: expected MarkJobRejected on already-merged job to return error")
+	}
+	if err := db.SchedulePRRevision(ctx, jFirst.ID, `{}`, 99, 0, 0); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("M3-P1-4: expected SchedulePRRevision on already-merged job ErrInvalidTransition, got %v", err)
+	}
+	if err := db.MarkJobMerged(ctx, "nonexistent-job", "owner", "sha"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing MarkJobMerged, got %v", err)
+	}
+	if _, _, err := db.FailOrRequeueLease(ctx, jFirst.ID, "lease-reaper", "stale", true); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("M3-P0-1: expected FailOrRequeueLease on terminal merged job ErrLeaseConflict, got %v", err)
+	}
+	mergedRec, _, _ := db.GetJob(ctx, jFirst.ID)
+	if mergedRec.Status != StatusMerged {
+		t.Fatalf("M3-P1-4: terminal merged job status was overwritten to %q", mergedRec.Status)
 	}
 }

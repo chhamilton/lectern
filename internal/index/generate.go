@@ -77,7 +77,8 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 			}
 			pg, perr := markdown.ParseWikiPage(rel, data)
 			if perr != nil {
-				return nil, perr
+				// Skip malformed files already on main so external GitHub merges cannot wedge index generation.
+				continue
 			}
 			diagsByType[cat.Dir] = append(diagsByType[cat.Dir], pg)
 			allPages = append(allPages, pg)

@@ -278,7 +278,7 @@ func (c *Coordinator) blobsRootPath() string {
 
 func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, commitMsg, changeID, submittedBy, reviewTier, summary string, paths []string) (string, error) {
 	blobsRoot := c.blobsRootPath()
-	return c.Repo.CommitWorktreeToMain(ctx, gitops.CommitWorktreeOpts{
+	newSHA, err := c.Repo.CommitWorktreeToMain(ctx, gitops.CommitWorktreeOpts{
 		Mutex:        &c.RepoMu,
 		WorktreePath: wtPath,
 		BranchName:   branchName,
@@ -320,6 +320,10 @@ func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, co
 			return c.IndexDB.ApplyIncremental(rctx, c.RepoRoot, newSHA, fcs)
 		},
 	})
+	if err == nil && c.HasRemote && c.StateDB != nil && newSHA != "" {
+		_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
+	}
+	return newSHA, err
 }
 
 func formatTier1Errors(diags []markdown.Diagnostic) string {

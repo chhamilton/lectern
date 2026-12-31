@@ -752,4 +752,37 @@ func TestBranchPushFetchDiffMergeBaseAndSyncRollbackOnPushFailure(t *testing.T) 
 	if afterHead != baseSHA {
 		t.Fatalf("expected local main rolled back to %s on failed push, got %s", baseSHA, afterHead)
 	}
+	_ = os.Remove(hookPath)
+
+	// M3-P0-2, M3-P0-4, M3-P1-4: HasRemoteConfigured, TryRebaseInWorktree, and multi-commit CommitWorktreeToMain squash.
+	if !repo.HasRemoteConfigured(ctx) {
+		t.Fatal("expected HasRemoteConfigured() == true")
+	}
+	if (&Repo{Path: repo.Path, Remote: "missing-remote", Branch: "main"}).HasRemoteConfigured(ctx) {
+		t.Fatal("expected HasRemoteConfigured() == false for unconfigured remote")
+	}
+	wtSquash := filepath.Join(t.TempDir(), "wt-squash")
+	if err := repo.CreateWorktree(ctx, wtSquash, "job/multi-squash", baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wtSquash, "multi.md"), []byte("rev 1\n"), 0o644)
+	_, _ = repo.CommitAll(ctx, wtSquash, "wiki(review): draft 1")
+	_ = os.WriteFile(filepath.Join(wtSquash, "multi.md"), []byte("rev 2\n"), 0o644)
+	_, _ = repo.CommitAll(ctx, wtSquash, "wiki(review): draft 2")
+	if !repo.TryRebaseInWorktree(ctx, wtSquash, baseSHA) {
+		t.Fatal("expected TryRebaseInWorktree clean rebase to succeed")
+	}
+	if repo.TryRebaseInWorktree(ctx, wtSquash, "-bad-flag") {
+		t.Fatal("expected TryRebaseInWorktree to reject flag-like ref")
+	}
+	beforeCount, _ := repo.RevListCount(ctx, repo.Path, "HEAD")
+	if _, err := repo.CommitWorktreeToMain(ctx, CommitWorktreeOpts{
+		Mutex: &mu, WorktreePath: wtSquash, BranchName: "job/multi-squash", Message: "wiki: squashed final", HasRemote: true,
+	}); err != nil {
+		t.Fatalf("multi-commit CommitWorktreeToMain failed: %v", err)
+	}
+	afterCount, _ := repo.RevListCount(ctx, repo.Path, "HEAD")
+	if afterCount != beforeCount+1 {
+		t.Fatalf("M3-P0-2: expected multi-commit branch squashed to +1 commit on main, got %d -> %d", beforeCount, afterCount)
+	}
 }

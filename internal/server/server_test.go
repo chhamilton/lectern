@@ -638,11 +638,11 @@ func TestServerFastPathPatchCommitReadyRetryAndWorkerControlLifecycle(t *testing
 	if rExhausted.Outcome != workerapi.OutcomeAwaitingHuman || rExhausted.ReviewTier != "C" {
 		t.Fatalf("expected awaiting_human Tier C after exhausting T1 retries, got %+v", rExhausted)
 	}
-	if gotBranch := runGitCmd(t, wtEx, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "review/"+cEx.JobID {
-		t.Fatalf("M2-P1-3 regression: expected worktree on branch review/%s, got %s", cEx.JobID, gotBranch)
+	if revSHA, _ := inst.Coordinator.Repo.RefSHA(ctx, "review/"+cEx.JobID); revSHA == "" {
+		t.Fatalf("M2-P1-3 regression: expected committed branch review/%s", cEx.JobID)
 	}
-	if dirty := runGitCmd(t, wtEx, "status", "--porcelain"); dirty != "" {
-		t.Fatalf("M2-P1-3 regression: expected clean committed review worktree, got dirty status:\n%s", dirty)
+	if _, serr := os.Stat(wtEx); !os.IsNotExist(serr) {
+		t.Fatalf("M3-P2-2: expected idle Tier C worktree %s removed after committing review/%s", wtEx, cEx.JobID)
 	}
 
 	// 6c. Worker RebaseConflictError -> requeued_conflict + advances base_commit + escalate_tier_b=1 -> review_queued -> escalate_human commits review/<id>!
@@ -691,11 +691,11 @@ func TestServerFastPathPatchCommitReadyRetryAndWorkerControlLifecycle(t *testing
 	if compEsc.Outcome != workerapi.OutcomeAwaitingHuman || compEsc.ReviewTier != "C" {
 		t.Fatalf("expected awaiting_human on escalate_human verdict, got %+v", compEsc)
 	}
-	if gotBranch := runGitCmd(t, wtRace2, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "review/"+cRevEsc.JobID {
-		t.Fatalf("M2-P1-3 regression: expected escalated worktree on branch review/%s, got %s", cRevEsc.JobID, gotBranch)
+	if revSHA, _ := inst.Coordinator.Repo.RefSHA(ctx, "review/"+cRevEsc.JobID); revSHA == "" {
+		t.Fatalf("M2-P1-3 regression: expected committed branch review/%s after Tier B escalation", cRevEsc.JobID)
 	}
-	if dirty := runGitCmd(t, wtRace2, "status", "--porcelain"); dirty != "" {
-		t.Fatalf("M2-P1-3 regression: expected clean committed review branch after Tier B escalation, got:\n%s", dirty)
+	if _, serr := os.Stat(wtRace2); !os.IsNotExist(serr) {
+		t.Fatalf("M3-P2-2: expected idle Tier C worktree %s removed after committing review/%s", wtRace2, cRevEsc.JobID)
 	}
 }
 
@@ -1148,8 +1148,11 @@ func TestServerEdgeBranchesAndCommitReadyConflictRecovery(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(failBody, state.StatusAwaitingHuman) {
 		t.Fatalf("expected awaiting_human on review attempt exhaustion, got %d %s", code, failBody)
 	}
-	if br := runGitCmd(t, wtRevEx, "rev-parse", "--abbrev-ref", "HEAD"); br != "review/"+revExJob.ID {
-		t.Fatalf("expected review/%s branch after review failure exhaustion, got %s", revExJob.ID, br)
+	if revSHA, _ := inst.Coordinator.Repo.RefSHA(ctx, "review/"+revExJob.ID); revSHA == "" {
+		t.Fatalf("expected review/%s branch committed after review failure exhaustion", revExJob.ID)
+	}
+	if _, serr := os.Stat(wtRevEx); !os.IsNotExist(serr) {
+		t.Fatalf("M3-P2-2: expected idle Tier C worktree %s removed after committing review/%s", wtRevEx, revExJob.ID)
 	}
 
 	// 4. roleForJob consolidator, validateInlineSubmission / SubmitSource / ProposeKnowledge validation errors,

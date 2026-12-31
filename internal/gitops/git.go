@@ -426,6 +426,53 @@ func (r *Repo) CommitAll(ctx context.Context, dir, message string) (string, erro
 	return r.HeadSHAIn(ctx, dir)
 }
 
+// HasRemoteConfigured reports whether r.Remote (default "origin") has a configured remote URL in r.Path.
+func (r *Repo) HasRemoteConfigured(ctx context.Context) bool {
+	rem := strings.TrimSpace(r.Remote)
+	if rem == "" || strings.HasPrefix(rem, "-") {
+		return false
+	}
+	out, _, err := r.run(ctx, r.Path, "remote", "get-url", rem)
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// TryRebaseInWorktree attempts to rebase worktreePath onto targetRef.
+// If any conflict occurs, it aborts the rebase cleanly and returns false, leaving worktreePath at its original commit.
+func (r *Repo) TryRebaseInWorktree(ctx context.Context, worktreePath, targetRef string) bool {
+	ref := strings.TrimSpace(targetRef)
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	if _, _, err := r.run(ctx, worktreePath, "rebase", ref); err != nil {
+		_, _, _ = r.run(ctx, worktreePath, "rebase", "--abort")
+		return false
+	}
+	return true
+}
+
+// SquashOntoInWorktree soft-resets worktreePath onto baseRef and creates a single squashed commit with message.
+// Returns ErrNoChanges if the squashed tree has zero net changes relative to baseRef.
+func (r *Repo) SquashOntoInWorktree(ctx context.Context, worktreePath, baseRef, message string) error {
+	base := strings.TrimSpace(baseRef)
+	if base == "" || strings.HasPrefix(base, "-") {
+		return fmt.Errorf("invalid squash base ref %q", baseRef)
+	}
+	if _, stderr, err := r.run(ctx, worktreePath, "reset", "--soft", base); err != nil {
+		return fmt.Errorf("git reset --soft %s: %w (%s)", base, err, strings.TrimSpace(stderr))
+	}
+	status, serr := r.StatusPorcelain(ctx, worktreePath)
+	if serr != nil {
+		return serr
+	}
+	if status == "" {
+		return ErrNoChanges
+	}
+	if _, stderr, err := r.run(ctx, worktreePath, "commit", "-m", message); err != nil {
+		return fmt.Errorf("git squash commit: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 // FormatCommitMessage formats a subject line followed by structured Git trailers.
 func FormatCommitMessage(subject string, trailers map[string]string, order []string) string {
 	var b strings.Builder

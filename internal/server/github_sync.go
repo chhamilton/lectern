@@ -25,7 +25,9 @@ type tierCTransitionOpts struct {
 }
 
 func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.JobRecord, wtPath, actor string, opts tierCTransitionOpts) error {
-	c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
+	if err := c.commitReviewWorktreeIfPresent(ctx, job, wtPath); err != nil {
+		return err
+	}
 	c.Deletions.Clear(job.ID)
 
 	var payload StoredJobPayload
@@ -35,6 +37,11 @@ func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.
 		payload.ReviewerSummary = opts.Verdict.Summary
 		payload.ReviewerFindings = opts.Verdict.Findings
 		payloadDirty = true
+	} else if (job.JobType == state.JobTypePRRevision || job.PRRevisionCount > 0) && (payload.ReviewerSummary != "" || len(payload.ReviewerFindings) > 0) {
+		// Clear pre-revision Tier B findings after a pr_revision compile turn updates the branch.
+		payload.ReviewerSummary = ""
+		payload.ReviewerFindings = nil
+		payloadDirty = true
 	}
 	if len(opts.T1Diagnostics) > 0 {
 		payload.T1Diagnostics = opts.T1Diagnostics
@@ -43,14 +50,31 @@ func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.
 		payload.T1Diagnostics = nil
 		payloadDirty = true
 	}
+
+	reviewBranch := reviewBranchName(job.ID, job.PRBranch)
+	branchDiff := c.computeReviewBranchDiffMetrics(ctx, reviewBranch, payload.RawPath)
+	if branchDiff != nil && opts.Diff != nil && opts.Diff.MaxDeletionRatio > branchDiff.MaxDeletionRatio {
+		branchDiff.MaxDeletionRatio = opts.Diff.MaxDeletionRatio
+	}
+	diffForTargets := branchDiff
+	if diffForTargets == nil {
+		diffForTargets = opts.Diff
+	}
+
+	mergedTargets := mergeUniquePaths(job.TargetPaths, payload.RawPath, diffForTargets)
+	targetsDirty := !slices.Equal(mergedTargets, job.TargetPaths)
 	if payloadDirty {
 		if b, merr := json.Marshal(payload); merr == nil {
 			job.PayloadJSON = string(b)
-			_ = c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, job.BaseCommit, job.PayloadJSON, job.TargetPaths)
+		}
+	}
+	if payloadDirty || targetsDirty {
+		job.TargetPaths = mergedTargets
+		if err := c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, job.BaseCommit, job.PayloadJSON, job.TargetPaths); err != nil {
+			return err
 		}
 	}
 
-	reviewBranch := "review/" + job.ID
 	if err := c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, actor, reviewBranch, job.PRURL, job.PRNumber, opts.Reason); err != nil {
 		return err
 	}
@@ -58,21 +82,49 @@ func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.
 	// Best-effort push review/<job.ID> and open/update GitHub PR; transient failures are retried by SyncGitHubPRs.
 	freshJob, _, err := c.StateDB.GetJob(ctx, job.ID)
 	if err == nil && freshJob != nil {
-		c.publishTierCPR(ctx, freshJob, opts.Diff)
+		c.publishTierCPR(ctx, freshJob, branchDiff)
 	}
 	return nil
+}
+
+func mergeUniquePaths(existing []string, rawPath string, diff *worker.DiffMetrics) []string {
+	out := make([]string, 0, len(existing)+4)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, p := range existing {
+		add(p)
+	}
+	add(rawPath)
+	if diff != nil {
+		for _, p := range diff.ModifiedPaths {
+			add(p)
+		}
+		for _, p := range diff.DeletedPaths {
+			add(p)
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) publishTierCPR(ctx context.Context, job *state.JobRecord, diff *worker.DiffMetrics) {
 	if !c.HasRemote && c.GitHub == nil {
 		return
 	}
-	reviewBranch := job.PRBranch
-	if reviewBranch == "" {
-		reviewBranch = "review/" + job.ID
-	}
+	reviewBranch := reviewBranchName(job.ID, job.PRBranch)
 	if revSHA, _ := c.Repo.RefSHA(ctx, reviewBranch); revSHA == "" {
 		return
+	}
+	// Never force-push over a PR that was already closed or merged on GitHub while a revision worker was running.
+	if c.GitHub != nil && job.PRNumber > 0 {
+		if existingPR, gerr := c.GitHub.GetPullRequest(ctx, job.PRNumber); gerr == nil && existingPR != nil {
+			if existingPR.Merged || strings.EqualFold(existingPR.State, "closed") {
+				return
+			}
+		}
 	}
 	if c.HasRemote {
 		if err := c.Repo.PushBranch(ctx, reviewBranch, true); err != nil {
@@ -87,8 +139,7 @@ func (c *Coordinator) publishTierCPR(ctx context.Context, job *state.JobRecord, 
 	var payload StoredJobPayload
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
 	if diff == nil {
-		wtPath := filepath.Join(c.WorktreesRoot, job.ID)
-		diff, _ = worker.ComputeWorktreeDiff(ctx, wtPath, job.BaseCommit, payload.RawPath)
+		diff = c.computeReviewBranchDiffMetrics(ctx, reviewBranch, payload.RawPath)
 	}
 
 	var rawSources []string
@@ -129,7 +180,7 @@ func (c *Coordinator) publishTierCPR(ctx context.Context, job *state.JobRecord, 
 	pr, err := c.GitHub.EnsurePullRequest(ctx, github.EnsurePROpts{
 		ExistingPRNumber: job.PRNumber,
 		HeadBranch:       reviewBranch,
-		Title:            "Wiki review: " + summarizeJob(job),
+		Title:            github.SanitizePRTitle("Wiki review: " + summarizeJob(job)),
 		Body:             github.FormatTierCPRBody(bodyIn),
 	})
 	if err != nil {
@@ -257,10 +308,13 @@ func (c *Coordinator) syncMergedRemoteMain(ctx context.Context, mergedJob *state
 		}
 		return nil
 	})
+	// Reconcile index.db unconditionally even if pushing the follow-up Generated-Sync commit failed,
+	// because local /data/repo already fast-forwarded to the pulled remote merge commit.
+	_, _, _, rerr := c.IndexDB.Reconcile(ctx, c.Repo, c.RepoRoot, false)
 	if err != nil {
 		return "", err
 	}
-	if _, _, _, rerr := c.IndexDB.Reconcile(ctx, c.Repo, c.RepoRoot, false); rerr != nil {
+	if rerr != nil {
 		return "", rerr
 	}
 	_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
@@ -285,11 +339,11 @@ func (c *Coordinator) syncExternalOriginMain(ctx context.Context) (bool, error) 
 		_, gerr := index.GenerateIndices(repoPath)
 		return gerr
 	})
+	// Reconcile index.db unconditionally (O(1) no-op when indexed_commit_sha == HEAD) so a transient
+	// Generated-Sync push error never leaves index.db behind an already-pulled local main HEAD.
+	_, _, _, _ = c.IndexDB.Reconcile(ctx, c.Repo, c.RepoRoot, false)
 	if err != nil {
 		return false, err
-	}
-	if newSHA != localHead || changed {
-		_, _, _, _ = c.IndexDB.Reconcile(ctx, c.Repo, c.RepoRoot, false)
 	}
 	if newSHA != "" && newSHA != lastSHA {
 		_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
@@ -297,10 +351,46 @@ func (c *Coordinator) syncExternalOriginMain(ctx context.Context) (bool, error) 
 	return changed || newSHA != localHead, nil
 }
 
-func (c *Coordinator) cleanupReviewArtifacts(ctx context.Context, jobID, prBranch string, deleteRemote bool) {
-	if prBranch == "" {
-		prBranch = "review/" + jobID
+func (c *Coordinator) computeReviewBranchDiffMetrics(ctx context.Context, reviewBranch, serverRawPath string) *worker.DiffMetrics {
+	revSHA, err := c.Repo.RefSHA(ctx, reviewBranch)
+	if err != nil || revSHA == "" {
+		return nil
 	}
+	baseSHA, err := c.Repo.MergeBase(ctx, "main", revSHA)
+	if err != nil || baseSHA == "" {
+		return nil
+	}
+	unified, _ := c.Repo.DiffBranches(ctx, "main", reviewBranch)
+	entries, _ := c.Repo.DiffNameStatus(ctx, baseSHA, revSHA)
+	dm := &worker.DiffMetrics{UnifiedDiff: unified}
+	for _, ent := range entries {
+		if ent.Path == serverRawPath || markdown.IsGeneratedPath(ent.Path) {
+			continue
+		}
+		if ent.Status == "D" {
+			dm.DeletedPaths = append(dm.DeletedPaths, ent.Path)
+			if strings.HasPrefix(ent.Path, "wiki/") {
+				dm.PagesModified++
+				dm.ExistingWikiModified++
+				if dm.MaxDeletionRatio < 1.0 {
+					dm.MaxDeletionRatio = 1.0
+				}
+			}
+			continue
+		}
+		dm.ModifiedPaths = append(dm.ModifiedPaths, ent.Path)
+		if strings.HasPrefix(ent.Path, "wiki/") {
+			dm.PagesModified++
+			if ent.Status != "A" {
+				dm.ExistingWikiModified++
+			}
+		}
+	}
+	return dm
+}
+
+func (c *Coordinator) cleanupReviewArtifacts(ctx context.Context, jobID, prBranch string, deleteRemote bool) {
+	prBranch = reviewBranchName(jobID, prBranch)
 	c.Deletions.Clear(jobID)
 	wtPath := filepath.Join(c.WorktreesRoot, jobID)
 	_ = c.Repo.RemoveWorktree(ctx, wtPath, prBranch)

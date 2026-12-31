@@ -150,6 +150,13 @@ func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreeP
 		out = append(out, h)
 	}
 	slices.SortFunc(out, func(a, b index.SearchHit) int {
+		ra, rb := matchTierRank(a.MatchTier), matchTierRank(b.MatchTier)
+		if ra != rb {
+			if ra > rb {
+				return -1
+			}
+			return 1
+		}
 		if a.Score != b.Score {
 			if a.Score > b.Score {
 				return -1
@@ -162,6 +169,19 @@ func searchWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktreeP
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func matchTierRank(tier string) int {
+	switch tier {
+	case "exact":
+		return 3
+	case "and":
+		return 2
+	case "or":
+		return 1
+	default:
+		return 0
+	}
 }
 
 // neighborsWithWorktreeOverlay traverses the N-hop link graph (depth <= 2, node cap 40)
@@ -228,7 +248,7 @@ func neighborsWithWorktreeOverlay(ctx context.Context, indexDB *index.DB, worktr
 			if _, del := ov.deletedPaths[e.TargetPath]; del {
 				continue
 			}
-			if e.Resolved || pageExists(e.TargetPath) {
+			if pageExists(e.TargetPath) {
 				targets = appendUniqueSorted(targets, e.TargetPath)
 			}
 		}

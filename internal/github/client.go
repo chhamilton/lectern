@@ -206,20 +206,11 @@ func (c *Client) ListNewOwnerFeedback(ctx context.Context, prNumber int, cursors
 		return nil, err
 	}
 	for _, rv := range reviews {
-		if rv.ID <= cursors.LastReviewID {
-			continue
-		}
-		if rv.ID > next.LastReviewID {
-			next.LastReviewID = rv.ID
-		}
-		if !c.isAllowedOwner(rv.User) {
+		body, ok := c.acceptOwnerFeedback(rv.ID, cursors.LastReviewID, &next.LastReviewID, rv.User, rv.Body, true)
+		if !ok {
 			continue
 		}
 		stateUpper := strings.ToUpper(strings.TrimSpace(rv.State))
-		body := strings.TrimSpace(rv.Body)
-		if strings.Contains(body, AutomatedCommentMarker) {
-			continue
-		}
 		// Trigger on explicit CHANGES_REQUESTED, or COMMENTED review carrying non-empty body.
 		if stateUpper == "CHANGES_REQUESTED" || (stateUpper == "COMMENTED" && body != "") {
 			if body == "" {
@@ -240,17 +231,8 @@ func (c *Client) ListNewOwnerFeedback(ctx context.Context, prNumber int, cursors
 		return nil, err
 	}
 	for _, rc := range revComments {
-		if rc.ID <= cursors.LastReviewCommentID {
-			continue
-		}
-		if rc.ID > next.LastReviewCommentID {
-			next.LastReviewCommentID = rc.ID
-		}
-		if !c.isAllowedOwner(rc.User) {
-			continue
-		}
-		body := strings.TrimSpace(rc.Body)
-		if body == "" || strings.Contains(body, AutomatedCommentMarker) {
+		body, ok := c.acceptOwnerFeedback(rc.ID, cursors.LastReviewCommentID, &next.LastReviewCommentID, rc.User, rc.Body, false)
+		if !ok {
 			continue
 		}
 		line := rc.Line
@@ -272,17 +254,8 @@ func (c *Client) ListNewOwnerFeedback(ctx context.Context, prNumber int, cursors
 		return nil, err
 	}
 	for _, ic := range issComments {
-		if ic.ID <= cursors.LastIssueCommentID {
-			continue
-		}
-		if ic.ID > next.LastIssueCommentID {
-			next.LastIssueCommentID = ic.ID
-		}
-		if !c.isAllowedOwner(ic.User) {
-			continue
-		}
-		body := strings.TrimSpace(ic.Body)
-		if body == "" || strings.Contains(body, AutomatedCommentMarker) {
+		body, ok := c.acceptOwnerFeedback(ic.ID, cursors.LastIssueCommentID, &next.LastIssueCommentID, ic.User, ic.Body, false)
+		if !ok {
 			continue
 		}
 		items = append(items, FeedbackItem{
@@ -296,6 +269,25 @@ func (c *Client) ListNewOwnerFeedback(ctx context.Context, prNumber int, cursors
 		Items:   items,
 		Cursors: next,
 	}, nil
+}
+
+// acceptOwnerFeedback advances *nextCursor for any unseen item ID (> prevCursor) and returns ok=true
+// strictly when the item was authored by the verified numeric OwnerUserID (never a bot or automated comment).
+func (c *Client) acceptOwnerFeedback(id, prevCursor int64, nextCursor *int64, user userWire, rawBody string, allowEmptyBody bool) (string, bool) {
+	if id <= prevCursor {
+		return "", false
+	}
+	if id > *nextCursor {
+		*nextCursor = id
+	}
+	if !c.isAllowedOwner(user) {
+		return "", false
+	}
+	body := strings.TrimSpace(rawBody)
+	if (!allowEmptyBody && body == "") || strings.Contains(body, AutomatedCommentMarker) {
+		return "", false
+	}
+	return body, true
 }
 
 func (c *Client) isAllowedOwner(u userWire) bool {

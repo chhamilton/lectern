@@ -116,6 +116,27 @@ func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing
 		t.Fatal(err)
 	}
 
+	// Create and lease a job with internal host path / stderr errors to verify M2-P1-1 sanitization in wiki_get_change_status!
+	failedJob, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType:     state.JobTypeIngestSource,
+		SubmittedBy: "pat:owner-all",
+		Provider:    "pat:owner-all",
+		AuthMethod:  "pat",
+		TrustLevel:  auth.TrustExternalUntrusted,
+		Summary:     "Sanitized Error Check",
+		PayloadJSON: `{}`,
+		MaxAttempts: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stDB.ClaimNextJob(ctx, state.ClaimOpts{WorkerID: "internal-vm-host-4242", Roles: []string{"compile"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stDB.FailOrRequeueLease(ctx, failedJob.ID, "internal-vm-host-4242", "open /srv/lectern/worktrees/secret-host-dir/file.md: permission denied", false); err != nil {
+		t.Fatal(err)
+	}
+
 	// Enqueue one pending job targeting wiki/entities/postgres.md so include_pending surfaces it via lightweight summary column.
 	pendingJob, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
 		JobType:     state.JobTypeProposeKnowledge,
@@ -131,22 +152,6 @@ func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Also create a job with internal host path / stderr errors to verify M2-P1-1 sanitization in wiki_get_change_status!
-	failedJob, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
-		JobType:     state.JobTypeIngestSource,
-		SubmittedBy: "pat:owner-all",
-		Provider:    "pat:owner-all",
-		AuthMethod:  "pat",
-		TrustLevel:  auth.TrustExternalUntrusted,
-		Summary:     "Sanitized Error Check",
-		PayloadJSON: `{}`,
-		MaxAttempts: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, _ = stDB.FailOrRequeueLease(ctx, failedJob.ID, "internal-vm-host-4242", "open /srv/lectern/worktrees/secret-host-dir/file.md: permission denied", false)
 
 	mux := http.NewServeMux()
 	ts := httptest.NewServer(mux)

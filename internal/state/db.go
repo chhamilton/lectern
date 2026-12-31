@@ -233,6 +233,16 @@ func ensureJobsColumns(ctx context.Context, writer *sql.DB) error {
 	return nil
 }
 
+// TimestampLayout is a fixed-width 9-digit nanosecond UTC timestamp format so SQLite TEXT
+// lexicographical comparisons (`ORDER BY created_at`, `WHERE expires_at <= ?`) never invert
+// `.000000000Z` vs `.000000100Z` timestamps within the same second.
+const TimestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+// FormatTimestamp formats t in UTC with fixed-width 9-digit nanoseconds.
+func FormatTimestamp(t time.Time) string {
+	return t.UTC().Format(TimestampLayout)
+}
+
 func (db *DB) nowUTC() time.Time {
 	if db != nil && db.Now != nil {
 		return db.Now().UTC()
