@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 
@@ -68,6 +69,25 @@ func LoadPolicy(path string) (*Policy, error) {
 		return nil, fmt.Errorf("read policy file %s: %w", path, err)
 	}
 	return ParsePolicy(data)
+}
+
+// LoadRepoPolicy loads <repoRoot>/schema/policy.yaml, falling back to DefaultPolicy() only when
+// the policy file does not exist (returning an error if it exists and is malformed or a symlink).
+func LoadRepoPolicy(repoRoot string) (*Policy, error) {
+	p := filepath.Join(repoRoot, "schema", "policy.yaml")
+	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+		return DefaultPolicy(), nil
+	}
+	return LoadPolicy(p)
+}
+
+// LoadRepoPolicyOrDefault loads <repoRoot>/schema/policy.yaml or falls back to DefaultPolicy() on any error.
+func LoadRepoPolicyOrDefault(repoRoot string) *Policy {
+	pol, err := LoadRepoPolicy(repoRoot)
+	if err != nil {
+		return DefaultPolicy()
+	}
+	return pol
 }
 
 // Validate checks internal invariants of the policy.

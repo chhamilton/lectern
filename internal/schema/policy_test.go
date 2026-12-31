@@ -58,10 +58,34 @@ func TestLoadPolicy(t *testing.T) {
 		t.Fatalf("expected error on missing policy file")
 	}
 	symPath := filepath.Join(dir, "sym-policy.yaml")
-	if err := os.Symlink(path, symPath); err == nil {
+	if symErr := os.Symlink(path, symPath); symErr == nil {
 		if _, err := LoadPolicy(symPath); err == nil {
 			t.Fatalf("expected LoadPolicy to reject symlinked policy.yaml")
 		}
+	}
+
+	// LoadRepoPolicy & LoadRepoPolicyOrDefault: missing file -> DefaultPolicy; custom -> parsed; malformed -> error vs DefaultPolicy fallback.
+	emptyRepo := t.TempDir()
+	defPol, err := LoadRepoPolicy(emptyRepo)
+	if err != nil || defPol.MaxPageLinesHard != DefaultPolicy().MaxPageLinesHard {
+		t.Fatalf("LoadRepoPolicy(emptyRepo) = %+v, %v", defPol, err)
+	}
+	_ = os.MkdirAll(filepath.Join(emptyRepo, "schema"), 0o755)
+	customYAML := strings.Replace(string(DefaultPolicyYAML()), "max_page_lines_hard: 800", "max_page_lines_hard: 555", 1)
+	_ = os.WriteFile(filepath.Join(emptyRepo, "schema", "policy.yaml"), []byte(customYAML), 0o644)
+	custPol, err := LoadRepoPolicy(emptyRepo)
+	if err != nil || custPol.MaxPageLinesHard != 555 {
+		t.Fatalf("LoadRepoPolicy(custom) = %+v, %v", custPol, err)
+	}
+	if LoadRepoPolicyOrDefault(emptyRepo).MaxPageLinesHard != 555 {
+		t.Fatal("LoadRepoPolicyOrDefault should return custom policy when valid")
+	}
+	_ = os.WriteFile(filepath.Join(emptyRepo, "schema", "policy.yaml"), []byte(": [\n"), 0o644)
+	if _, err := LoadRepoPolicy(emptyRepo); err == nil {
+		t.Fatal("expected LoadRepoPolicy error on malformed YAML")
+	}
+	if LoadRepoPolicyOrDefault(emptyRepo).MaxPageLinesHard != DefaultPolicy().MaxPageLinesHard {
+		t.Fatal("LoadRepoPolicyOrDefault should fall back to DefaultPolicy on malformed YAML")
 	}
 }
 

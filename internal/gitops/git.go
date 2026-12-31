@@ -330,7 +330,12 @@ func (r *Repo) StatusPorcelain(ctx context.Context, dir string) (string, error) 
 }
 
 // CommitAll stages all changes in dir and commits with message (subject + trailers).
+// Returns ("", nil) when dir has no uncommitted changes.
 func (r *Repo) CommitAll(ctx context.Context, dir, message string) (string, error) {
+	status, serr := r.StatusPorcelain(ctx, dir)
+	if serr != nil || status == "" {
+		return "", serr
+	}
 	if _, stderr, err := r.run(ctx, dir, "add", "-A"); err != nil {
 		return "", fmt.Errorf("git add -A: %w (%s)", err, strings.TrimSpace(stderr))
 	}

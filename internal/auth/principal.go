@@ -28,9 +28,6 @@ var ValidScopes = []string{ScopeRead, ScopePropose, ScopeIngest, ScopeAdmin}
 // ErrUnauthorized signals missing, malformed, expired, or revoked credentials.
 var ErrUnauthorized = errors.New("unauthorized")
 
-// ErrForbidden signals valid credentials lacking required scope, role, or network ACL.
-var ErrForbidden = errors.New("forbidden")
-
 // Principal is the immutable authenticated identity resolved before any handler executes.
 type Principal struct {
 	ActorID    string   `json:"actor_id"`

@@ -11,21 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/worker"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-type tokenRT struct {
-	base  http.RoundTripper
-	token string
-}
-
-func (t *tokenRT) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := req.Clone(req.Context())
-	c.Header.Set("Authorization", "Bearer "+t.token)
-	return t.base.RoundTrip(c)
-}
 
 func main() {
 	if err := runHarness(); err != nil {
@@ -60,7 +50,7 @@ func runHarness() error {
 	}
 	authed := &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: &tokenRT{base: tlsClient.Transport, token: jobToken},
+		Transport: auth.NewBearerTransport(tlsClient.Transport, jobToken),
 	}
 	cl := mcp.NewClient(&mcp.Implementation{Name: "lectern-e2e-harness", Version: "0.2.0"}, nil)
 	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{

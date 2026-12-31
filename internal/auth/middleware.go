@@ -181,15 +181,8 @@ func NewMCPBearerMiddleware(verifier Verifier, resourceMetadataURL string) func(
 
 // PrincipalFromTokenInfo extracts the verified Principal from an MCP SDK TokenInfo or context.
 func PrincipalFromTokenInfo(ctx context.Context, ti *mcpauth.TokenInfo) *Principal {
-	if ti != nil && ti.Extra != nil {
-		if p, ok := ti.Extra[extraPrincipalKey].(*Principal); ok && p != nil {
-			return p
-		}
-	}
-	if ti2 := mcpauth.TokenInfoFromContext(ctx); ti2 != nil && ti2.Extra != nil {
-		if p, ok := ti2.Extra[extraPrincipalKey].(*Principal); ok && p != nil {
-			return p
-		}
+	if p := extraFromTokenInfo[*Principal](ctx, ti, extraPrincipalKey); p != nil {
+		return p
 	}
 	return PrincipalFromContext(ctx)
 }
@@ -217,17 +210,40 @@ func NewWorkerMCPMiddleware(sessions *JobSessionStore) func(http.Handler) http.H
 
 // JobSessionFromTokenInfo extracts the active *JobSession from an MCP SDK TokenInfo or context.
 func JobSessionFromTokenInfo(ctx context.Context, ti *mcpauth.TokenInfo) *JobSession {
-	if ti != nil && ti.Extra != nil {
-		if s, ok := ti.Extra[extraJobSessionKey].(*JobSession); ok && s != nil {
-			return s
+	return extraFromTokenInfo[*JobSession](ctx, ti, extraJobSessionKey)
+}
+
+// NewBearerTransport wraps base (or http.DefaultTransport when nil) so every outbound HTTP request
+// clones its headers and carries Authorization: Bearer <token>.
+func NewBearerTransport(base http.RoundTripper, token string) http.RoundTripper {
+	return &bearerTransport{base: base, token: token}
+}
+
+type bearerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (b *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+b.token)
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
+func extraFromTokenInfo[T any](ctx context.Context, ti *mcpauth.TokenInfo, key string) T {
+	for _, candidate := range []*mcpauth.TokenInfo{ti, mcpauth.TokenInfoFromContext(ctx)} {
+		if candidate != nil && candidate.Extra != nil {
+			if val, ok := candidate.Extra[key].(T); ok {
+				return val
+			}
 		}
 	}
-	if ti2 := mcpauth.TokenInfoFromContext(ctx); ti2 != nil && ti2.Extra != nil {
-		if s, ok := ti2.Extra[extraJobSessionKey].(*JobSession); ok && s != nil {
-			return s
-		}
-	}
-	return JobSessionFromContext(ctx)
+	var zero T
+	return zero
 }
 
 func extractBearerHeader(r *http.Request) (string, bool) {

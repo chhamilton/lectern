@@ -177,9 +177,17 @@ func TestIndexLifecycleFTSAndSearch(t *testing.T) {
 	if err != nil || len(orphans) != 2 {
 		t.Fatalf("ListOrphans = %+v, %v", orphans, err)
 	}
-	allPages, err := db.ListAllPages(ctx)
-	if err != nil || len(allPages) != 4 {
-		t.Fatalf("ListAllPages = %d, %v", len(allPages), err)
+	pageCount, err := db.CountPages(ctx)
+	if err != nil || pageCount != 4 {
+		t.Fatalf("CountPages = %d, %v", pageCount, err)
+	}
+	redCount, err := db.CountUnresolvedRedLinks(ctx)
+	if err != nil || redCount != 0 {
+		t.Fatalf("CountUnresolvedRedLinks = %d, %v", redCount, err)
+	}
+	outLinks, err := db.GetOutgoingLinks(ctx, "wiki/entities/postgresql.md")
+	if err != nil || len(outLinks) == 0 {
+		t.Fatalf("GetOutgoingLinks = %+v, %v", outLinks, err)
 	}
 
 	// Incremental delete MUST trigger pages_ad cleanly on external-content FTS5.

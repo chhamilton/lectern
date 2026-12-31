@@ -400,6 +400,7 @@ func (ce *CommandExecutor) buildScrubbedEnv(homeDir, tmpRoot, mcpCfgPath, agySet
 		env = append(env,
 			"LECTERN_TLS_CA="+ce.TLSCAPath,
 			"SSL_CERT_FILE="+ce.TLSCAPath,
+			"NODE_EXTRA_CA_CERTS="+ce.TLSCAPath,
 		)
 	}
 	for _, key := range ce.PassthroughEnv {

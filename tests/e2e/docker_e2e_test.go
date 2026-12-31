@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -238,16 +239,6 @@ updated: 2026-12-30
 	}
 }
 
-type e2eBearerRT struct {
-	token string
-}
-
-func (b *e2eBearerRT) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := req.Clone(req.Context())
-	c.Header.Set("Authorization", "Bearer "+b.token)
-	return http.DefaultTransport.RoundTrip(c)
-}
-
 func reserveHostPort(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -413,7 +404,7 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	cl := mcp.NewClient(&mcp.Implementation{Name: "e2e-host-mcp", Version: "0.2.0"}, nil)
 	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             hostServerURL + "/mcp",
-		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: &e2eBearerRT{token: patDoc.Token}},
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, patDoc.Token)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
 	}, nil)

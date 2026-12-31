@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/mcp/public"
@@ -45,21 +46,6 @@ type Result struct {
 	BlobBytes        int64  `json:"blob_bytes,omitempty"`
 	BlobDeduplicated bool   `json:"blob_deduplicated,omitempty"`
 	Deduplicated     bool   `json:"deduplicated,omitempty"`
-}
-
-type bearerRoundTripper struct {
-	base  http.RoundTripper
-	token string
-}
-
-func (b *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header.Set("Authorization", "Bearer "+b.token)
-	base := b.base
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	return base.RoundTrip(clone)
 }
 
 // Run reads MarkdownPath locally, streams optional BlobPath to POST /api/v1/blobs,
@@ -125,7 +111,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// 2. Submit UTF-8 source text via Streamable HTTP MCP (/mcp -> wiki_submit_source).
 	authedClient := &http.Client{
 		Timeout:   baseClient.Timeout,
-		Transport: &bearerRoundTripper{base: baseClient.Transport, token: token},
+		Transport: auth.NewBearerTransport(baseClient.Transport, token),
 	}
 	mcpClient := mcp.NewClient(&mcp.Implementation{
 		Name:    "lectern-ingest-cli",

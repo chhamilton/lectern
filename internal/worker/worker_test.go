@@ -21,17 +21,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type mcpTokenTransport struct {
-	base  http.RoundTripper
-	token string
-}
-
-func (m *mcpTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := req.Clone(req.Context())
-	c.Header.Set("Authorization", "Bearer "+m.token)
-	return m.base.RoundTrip(c)
-}
-
 type inProcRetryT1Executor struct {
 	caPath string
 	turns  int
@@ -45,7 +34,7 @@ func (e *inProcRetryT1Executor) ExecuteTurn(ctx context.Context, in TurnInput) (
 	}
 	authedClient := &http.Client{
 		Timeout:   10 * time.Second,
-		Transport: &mcpTokenTransport{base: tlsClient.Transport, token: in.EphemeralToken},
+		Transport: auth.NewBearerTransport(tlsClient.Transport, in.EphemeralToken),
 	}
 	cl := mcp.NewClient(&mcp.Implementation{Name: "test-worker-agent", Version: "1.0"}, nil)
 	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
@@ -374,6 +363,22 @@ printf '{"response":"{\\"verdict\\":\\"approve\\",\\"summary\\":\\"agy preset re
 	_ = os.WriteFile(badCA, []byte("not-a-valid-pem"), 0o600)
 	if _, err := NewTLSClient(badCA); err == nil {
 		t.Fatal("expected NewTLSClient error on invalid PEM content")
+	}
+
+	// Non-zero CommandExecutor exit formats stderr via cappedBuffer.String(); stdout JSON fallback + TLSCAPath env propagation.
+	_, crashErr := (&CommandExecutor{
+		Command:   `echo "boom on stderr" >&2; exit 7`,
+		TLSCAPath: inst.Config.TLSCertPath,
+	}).ExecuteTurn(ctx, TurnInput{JobID: "j-crash", Role: auth.RoleCompiler})
+	if crashErr == nil || !strings.Contains(crashErr.Error(), "boom on stderr") {
+		t.Fatalf("expected stderr in harness error, got %v", crashErr)
+	}
+	stdoutFallbackOut, err := (&CommandExecutor{
+		Command:   `if [ -z "$NODE_EXTRA_CA_CERTS" ]; then exit 2; fi; printf '{"summary":"from stdout"}'`,
+		TLSCAPath: inst.Config.TLSCertPath,
+	}).ExecuteTurn(ctx, TurnInput{JobID: "j-stdout", Role: auth.RoleCompiler})
+	if err != nil || stdoutFallbackOut.Summary != "from stdout" {
+		t.Fatalf("expected stdout JSON fallback + TLSCAPath env, got %+v (%v)", stdoutFallbackOut, err)
 	}
 }
 

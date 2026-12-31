@@ -112,16 +112,9 @@ func (c *Coordinator) handleClaim(w http.ResponseWriter, r *http.Request) {
 
 func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecord, workerID string) (*ClaimResponse, error) {
 	wtPath := filepath.Join(c.WorktreesRoot, job.ID)
-	var role string
+	role := roleForJob(job)
 
-	if job.Phase == state.PhaseReview || job.Status == state.StatusReviewLeased {
-		// Preserve compiled worktree completely untouched for Tier B read-only reviewer.
-		role = auth.RoleReviewer
-	} else {
-		role = auth.RoleCompiler
-		if strings.HasPrefix(job.JobType, "consolidate_") {
-			role = auth.RoleConsolidator
-		}
+	if role != auth.RoleReviewer {
 		c.Deletions.Clear(job.ID)
 
 		headSHA, err := c.Repo.HeadSHA(ctx)
@@ -150,7 +143,9 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 			}
 		}
 		if headSHA != job.BaseCommit {
-			_ = c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, headSHA, job.PayloadJSON, job.TargetPaths)
+			if err := c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, headSHA, job.PayloadJSON, job.TargetPaths); err != nil {
+				return nil, err
+			}
 			job.BaseCommit = headSHA
 		}
 	}
@@ -311,11 +306,7 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
-			role := auth.RoleCompiler
-			if strings.HasPrefix(job.JobType, "consolidate_") {
-				role = auth.RoleConsolidator
-			}
-			newTok, _, merr := c.Sessions.Mint(job.ID, req.WorkerID, role, wtPath, hardDeadline, c.MaxToolCalls)
+			newTok, _, merr := c.Sessions.Mint(job.ID, req.WorkerID, roleForJob(job), wtPath, hardDeadline, c.MaxToolCalls)
 			if merr != nil {
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": merr.Error()})
 				return
@@ -330,7 +321,10 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// T1 retries exhausted -> commit dirty worktree onto review/<job.ID> and escalate to Tier C awaiting_human.
-		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, "tier 1 validation retries exhausted")
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, "tier 1 validation retries exhausted"); err != nil {
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
 			Outcome:     workerapi.OutcomeAwaitingHuman,
 			ReviewTier:  "C",
@@ -343,7 +337,10 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	tier, tierReason := classifyReviewTier(job, diff, deletes, pol)
 	switch tier {
 	case "C":
-		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierReason)
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierReason); err != nil {
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
 			Outcome:    workerapi.OutcomeAwaitingHuman,
 			ReviewTier: "C",
@@ -378,7 +375,10 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 		if reason == "" {
 			reason = "escalated by Tier B adversarial reviewer"
 		}
-		_ = c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, reason)
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, reason); err != nil {
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		writeControlJSON(w, http.StatusOK, CompleteResponse{
 			Outcome:    workerapi.OutcomeAwaitingHuman,
 			ReviewTier: "C",
@@ -415,22 +415,8 @@ func (c *Coordinator) commitReviewWorktreeIfPresent(ctx context.Context, job *st
 	}
 	_ = c.Repo.DeleteBranch(ctx, "job/"+job.ID)
 
-	status, serr := c.Repo.StatusPorcelain(ctx, wtPath)
-	if serr == nil && status != "" {
-		msg := gitops.FormatCommitMessage(
-			"wiki(review): "+summarizeJob(job),
-			map[string]string{
-				"Submitted-By": job.SubmittedBy,
-				"Provider":     job.Provider,
-				"Auth-Method":  job.AuthMethod,
-				"Trust-Level":  job.TrustLevel,
-				"Change-Id":    job.ID,
-				"Review-Tier":  "C",
-			},
-			commitTrailerOrder,
-		)
-		_, _ = c.Repo.CommitAll(ctx, wtPath, msg)
-	}
+	msg := formatJobCommitMessage("wiki(review): ", summarizeJob(job), job.SubmittedBy, job.Provider, job.AuthMethod, job.TrustLevel, job.ID, "C", "")
+	_, _ = c.Repo.CommitAll(ctx, wtPath, msg)
 }
 
 func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Context, job *state.JobRecord, wtPath, tier, reviewNotes, workerID, workerModel, reqSummary string, diff *worker.DiffMetrics, rawPath string) {
@@ -454,19 +440,7 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 		return
 	}
 
-	commitMsg := gitops.FormatCommitMessage(
-		"wiki: "+summary,
-		map[string]string{
-			"Submitted-By": job.SubmittedBy,
-			"Provider":     job.Provider,
-			"Auth-Method":  job.AuthMethod,
-			"Trust-Level":  job.TrustLevel,
-			"Change-Id":    job.ID,
-			"Worker-Model": model,
-			"Review-Tier":  tier,
-		},
-		commitTrailerOrder,
-	)
+	commitMsg := formatJobCommitMessage("wiki: ", summary, job.SubmittedBy, job.Provider, job.AuthMethod, job.TrustLevel, job.ID, tier, model)
 
 	newSHA, cerr := c.commitWorktree(ctx, wtPath, "job/"+job.ID, commitMsg, job.ID, job.SubmittedBy, tier, summary, touched)
 	if cerr != nil {
@@ -474,7 +448,10 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 			headSHA, _ := c.Repo.HeadSHA(ctx)
 			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
 			c.Deletions.Clear(job.ID)
-			_ = c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, touched)
+			if err := c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, touched); err != nil {
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
 				Outcome:      workerapi.OutcomeNoop,
 				ReviewTier:   tier,
@@ -485,7 +462,10 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 		var tpe *gitops.TransientPushError
 		if errors.As(cerr, &tpe) {
 			// Leave worktree & job/<id> intact in commit_ready so background push retries never re-run LLMs.
-			_ = c.StateDB.MarkJobCommitReady(ctx, job.ID, "server", tier, reviewNotes, tpe.Error())
+			if err := c.StateDB.MarkJobCommitReady(ctx, job.ID, "server", tier, reviewNotes, tpe.Error()); err != nil {
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
 				Outcome:    workerapi.OutcomeCommitReady,
 				ReviewTier: tier,
@@ -496,7 +476,10 @@ func (c *Coordinator) finalizeAndCommitJob(w http.ResponseWriter, ctx context.Co
 		if errors.As(cerr, &rce) {
 			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
 			c.Deletions.Clear(job.ID)
-			_ = c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error())
+			if err := c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error()); err != nil {
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
 			c.notifyJobAvailable()
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
 				Outcome:       workerapi.OutcomeRequeuedConflict,
@@ -537,19 +520,7 @@ func (c *Coordinator) handleFail(w http.ResponseWriter, r *http.Request) {
 		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	wtPath := filepath.Join(c.WorktreesRoot, jobID)
-	if phase == state.PhaseCompile {
-		c.Deletions.Clear(jobID)
-		_ = c.Repo.RemoveWorktree(r.Context(), wtPath, "job/"+jobID)
-	} else if newStatus == state.StatusAwaitingHuman {
-		if job, _, jerr := c.StateDB.GetJob(r.Context(), jobID); jerr == nil {
-			c.commitReviewWorktreeIfPresent(r.Context(), job, wtPath)
-		}
-		c.Deletions.Clear(jobID)
-	}
-	if newStatus == state.StatusQueued || newStatus == state.StatusReviewQueued {
-		c.notifyJobAvailable()
-	}
+	c.cleanupFailedOrRequeuedLease(r.Context(), jobID, newStatus, phase, nil)
 	writeControlJSON(w, http.StatusOK, map[string]string{
 		"status": newStatus,
 		"phase":  phase,

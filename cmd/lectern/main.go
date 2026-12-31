@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/chhamilton/lectern/internal/index"
@@ -124,7 +123,7 @@ func cmdValidate(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	policy, err := loadPolicyOrDefault(*repoPath)
+	policy, err := schema.LoadRepoPolicy(*repoPath)
 	if err != nil {
 		return err
 	}
@@ -248,7 +247,7 @@ func cmdRename(args []string, stdout io.Writer) error {
 	if fs.NArg() != 2 {
 		return errors.New("usage: lectern rename --repo <dir> <old-path> <new-path>")
 	}
-	policy, err := loadPolicyOrDefault(*repoPath)
+	policy, err := schema.LoadRepoPolicy(*repoPath)
 	if err != nil {
 		return err
 	}
@@ -259,12 +258,4 @@ func cmdRename(args []string, stdout io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "renamed %s -> %s (%d refs rewritten across %d files)\n",
 		res.OldPath, res.NewPath, res.RewrittenRefs, len(res.UpdatedFiles))
 	return nil
-}
-
-func loadPolicyOrDefault(repoPath string) (*schema.Policy, error) {
-	p := filepath.Join(repoPath, "schema", "policy.yaml")
-	if _, err := os.Lstat(p); os.IsNotExist(err) {
-		return schema.DefaultPolicy(), nil
-	}
-	return schema.LoadPolicy(p)
 }

@@ -631,5 +631,47 @@ func TestResolveCommitSHABranchHelpersAndFlagGuards(t *testing.T) {
 	if err != nil || len(revs) != 1 || revs[0] != "review/br1" {
 		t.Fatalf("ListBranches review/* = %v, %v", revs, err)
 	}
+	// CommitAll no-op vs dirty worktree + StatusPorcelain + HeadSHAIn + PruneWorktrees + CreateWorktree overwrite.
+	if noopSHA, err := repo.CommitAll(ctx, wt, "noop"); err != nil || noopSHA != "" {
+		t.Fatalf("expected empty SHA on clean CommitAll, got %q %v", noopSHA, err)
+	}
+	_ = os.WriteFile(filepath.Join(wt, "review-note.md"), []byte("note\n"), 0o644)
+	if st, err := repo.StatusPorcelain(ctx, wt); err != nil || st == "" {
+		t.Fatalf("expected dirty StatusPorcelain, got %q %v", st, err)
+	}
+	cSHA, err := repo.CommitAll(ctx, wt, "review note")
+	if err != nil || cSHA == "" {
+		t.Fatalf("CommitAll dirty = %q, %v", cSHA, err)
+	}
+	if inSHA, err := repo.HeadSHAIn(ctx, wt); err != nil || inSHA != cSHA {
+		t.Fatalf("HeadSHAIn = %q, %v (want %q)", inSHA, err, cSHA)
+	}
+	// Re-creating a worktree at the same path & branch name cleans up stale worktree/branch automatically.
+	if err := repo.CreateWorktree(ctx, wt, "review/br1", head); err != nil {
+		t.Fatalf("CreateWorktree overwrite failed: %v", err)
+	}
 	_ = repo.RemoveWorktree(ctx, wt, "review/br1")
+	if err := repo.PruneWorktrees(ctx); err != nil {
+		t.Fatalf("PruneWorktrees failed: %v", err)
+	}
+	// Idempotent InitRepo on existing repository + MergeFile3Way clean vs conflict.
+	if err := repo.InitRepo(ctx); err != nil {
+		t.Fatalf("idempotent InitRepo failed: %v", err)
+	}
+	mergedClean, conflict, err := MergeFile3Way(ctx,
+		[]byte("line1\nline2\nline3\n"),
+		[]byte("ours1\nline2\nline3\n"),
+		[]byte("line1\nline2\ntheirs3\n"),
+	)
+	if err != nil || conflict || !strings.Contains(string(mergedClean), "ours1") || !strings.Contains(string(mergedClean), "theirs3") {
+		t.Fatalf("expected clean 3-way merge, got conflict=%v err=%v merged=%q", conflict, err, mergedClean)
+	}
+	mergedConflict, conflict, err := MergeFile3Way(ctx,
+		[]byte("same\n"),
+		[]byte("ours\n"),
+		[]byte("theirs\n"),
+	)
+	if err != nil || !conflict || !strings.Contains(string(mergedConflict), "<<<<<<<") {
+		t.Fatalf("expected conflict markers from MergeFile3Way, got conflict=%v err=%v merged=%q", conflict, err, mergedConflict)
+	}
 }

@@ -1117,7 +1117,7 @@ func TestServerEdgeBranchesAndCommitReadyConflictRecovery(t *testing.T) {
 	runGitCmd(t, filepath.Dir(otherClone), "clone", bareRemote, otherClone)
 	_ = os.WriteFile(filepath.Join(otherClone, "wiki/concepts/page.md"), makePageBytes(t, markdown.WikiFrontmatter{
 		Aliases: []string{}, Created: "2026-12-30", Sources: []string{},
-		Status: "active", Summary: "Remote edit.", Tags: []string{"edge"}, Title: "Page", Type: "concept", Updated: "2026-12-30",
+		Status: "stub", Summary: "Remote edit.", Tags: []string{"edge"}, Title: "Page", Type: "concept", Updated: "2026-12-30",
 	}, "# Page\n\nRemote conflicting edit on L1.\n"), 0o644)
 	runGitCmd(t, otherClone, "add", "-A")
 	runGitCmd(t, otherClone, "commit", "-m", "remote conflict")
@@ -1150,6 +1150,107 @@ func TestServerEdgeBranchesAndCommitReadyConflictRecovery(t *testing.T) {
 	}
 	if br := runGitCmd(t, wtRevEx, "rev-parse", "--abbrev-ref", "HEAD"); br != "review/"+revExJob.ID {
 		t.Fatalf("expected review/%s branch after review failure exhaustion, got %s", revExJob.ID, br)
+	}
+
+	// 4. roleForJob consolidator, validateInlineSubmission / SubmitSource / ProposeKnowledge validation errors,
+	// stagePatchPageWorktree clean branches, worker OutcomeNoop, and compile Tier C deletion-ratio escalation.
+	if got := roleForJob(&state.JobRecord{JobType: "consolidate_nightly", Phase: state.PhaseCompile}); got != auth.RoleConsolidator {
+		t.Fatalf("roleForJob consolidator = %q", got)
+	}
+	for _, badSrc := range []public.SubmitSourceInput{
+		{Title: "", ContentMarkdown: "body"},
+		{Title: "T", ContentMarkdown: "   "},
+		{Title: "T", ContentMarkdown: string([]byte{0xff, 0xfe})},
+		{Title: "T", ContentMarkdown: "body", BlobMime: "application/pdf"},
+		{Title: "T", ContentMarkdown: "body", BlobSHA256: strings.Repeat("a", 64)},
+	} {
+		if _, err := inst.Coordinator.SubmitSource(ctx, owner, badSrc); err == nil {
+			t.Fatalf("expected SubmitSource validation error for %+v", badSrc)
+		}
+	}
+	if _, err := inst.Coordinator.ProposeKnowledge(ctx, owner, public.ProposeKnowledgeInput{
+		Summary: "S", ClaimsMarkdown: "C", SourceRefs: []string{"wiki/concepts/page.md"},
+	}); err == nil {
+		t.Fatal("expected ProposeKnowledge to reject non-raw/ source_refs")
+	}
+
+	curHead, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	wtStage := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(wtStage, "wiki/concepts"), 0o755)
+	if err := inst.Coordinator.stagePatchPageWorktree(ctx, wtStage, curHead, curHead, "wiki/concepts/page.md", []byte("same-base\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.Coordinator.stagePatchPageWorktree(ctx, wtStage, head0, curHead, "wiki/concepts/new-only.md", []byte("missing-at-head\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker OutcomeNoop (zero edits in worktree) & Tier C compile escalation (>=30% deletion ratio) + Server error guards.
+	if _, err := New(ctx, Config{DataDir: t.TempDir()}); err == nil {
+		t.Fatal("expected New error without WorkerSecret")
+	}
+	if _, err := New(ctx, Config{DataDir: t.TempDir(), WorkerSecret: "s", WorkerAllowIPs: []string{"bad-ip"}}); err == nil {
+		t.Fatal("expected New error with invalid WorkerAllowIPs")
+	}
+	noTLSInst, err := New(ctx, Config{DataDir: t.TempDir(), WorkerSecret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noTLSInst.Close()
+	if err := noTLSInst.Serve(ctx); err == nil {
+		t.Fatal("expected Serve error without TLS CertLoader")
+	}
+	lnA, _ := net.Listen("tcp", "127.0.0.1:0")
+	lnB, _ := net.Listen("tcp", "127.0.0.1:0")
+	if err := noTLSInst.ServeListeners(ctx, lnA, lnB); err == nil {
+		t.Fatal("expected ServeListeners error without TLS CertLoader")
+	}
+
+	// Resync local main with origin/main after the simulated external push above, then seed a 15-line page so deleting 14 lines (>=30%) triggers Tier C!
+	runGitCmd(t, inst.Config.RepoRoot, "fetch", "origin", "main")
+	runGitCmd(t, inst.Config.RepoRoot, "reset", "--hard", "origin/main")
+	curHead, _ = inst.Coordinator.Repo.HeadSHA(ctx)
+
+	fifteenLines := "# Ten Lines\n\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11\nL12\nL13\nL14\nL15\n"
+	tenPageFull := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{},
+		Status: "stub", Summary: "Ten lines distinct page.", Tags: []string{"edge"}, Title: "Ten Lines", Type: "concept", Updated: "2026-12-30",
+	}, fifteenLines)
+	tenPageShort := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{},
+		Status: "stub", Summary: "Ten lines distinct page.", Tags: []string{"edge"}, Title: "Ten Lines", Type: "concept", Updated: "2026-12-30",
+	}, "# Ten Lines\n\nL1\n")
+	tenPageRes, err := inst.Coordinator.ProposePatch(ctx, owner, public.ProposePatchInput{
+		Path: "wiki/concepts/ten-lines.md", BaseCommit: curHead, UpdatedMarkdown: string(tenPageFull), Reason: "seed 15 lines",
+	})
+	if err != nil || tenPageRes.Status != state.StatusCommitted {
+		t.Fatalf("seed ten-lines.md = %+v, %v", tenPageRes, err)
+	}
+	curHead = tenPageRes.ResultCommit
+
+	_, _ = inst.StateDB.Writer.ExecContext(ctx, `DELETE FROM jobs WHERE status IN ('queued','leased','review_queued','review_leased')`)
+	noopJob, _, _ := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{"summary":"Noop"}`, BaseCommit: curHead,
+	})
+	code, noopClaimBody := callCtrl("/internal/jobs/claim", `{"worker_id":"w-noop","roles":["compile"]}`)
+	if code != http.StatusOK {
+		t.Fatalf("noop claim = %d %s", code, noopClaimBody)
+	}
+	code, noopCompBody := callCtrl("/internal/jobs/"+noopJob.ID+"/complete", `{"worker_id":"w-noop"}`)
+	if code != http.StatusOK || !strings.Contains(noopCompBody, workerapi.OutcomeNoop) {
+		t.Fatalf("expected OutcomeNoop, got %d %s", code, noopCompBody)
+	}
+
+	tierCJob, _, _ := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, PayloadJSON: `{"summary":"TierCDelete"}`, BaseCommit: curHead,
+	})
+	_, _ = callCtrl("/internal/jobs/claim", `{"worker_id":"w-tc","roles":["compile"]}`)
+	wtTC := filepath.Join(inst.Config.WorktreesRoot, tierCJob.ID)
+	_ = markdown.WriteFileAtomic(filepath.Join(wtTC, "wiki/concepts/ten-lines.md"), tenPageShort)
+	code, tcCompBody := callCtrl("/internal/jobs/"+tierCJob.ID+"/complete", `{"worker_id":"w-tc"}`)
+	if code != http.StatusOK || !strings.Contains(tcCompBody, workerapi.OutcomeAwaitingHuman) {
+		t.Fatalf("expected Tier C OutcomeAwaitingHuman on >=30%% deletion ratio, got %d %s", code, tcCompBody)
 	}
 }
 

@@ -30,39 +30,31 @@ func (c *Coordinator) RetryCommitReadyJobs(ctx context.Context) (int, error) {
 			tier = "A"
 		}
 		summary := summarizeJob(&job)
-		msg := gitops.FormatCommitMessage(
-			"wiki: "+summary,
-			map[string]string{
-				"Submitted-By": job.SubmittedBy,
-				"Provider":     job.Provider,
-				"Auth-Method":  job.AuthMethod,
-				"Trust-Level":  job.TrustLevel,
-				"Change-Id":    job.ID,
-				"Review-Tier":  tier,
-			},
-			commitTrailerOrder,
-		)
+		msg := formatJobCommitMessage("wiki: ", summary, job.SubmittedBy, job.Provider, job.AuthMethod, job.TrustLevel, job.ID, tier, "")
 		newSHA, cerr := c.commitWorktree(ctx, wtPath, "job/"+job.ID, msg, job.ID, job.SubmittedBy, tier, summary, job.TargetPaths)
 		if cerr == nil {
-			_ = c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, newSHA, job.TargetPaths)
-			c.Deletions.Clear(job.ID)
-			completed++
+			if err := c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, newSHA, job.TargetPaths); err == nil {
+				c.Deletions.Clear(job.ID)
+				completed++
+			}
 			continue
 		}
 		if errors.Is(cerr, gitops.ErrNoChanges) {
 			headSHA, _ := c.Repo.HeadSHA(ctx)
 			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
 			c.Deletions.Clear(job.ID)
-			_ = c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, job.TargetPaths)
-			completed++
+			if err := c.StateDB.MarkJobCommitted(ctx, job.ID, "server", tier, headSHA, job.TargetPaths); err == nil {
+				completed++
+			}
 			continue
 		}
 		var rce *gitops.RebaseConflictError
 		if errors.As(cerr, &rce) {
 			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
 			c.Deletions.Clear(job.ID)
-			_ = c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error())
-			c.notifyJobAvailable()
+			if err := c.StateDB.RequeueJobAfterRebaseConflict(ctx, job.ID, rce.NewOriginSHA, rce.Error()); err == nil {
+				c.notifyJobAvailable()
+			}
 		}
 	}
 	return completed, nil
@@ -88,19 +80,28 @@ func (c *Coordinator) recoverLeasedJobs(ctx context.Context, jobs []state.JobRec
 			continue
 		}
 		recovered++
-		wtPath := filepath.Join(c.WorktreesRoot, job.ID)
-		if phase == state.PhaseCompile {
-			c.Deletions.Clear(job.ID)
-			_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+job.ID)
-		} else if newStatus == state.StatusAwaitingHuman {
-			c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
-			c.Deletions.Clear(job.ID)
-		}
-		if newStatus == state.StatusQueued || newStatus == state.StatusReviewQueued {
-			c.notifyJobAvailable()
-		}
+		c.cleanupFailedOrRequeuedLease(ctx, job.ID, newStatus, phase, job)
 	}
 	return recovered
+}
+
+func (c *Coordinator) cleanupFailedOrRequeuedLease(ctx context.Context, jobID, newStatus, phase string, job *state.JobRecord) {
+	wtPath := filepath.Join(c.WorktreesRoot, jobID)
+	if phase == state.PhaseCompile {
+		c.Deletions.Clear(jobID)
+		_ = c.Repo.RemoveWorktree(ctx, wtPath, "job/"+jobID)
+	} else if newStatus == state.StatusAwaitingHuman {
+		if job == nil {
+			job, _, _ = c.StateDB.GetJob(ctx, jobID)
+		}
+		if job != nil {
+			c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
+		}
+		c.Deletions.Clear(jobID)
+	}
+	if newStatus == state.StatusQueued || newStatus == state.StatusReviewQueued {
+		c.notifyJobAvailable()
+	}
 }
 
 // RecoverStartupState executes deterministic startup reconciliation on server boot:

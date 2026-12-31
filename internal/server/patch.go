@@ -241,19 +241,7 @@ func (c *Coordinator) ProposePatch(ctx context.Context, p *auth.Principal, in pu
 		}
 	}
 
-	commitMsg := gitops.FormatCommitMessage(
-		"wiki: "+reason,
-		map[string]string{
-			"Submitted-By": p.ActorID,
-			"Provider":     p.Provider,
-			"Auth-Method":  p.AuthMethod,
-			"Trust-Level":  p.TrustLevel,
-			"Change-Id":    jobID,
-			"Worker-Model": "fast-path/deterministic",
-			"Review-Tier":  "A",
-		},
-		commitTrailerOrder,
-	)
+	commitMsg := formatJobCommitMessage("wiki: ", reason, p.ActorID, p.Provider, p.AuthMethod, p.TrustLevel, jobID, "A", "fast-path/deterministic")
 
 	fastOpts := state.FastPathCommitOpts{
 		ID:             jobID,

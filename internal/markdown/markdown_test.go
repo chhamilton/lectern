@@ -706,4 +706,21 @@ func TestCritiqueM1AuditRegressions(t *testing.T) {
 			t.Fatal("expected WriteFileAtomic to refuse overwriting symlink")
 		}
 	}
+
+	// 7. ComputeLineDeletionRatio direct unit checks.
+	if got := ComputeLineDeletionRatio(nil, []byte("a\n")); got != 0 {
+		t.Fatalf("empty old deletion ratio = %v, want 0", got)
+	}
+	if got := ComputeLineDeletionRatio([]byte("\n   \n\t\n"), []byte("")); got != 0 {
+		t.Fatalf("whitespace-only old deletion ratio = %v, want 0", got)
+	}
+	if got := ComputeLineDeletionRatio([]byte("a\nb\nc\nd\n"), []byte("a\nc\nnew\n")); got != 0.5 {
+		t.Fatalf("partial deletion ratio = %v, want 0.5", got)
+	}
+	if got := ComputeLineDeletionRatio([]byte("dup\ndup\n"), []byte("dup\n")); got != 0.5 {
+		t.Fatalf("duplicate line deletion ratio = %v, want 0.5", got)
+	}
+	if got := ComputeLineDeletionRatio([]byte("a\nb\n"), nil); got != 1.0 {
+		t.Fatalf("full deletion ratio = %v, want 1.0", got)
+	}
 }

@@ -284,4 +284,54 @@ func TestGuardsAndMiddlewares(t *testing.T) {
 	if wWorker.Code != http.StatusOK || wWorker.Body.String() != "job-99:compiler" {
 		t.Fatalf("worker MCP middleware = %d %q", wWorker.Code, wWorker.Body.String())
 	}
+
+	// WorkerSourceIPGuard rejects non-allowlisted IP with 403.
+	rWorkerBadIP := httptest.NewRequest(http.MethodPost, "/worker/mcp", nil)
+	rWorkerBadIP.RemoteAddr = "203.0.113.9:5555"
+	rWorkerBadIP.Header.Set("Authorization", "Bearer "+jTok)
+	wWorkerBadIP := httptest.NewRecorder()
+	workerMW.ServeHTTP(wWorkerBadIP, rWorkerBadIP)
+	if wWorkerBadIP.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 from WorkerSourceIPGuard, got %d", wWorkerBadIP.Code)
+	}
+
+	// BearerHTTPGuard without metadata URL + invalid bearer token.
+	bgPlain := BearerHTTPGuard(verifier, "", ScopeRead, okHandler)
+	rInvalidTok := httptest.NewRequest(http.MethodGet, "/api", nil)
+	rInvalidTok.Header.Set("Authorization", "Bearer invalid-tok")
+	wInvalidTok := httptest.NewRecorder()
+	bgPlain.ServeHTTP(wInvalidTok, rInvalidTok)
+	if wInvalidTok.Code != http.StatusUnauthorized || wInvalidTok.Header().Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("expected plain Bearer WWW-Authenticate 401, got %d %q", wInvalidTok.Code, wInvalidTok.Header().Get("WWW-Authenticate"))
+	}
+
+	// NewBearerTransport clones request without mutating original headers.
+	var capturedAuth string
+	rt := NewBearerTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		capturedAuth = req.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	}), "tok-xyz")
+	origReq := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
+	if _, err := rt.RoundTrip(origReq); err != nil {
+		t.Fatal(err)
+	}
+	if capturedAuth != "Bearer tok-xyz" || origReq.Header.Get("Authorization") != "" {
+		t.Fatalf("NewBearerTransport auth=%q orig=%q", capturedAuth, origReq.Header.Get("Authorization"))
+	}
+
+	// CanMutate nil / consolidator / reviewer & RemainingToolCalls clamping.
+	var nilSess *JobSession
+	if nilSess.CanMutate() || (&JobSession{Role: RoleReviewer}).CanMutate() || !(&JobSession{Role: RoleConsolidator}).CanMutate() {
+		t.Fatal("CanMutate role checks failed")
+	}
+	budgetSess := &JobSession{Role: RoleCompiler, MaxToolCalls: 1}
+	_, _ = budgetSess.ConsumeToolCall()
+	_, _ = budgetSess.ConsumeToolCall()
+	if budgetSess.RemainingToolCalls() != 0 {
+		t.Fatalf("expected RemainingToolCalls clamped to 0, got %d", budgetSess.RemainingToolCalls())
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

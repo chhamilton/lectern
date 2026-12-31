@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -223,11 +222,32 @@ func (c *Coordinator) acquireIdempotencySlot(ctx context.Context, actorID, provi
 }
 
 func (c *Coordinator) loadPolicy() *schema.Policy {
-	p, err := schema.LoadPolicy(filepath.Join(c.RepoRoot, "schema", "policy.yaml"))
-	if err != nil {
-		return schema.DefaultPolicy()
+	return schema.LoadRepoPolicyOrDefault(c.RepoRoot)
+}
+
+func roleForJob(job *state.JobRecord) string {
+	if job.Phase == state.PhaseReview || job.Status == state.StatusReviewLeased {
+		return auth.RoleReviewer
 	}
-	return p
+	if strings.HasPrefix(job.JobType, "consolidate_") {
+		return auth.RoleConsolidator
+	}
+	return auth.RoleCompiler
+}
+
+func formatJobCommitMessage(prefix, summary, submittedBy, provider, authMethod, trustLevel, changeID, reviewTier, workerModel string) string {
+	trailers := map[string]string{
+		"Submitted-By": submittedBy,
+		"Provider":     provider,
+		"Auth-Method":  authMethod,
+		"Trust-Level":  trustLevel,
+		"Change-Id":    changeID,
+		"Review-Tier":  reviewTier,
+	}
+	if workerModel != "" {
+		trailers["Worker-Model"] = workerModel
+	}
+	return gitops.FormatCommitMessage(prefix+summary, trailers, commitTrailerOrder)
 }
 
 func (c *Coordinator) blobsRootPath() string {

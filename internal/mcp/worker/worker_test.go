@@ -21,16 +21,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type jobBearerTransport struct {
-	token string
-}
-
-func (j *jobBearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := req.Clone(req.Context())
-	c.Header.Set("Authorization", "Bearer "+j.token)
-	return http.DefaultTransport.RoundTrip(c)
-}
-
 func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -60,6 +50,12 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 		Status: "active", Summary: "Legacy page.", Tags: []string{"databases"}, Title: "Legacy", Type: "concept", Updated: "2026-12-30",
 	})
 	_ = os.WriteFile(filepath.Join(repoDir, "wiki/concepts/legacy.md"), append(oldHdr, []byte("# Legacy\n\nTo be split/deleted.\n")...), 0o644)
+
+	peerHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status: "active", Summary: "Clean peer page.", Tags: []string{"databases"}, Title: "Clean Peer", Type: "concept", Updated: "2026-12-30",
+	})
+	_ = os.WriteFile(filepath.Join(repoDir, "wiki/concepts/clean-peer.md"), append(peerHdr, []byte("# Clean Peer\n\nLinks to [PostgreSQL](../entities/postgres.md) and [Missing](missing-red.md).\n")...), 0o644)
 
 	if _, err := index.GenerateIndices(repoDir); err != nil {
 		t.Fatal(err)
@@ -121,7 +117,7 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 		cl := mcp.NewClient(&mcp.Implementation{Name: "worker-test", Version: "1.0"}, nil)
 		sess, cerr := cl.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint:             ts.URL,
-			HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: &jobBearerTransport{token: tok}},
+			HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, tok)},
 			DisableStandaloneSSE: true,
 			MaxRetries:           -1,
 		}, nil)
@@ -343,5 +339,59 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 		if cerr != nil || !res.IsError {
 			t.Fatalf("expected tool error on %s(%v), got res=%+v err=%v", errCall.name, errCall.args, res, cerr)
 		}
+	}
+
+	// 9. Reviewer & Consolidator role instructions + dirty newly-resolved red-link & depth-2 both-direction neighbors overlay.
+	revTok2, _, _ := sessions.Mint(jobRec.ID, "w-rev2", auth.RoleReviewer, wtPath, time.Now().Add(time.Minute), 20)
+	revSess2 := connectWithToken(revTok2)
+	defer revSess2.Close()
+	if revJobOut := mustCall(revSess2, "worktree_get_job", map[string]any{}); !strings.Contains(revJobOut, "Tier B reviewer") {
+		t.Fatalf("expected reviewer instructions, got %s", revJobOut)
+	}
+	compTok3, _, _ := sessions.Mint(jobRec.ID, "w-comp3", auth.RoleCompiler, wtPath, time.Now().Add(time.Minute), 20)
+	compSess3 := connectWithToken(compTok3)
+	defer compSess3.Close()
+	missingHdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/src--11111111.md"},
+		Status: "active", Summary: "Resolved red link.", Tags: []string{"databases"}, Title: "Missing Red", Type: "concept", Updated: "2026-12-30",
+	})
+	mustCall(compSess3, "worktree_write_file", map[string]any{
+		"path":    "wiki/concepts/missing-red.md",
+		"content": string(missingHdr) + "# Missing Red\n\nLinks back to [WAL](../hubs/wal.md).\n",
+	})
+	consTok, _, _ := sessions.Mint(jobRec.ID, "w-cons", auth.RoleConsolidator, wtPath, time.Now().Add(time.Minute), 30)
+	consSess := connectWithToken(consTok)
+	defer consSess.Close()
+
+	if jobOut := mustCall(consSess, "worktree_get_job", map[string]any{}); !strings.Contains(jobOut, "Consolidator role") {
+		t.Fatalf("expected Consolidator instructions, got %s", jobOut)
+	}
+	if healthOut := mustCall(consSess, "search_index", map[string]any{"query": "Missing", "include_repo_health": true}); !strings.Contains(healthOut, "wiki/concepts/missing-red.md") {
+		t.Fatalf("expected dirty newly-created missing-red.md in search_index, got %s", healthOut)
+	}
+	if nbBoth := mustCall(consSess, "get_neighbors", map[string]any{
+		"path": "wiki/entities/postgres.md", "depth": 2, "direction": "both",
+	}); !strings.Contains(nbBoth, "wiki/hubs/wal.md") {
+		t.Fatalf("expected depth-2 both-direction overlay neighbors to include wal.md, got %s", nbBoth)
+	}
+	// Also query neighbors starting from unmodified indexed page ( if any ) or dirty wal.md with direction="in" and "out".
+	if nbIn := mustCall(consSess, "get_neighbors", map[string]any{
+		"path": "wiki/hubs/wal.md", "depth": 1, "direction": "in",
+	}); !strings.Contains(nbIn, "wiki/concepts/missing-red.md") {
+		t.Fatalf("expected inbound dirty neighbor missing-red.md on wal.md, got %s", nbIn)
+	}
+	if nbClean := mustCall(consSess, "get_neighbors", map[string]any{
+		"path": "wiki/concepts/clean-peer.md", "depth": 2, "direction": "both",
+	}); !strings.Contains(nbClean, "wiki/concepts/missing-red.md") || strings.Contains(nbClean, "wiki/concepts/legacy.md") {
+		t.Fatalf("expected clean-peer overlay neighbors to include newly-created missing-red.md and exclude deleted legacy.md, got %s", nbClean)
+	}
+	// Query neighbors on deleted legacy.md -> empty neighbors; list files with prefix.
+	if nbDeleted := mustCall(consSess, "get_neighbors", map[string]any{
+		"path": "wiki/concepts/legacy.md", "depth": 1, "direction": "both",
+	}); !strings.Contains(nbDeleted, `"neighbors":[]`) {
+		t.Fatalf("expected empty neighbors on deleted startPath, got %s", nbDeleted)
+	}
+	if hubFiles := mustCall(consSess, "worktree_list_files", map[string]any{"prefix": "wiki/hubs"}); !strings.Contains(hubFiles, "wiki/hubs/wal.md") {
+		t.Fatalf("expected prefix-filtered worktree_list_files to include wal.md, got %s", hubFiles)
 	}
 }

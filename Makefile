@@ -12,7 +12,7 @@ lint:
 test:
 	go test -race ./...
 	go test -count=1 -coverprofile=coverage.unit.out ./... | tee coverage.pkgs.txt
-	@awk '/^ok/ && /coverage:/ { pkg=$$2; for(i=1;i<=NF;i++) if($$i=="coverage:") { pct=$$(i+1); gsub("%","",pct); if(pct+0 < 82.0) { printf "ERROR: Isolated unit coverage for %s is %.1f%% (< 82.0%% floor)\n", pkg, pct; bad=1 } } } END { if(bad) exit 1 }' coverage.pkgs.txt
+	@awk '/^ok/ && /coverage:/ { pkg=$$2; for(i=1;i<=NF;i++) if($$i=="coverage:") { pct=$$(i+1); gsub("%","",pct); if(pct+0 < 83.5) { printf "ERROR: Isolated unit coverage for %s is %.1f%% (< 83.5%% floor)\n", pkg, pct; bad=1 } } } END { if(bad) exit 1 }' coverage.pkgs.txt
 	@unit_total=$$(go tool cover -func=coverage.unit.out | awk '/^total:/ {gsub("%","",$$3); print $$3}'); \
 		echo "Isolated unit statement coverage: $${unit_total}%"; \
 		awk -v t="$$unit_total" 'BEGIN { if (t + 0 < 85.0) { printf "ERROR: Isolated unit coverage %.1f%% < 85.0%%\n", t; exit 1 } }'

@@ -438,71 +438,18 @@ func (db *DB) PromoteReservedJobToQueued(ctx context.Context, jobID string, opts
 
 // RecordFastPathCommittedJob records (or finalizes a reserved) synchronous owner_trusted Tier A fast-path patch commit.
 func (db *DB) RecordFastPathCommittedJob(ctx context.Context, opts FastPathCommitOpts) (*JobRecord, error) {
-	tx, err := db.Writer.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	id := opts.ID
-	if id == "" {
-		id = NewUUIDv7()
-	}
-	targets := opts.TargetPaths
-	if targets == nil {
-		targets = []string{}
-	}
-	targetsJSON, _ := json.Marshal(targets)
-	var idemNull sql.NullString
-	if strings.TrimSpace(opts.IdempotencyKey) != "" {
-		idemNull = sql.NullString{String: strings.TrimSpace(opts.IdempotencyKey), Valid: true}
-	}
-	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
-	now := db.nowUTC().Format(time.RFC3339Nano)
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE jobs
-		SET phase = ?, status = ?, summary = ?, payload_json = ?, target_paths = ?,
-		    base_commit = ?, result_commit = ?, review_tier = 'A', updated_at = ?
-		WHERE id = ? AND status = 'reserving'
-	`, PhaseCommitReady, StatusCommitted, summary, opts.PayloadJSON, string(targetsJSON),
-		opts.BaseCommit, opts.ResultCommit, now, id)
-	if err != nil {
-		return nil, err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO jobs (
-				id, idempotency_key, job_type, phase, status,
-				submitted_by, provider, auth_method, trust_level,
-				summary, payload_json, target_paths, base_commit, result_commit, review_tier,
-				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'A', ?, ?)
-		`, id, idemNull, JobTypePatchPage, PhaseCommitReady, StatusCommitted,
-			opts.SubmittedBy, opts.Provider, opts.AuthMethod, opts.TrustLevel,
-			summary, opts.PayloadJSON, string(targetsJSON), opts.BaseCommit, opts.ResultCommit,
-			now, now)
-		if err != nil {
-			return nil, fmt.Errorf("record fast-path job: %w", err)
-		}
-	}
-	if err := insertEventTx(ctx, tx, id, "committed_fast_path", opts.SubmittedBy, marshalDetail(map[string]any{"result_commit": opts.ResultCommit}), now); err != nil {
-		return nil, err
-	}
-	rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, id))
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return rec, nil
+	return db.recordFastPathJob(ctx, opts, StatusCommitted, opts.ResultCommit, "",
+		"committed_fast_path", map[string]any{"result_commit": opts.ResultCommit})
 }
 
 // RecordCommitReadyFastPathJob records (or finalizes a reserved) owner_trusted fast-path patch whose verified worktree
 // hit a TransientPushError and is preserved in commit_ready state for retry without an LLM.
 func (db *DB) RecordCommitReadyFastPathJob(ctx context.Context, opts FastPathCommitOpts, pushErr string) (*JobRecord, error) {
+	return db.recordFastPathJob(ctx, opts, StatusCommitReady, "", pushErr,
+		"commit_ready_push_deferred", map[string]any{"error": pushErr})
+}
+
+func (db *DB) recordFastPathJob(ctx context.Context, opts FastPathCommitOpts, status, resultCommit, lastErr, eventType string, eventDetail map[string]any) (*JobRecord, error) {
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -518,9 +465,15 @@ func (db *DB) RecordCommitReadyFastPathJob(ctx context.Context, opts FastPathCom
 		targets = []string{}
 	}
 	targetsJSON, _ := json.Marshal(targets)
-	var idemNull sql.NullString
+	var idemNull, resNull, errNull sql.NullString
 	if strings.TrimSpace(opts.IdempotencyKey) != "" {
 		idemNull = sql.NullString{String: strings.TrimSpace(opts.IdempotencyKey), Valid: true}
+	}
+	if resultCommit != "" {
+		resNull = sql.NullString{String: resultCommit, Valid: true}
+	}
+	if lastErr != "" {
+		errNull = sql.NullString{String: lastErr, Valid: true}
 	}
 	summary := resolveSummary(opts.Summary, opts.PayloadJSON)
 	now := db.nowUTC().Format(time.RFC3339Nano)
@@ -528,10 +481,10 @@ func (db *DB) RecordCommitReadyFastPathJob(ctx context.Context, opts FastPathCom
 	res, err := tx.ExecContext(ctx, `
 		UPDATE jobs
 		SET phase = ?, status = ?, summary = ?, payload_json = ?, target_paths = ?,
-		    base_commit = ?, review_tier = 'A', last_error = ?, updated_at = ?
+		    base_commit = ?, result_commit = ?, review_tier = 'A', last_error = ?, updated_at = ?
 		WHERE id = ? AND status = 'reserving'
-	`, PhaseCommitReady, StatusCommitReady, summary, opts.PayloadJSON, string(targetsJSON),
-		opts.BaseCommit, pushErr, now, id)
+	`, PhaseCommitReady, status, summary, opts.PayloadJSON, string(targetsJSON),
+		opts.BaseCommit, resNull, errNull, now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -541,18 +494,18 @@ func (db *DB) RecordCommitReadyFastPathJob(ctx context.Context, opts FastPathCom
 			INSERT INTO jobs (
 				id, idempotency_key, job_type, phase, status,
 				submitted_by, provider, auth_method, trust_level,
-				summary, payload_json, target_paths, base_commit, review_tier, last_error,
+				summary, payload_json, target_paths, base_commit, result_commit, review_tier, last_error,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'A', ?, ?, ?)
-		`, id, idemNull, JobTypePatchPage, PhaseCommitReady, StatusCommitReady,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'A', ?, ?, ?)
+		`, id, idemNull, JobTypePatchPage, PhaseCommitReady, status,
 			opts.SubmittedBy, opts.Provider, opts.AuthMethod, opts.TrustLevel,
-			summary, opts.PayloadJSON, string(targetsJSON), opts.BaseCommit, pushErr,
+			summary, opts.PayloadJSON, string(targetsJSON), opts.BaseCommit, resNull, errNull,
 			now, now)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("record fast-path job: %w", err)
 		}
 	}
-	if err := insertEventTx(ctx, tx, id, "commit_ready_push_deferred", opts.SubmittedBy, marshalDetail(map[string]any{"error": pushErr}), now); err != nil {
+	if err := insertEventTx(ctx, tx, id, eventType, opts.SubmittedBy, marshalDetail(eventDetail), now); err != nil {
 		return nil, err
 	}
 	rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, id))
@@ -622,21 +575,6 @@ func (db *DB) ListActivePendingSummaries(ctx context.Context) ([]PendingJobSumma
 		out = append(out, p)
 	}
 	return out, rows.Err()
-}
-
-// ListActivePendingJobs queries full JobRecords for active non-terminal jobs via idx_jobs_status.
-func (db *DB) ListActivePendingJobs(ctx context.Context) ([]JobRecord, error) {
-	rows, err := db.Reader.QueryContext(ctx, `
-		SELECT `+jobSelectCols+`
-		FROM jobs
-		WHERE status IN ('queued','leased','review_queued','review_leased','commit_ready','awaiting_human','revision_needed')
-		ORDER BY created_at DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanJobRows(rows)
 }
 
 // ListCommitReadyJobs returns jobs waiting in commit_ready state for remote push retry.

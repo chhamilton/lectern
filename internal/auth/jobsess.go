@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -179,17 +178,4 @@ func (s *JobSessionStore) RevokeHash(hash string) {
 		}
 	}
 	s.mu.Unlock()
-}
-
-type jobSessCtxKey struct{}
-
-// WithJobSession attaches a verified JobSession to ctx.
-func WithJobSession(ctx context.Context, sess *JobSession) context.Context {
-	return context.WithValue(ctx, jobSessCtxKey{}, sess)
-}
-
-// JobSessionFromContext extracts the verified JobSession from ctx, or nil if absent.
-func JobSessionFromContext(ctx context.Context) *JobSession {
-	sess, _ := ctx.Value(jobSessCtxKey{}).(*JobSession)
-	return sess
 }

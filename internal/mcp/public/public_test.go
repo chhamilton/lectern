@@ -49,16 +49,6 @@ func (m *mockCoordinator) ProposePatch(_ context.Context, _ *auth.Principal, _ P
 	}, nil
 }
 
-type authRoundTripper struct {
-	token string
-}
-
-func (a *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := req.Clone(req.Context())
-	c.Header.Set("Authorization", "Bearer "+a.token)
-	return http.DefaultTransport.RoundTrip(c)
-}
-
 func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -206,7 +196,7 @@ func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing
 		cl := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0"}, nil)
 		sess, cerr := cl.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint:             ts.URL + "/mcp",
-			HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: &authRoundTripper{token: tok}},
+			HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, tok)},
 			DisableStandaloneSSE: true,
 			MaxRetries:           -1,
 		}, nil)

@@ -19,19 +19,9 @@ import (
 // SubmitSource validates source inputs, prepares deterministic server-materialized raw/ bytes,
 // computes effective_trust = min(Principal.TrustLevel, SourceTrust), and enqueues ingest_source.
 func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in public.SubmitSourceInput) (*public.EnqueueOutput, error) {
-	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		return nil, errors.New("title is required")
-	}
-	content := strings.TrimSpace(in.ContentMarkdown)
-	if content == "" {
-		return nil, errors.New("content_markdown is required and must be non-empty")
-	}
-	if !utf8.ValidString(in.ContentMarkdown) || !utf8.ValidString(title) {
-		return nil, errors.New("content_markdown and title must be valid UTF-8")
-	}
-	if len(in.ContentMarkdown) > c.MaxInlineSourceBytes {
-		return nil, fmt.Errorf("content_markdown exceeds %d byte limit", c.MaxInlineSourceBytes)
+	title, err := validateInlineSubmission("title", in.Title, "content_markdown", in.ContentMarkdown, c.MaxInlineSourceBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	blobSHA := strings.ToLower(strings.TrimSpace(in.BlobSHA256))
@@ -49,92 +39,38 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 
 	effectiveTrust := auth.ComputeEffectiveSourceTrust(p.TrustLevel, in.SourceURI, in.SelfAuthored)
 	now := c.nowUTC()
-	hash8 := markdown.SHA256Hex([]byte(title + "\n" + strings.TrimSpace(in.SourceURI) + "\n" + in.ContentMarkdown))[:8]
+	sourceURI := strings.TrimSpace(in.SourceURI)
+	hash8 := markdown.SHA256Hex([]byte(title + "\n" + sourceURI + "\n" + in.ContentMarkdown))[:8]
 	slug := slugify(title, "source")
 	rawPath := fmt.Sprintf("raw/%s/%s--%s.md", now.Format("2006/01"), slug, hash8)
 
-	rawHdr, err := markdown.CanonicalizeRawFrontmatter(&markdown.RawFrontmatter{
-		BlobMime:    blobMime,
-		BlobSHA256:  blobSHA,
-		IngestedAt:  now.Format(time.RFC3339),
-		SourceURI:   strings.TrimSpace(in.SourceURI),
-		SubmittedBy: p.ActorID,
-		Title:       title,
-		TrustLevel:  effectiveTrust,
-	})
-	if err != nil {
-		return nil, err
-	}
-	rawBody := strings.TrimRight(in.ContentMarkdown, "\n") + "\n"
-	rawFull := string(rawHdr) + rawBody
-	rawSHA := markdown.SHA256Hex([]byte(rawFull))
-
-	payload := StoredJobPayload{
-		Title:       title,
-		RawPath:     rawPath,
-		RawMarkdown: rawFull,
-		RawSHA256:   rawSHA,
-		SourceURI:   strings.TrimSpace(in.SourceURI),
-		BlobSHA256:  blobSHA,
-		BlobMime:    blobMime,
-		Notes:       strings.TrimSpace(in.Notes),
-	}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-
-	headSHA, _ := c.Repo.HeadSHA(ctx)
-	targetSourcePage := "wiki/sources/" + slug + ".md"
-	job, dedup, err := c.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
-		IdempotencyKey: in.IdempotencyKey,
-		JobType:        state.JobTypeIngestSource,
-		SubmittedBy:    p.ActorID,
-		Provider:       p.Provider,
-		AuthMethod:     p.AuthMethod,
-		TrustLevel:     effectiveTrust,
-		Summary:        title,
-		PayloadJSON:    string(payloadBytes),
-		TargetPaths:    []string{rawPath, targetSourcePage},
-		BaseCommit:     headSHA,
-		EscalateTierB:  effectiveTrust != auth.TrustOwnerTrusted,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !dedup {
-		c.notifyJobAvailable()
-	}
-	outRaw := rawPath
-	if dedup {
-		if prev := extractRawPathFromJob(job.PayloadJSON); prev != "" {
-			outRaw = prev
-		}
-	}
-	return &public.EnqueueOutput{
-		ChangeID:       job.ID,
-		Status:         job.Status,
-		EffectiveTrust: job.TrustLevel,
-		RawPath:        outRaw,
-		Deduplicated:   dedup,
-	}, nil
+	return c.enqueueRawArtifactJob(ctx, p, state.JobTypeIngestSource, in.IdempotencyKey, title, effectiveTrust, rawPath, in.ContentMarkdown,
+		&markdown.RawFrontmatter{
+			BlobMime:    blobMime,
+			BlobSHA256:  blobSHA,
+			IngestedAt:  now.Format(time.RFC3339),
+			SourceURI:   sourceURI,
+			SubmittedBy: p.ActorID,
+			Title:       title,
+			TrustLevel:  effectiveTrust,
+		},
+		[]string{rawPath, "wiki/sources/" + slug + ".md"},
+		func(pl *StoredJobPayload) {
+			pl.Title = title
+			pl.SourceURI = sourceURI
+			pl.BlobSHA256 = blobSHA
+			pl.BlobMime = blobMime
+			pl.Notes = strings.TrimSpace(in.Notes)
+		},
+	)
 }
 
 // ProposeKnowledge validates claims and source_refs, clamps effective_trust across all referenced
 // raw/ sources, prepares deterministic raw/YYYY/MM/proposal-<slug>--<hash8>.md bytes, and enqueues propose_knowledge.
 func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, in public.ProposeKnowledgeInput) (*public.EnqueueOutput, error) {
-	summary := strings.TrimSpace(in.Summary)
-	if summary == "" {
-		return nil, errors.New("summary is required")
-	}
-	if strings.TrimSpace(in.ClaimsMarkdown) == "" {
-		return nil, errors.New("claims_markdown is required and must be non-empty")
-	}
-	if !utf8.ValidString(in.ClaimsMarkdown) || !utf8.ValidString(summary) {
-		return nil, errors.New("claims_markdown and summary must be valid UTF-8")
-	}
-	if len(in.ClaimsMarkdown) > c.MaxInlineSourceBytes {
-		return nil, fmt.Errorf("claims_markdown exceeds %d byte limit", c.MaxInlineSourceBytes)
+	summary, err := validateInlineSubmission("summary", in.Summary, "claims_markdown", in.ClaimsMarkdown, c.MaxInlineSourceBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	var refTrusts []string
@@ -165,20 +101,7 @@ func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, i
 	slug := slugify(summary, "proposal")
 	rawPath := fmt.Sprintf("raw/%s/proposal-%s--%s.md", now.Format("2006/01"), slug, hash8)
 
-	rawHdr, err := markdown.CanonicalizeRawFrontmatter(&markdown.RawFrontmatter{
-		IngestedAt:  now.Format(time.RFC3339),
-		SubmittedBy: p.ActorID,
-		Title:       summary,
-		TrustLevel:  effectiveTrust,
-	})
-	if err != nil {
-		return nil, err
-	}
-	rawFull := string(rawHdr) + strings.TrimRight(in.ClaimsMarkdown, "\n") + "\n"
-	rawSHA := markdown.SHA256Hex([]byte(rawFull))
-
-	var targets []string
-	targets = append(targets, rawPath)
+	targets := []string{rawPath}
 	var cleanHints []string
 	for _, hp := range in.HintedPaths {
 		ch := markdown.CleanCanonicalPath(hp)
@@ -188,13 +111,60 @@ func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, i
 		}
 	}
 
+	return c.enqueueRawArtifactJob(ctx, p, state.JobTypeProposeKnowledge, in.IdempotencyKey, summary, effectiveTrust, rawPath, in.ClaimsMarkdown,
+		&markdown.RawFrontmatter{
+			IngestedAt:  now.Format(time.RFC3339),
+			SubmittedBy: p.ActorID,
+			Title:       summary,
+			TrustLevel:  effectiveTrust,
+		},
+		targets,
+		func(pl *StoredJobPayload) {
+			pl.Summary = summary
+			pl.SourceRefs = cleanRefs
+			pl.HintedPaths = cleanHints
+		},
+	)
+}
+
+func validateInlineSubmission(headName, headVal, bodyName, bodyVal string, maxBytes int) (string, error) {
+	trimmedHead := strings.TrimSpace(headVal)
+	if trimmedHead == "" {
+		return "", fmt.Errorf("%s is required", headName)
+	}
+	if strings.TrimSpace(bodyVal) == "" {
+		return "", fmt.Errorf("%s is required and must be non-empty", bodyName)
+	}
+	if !utf8.ValidString(bodyVal) || !utf8.ValidString(trimmedHead) {
+		return "", fmt.Errorf("%s and %s must be valid UTF-8", bodyName, headName)
+	}
+	if len(bodyVal) > maxBytes {
+		return "", fmt.Errorf("%s exceeds %d byte limit", bodyName, maxBytes)
+	}
+	return trimmedHead, nil
+}
+
+func (c *Coordinator) enqueueRawArtifactJob(
+	ctx context.Context,
+	p *auth.Principal,
+	jobType, idemKey, summary, effectiveTrust, rawPath, bodyMarkdown string,
+	fm *markdown.RawFrontmatter,
+	targets []string,
+	populate func(*StoredJobPayload),
+) (*public.EnqueueOutput, error) {
+	rawHdr, err := markdown.CanonicalizeRawFrontmatter(fm)
+	if err != nil {
+		return nil, err
+	}
+	rawFull := string(rawHdr) + strings.TrimRight(bodyMarkdown, "\n") + "\n"
+
 	payload := StoredJobPayload{
-		Summary:     summary,
 		RawPath:     rawPath,
 		RawMarkdown: rawFull,
-		RawSHA256:   rawSHA,
-		SourceRefs:  cleanRefs,
-		HintedPaths: cleanHints,
+		RawSHA256:   markdown.SHA256Hex([]byte(rawFull)),
+	}
+	if populate != nil {
+		populate(&payload)
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -203,8 +173,8 @@ func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, i
 
 	headSHA, _ := c.Repo.HeadSHA(ctx)
 	job, dedup, err := c.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
-		IdempotencyKey: in.IdempotencyKey,
-		JobType:        state.JobTypeProposeKnowledge,
+		IdempotencyKey: idemKey,
+		JobType:        jobType,
 		SubmittedBy:    p.ActorID,
 		Provider:       p.Provider,
 		AuthMethod:     p.AuthMethod,

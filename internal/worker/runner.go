@@ -148,36 +148,16 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) claimJob(ctx context.Context, wait time.Duration) (*workerapi.ClaimResponse, error) {
-	endpoint := r.baseURL + "/internal/jobs/claim"
+	path := "/internal/jobs/claim"
 	if wait > 0 {
-		endpoint += "?wait=" + wait.String()
-	}
-	body, _ := json.Marshal(workerapi.ClaimRequest{
-		WorkerID: r.cfg.WorkerID,
-		Roles:    r.cfg.Roles,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+r.cfg.WorkerSecret)
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusNoContent {
-		return nil, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("claim failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		path += "?wait=" + wait.String()
 	}
 	var out workerapi.ClaimResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	status, err := r.postControlJSON(ctx, path, workerapi.ClaimRequest{
+		WorkerID: r.cfg.WorkerID,
+		Roles:    r.cfg.Roles,
+	}, &out)
+	if err != nil || status == http.StatusNoContent {
 		return nil, err
 	}
 	return &out, nil
@@ -243,76 +223,65 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 }
 
 func (r *Runner) sendHeartbeat(ctx context.Context, jobID string) (*workerapi.HeartbeatResponse, error) {
-	body, _ := json.Marshal(workerapi.HeartbeatRequest{WorkerID: r.cfg.WorkerID})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/internal/jobs/"+jobID+"/heartbeat", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+r.cfg.WorkerSecret)
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("heartbeat status %d", resp.StatusCode)
-	}
 	var out workerapi.HeartbeatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/heartbeat", workerapi.HeartbeatRequest{WorkerID: r.cfg.WorkerID}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (r *Runner) sendComplete(ctx context.Context, jobID string, turnOut *TurnOutput) (*workerapi.CompleteResponse, error) {
-	payload := workerapi.CompleteRequest{
-		WorkerID: r.cfg.WorkerID,
-	}
+	payload := workerapi.CompleteRequest{WorkerID: r.cfg.WorkerID}
 	if turnOut != nil {
 		payload.Summary = turnOut.Summary
 		payload.WorkerModel = turnOut.WorkerModel
 		payload.AgentOutputJSON = turnOut.AgentOutput
 	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/internal/jobs/"+jobID+"/complete", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+r.cfg.WorkerSecret)
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("complete failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
 	var out workerapi.CompleteResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if _, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/complete", payload, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (r *Runner) sendFail(ctx context.Context, jobID, errMsg string, retryable bool) error {
-	body, _ := json.Marshal(workerapi.FailRequest{
+	_, err := r.postControlJSON(ctx, "/internal/jobs/"+jobID+"/fail", workerapi.FailRequest{
 		WorkerID:  r.cfg.WorkerID,
 		Error:     errMsg,
 		Retryable: retryable,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/internal/jobs/"+jobID+"/fail", bytes.NewReader(body))
+	}, nil)
+	return err
+}
+
+func (r *Runner) postControlJSON(ctx context.Context, path string, reqBody any, respDst any) (int, error) {
+	body, err := json.Marshal(reqBody)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+r.cfg.WorkerSecret)
+
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_ = resp.Body.Close()
-	return nil
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return resp.StatusCode, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return resp.StatusCode, fmt.Errorf("POST %s failed (%d): %s", path, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	if respDst != nil {
+		if err := json.NewDecoder(resp.Body).Decode(respDst); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
 }

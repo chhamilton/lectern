@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
-	"path/filepath"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
@@ -75,19 +74,11 @@ func buildWorkerMCPServer(cfg Config) *mcp.Server {
 		if _, err := sess.ConsumeToolCall(); err != nil {
 			return nil, nil, err
 		}
-		pol := loadWorktreePolicy(sess.WorktreePath)
+		pol := schema.LoadRepoPolicyOrDefault(sess.WorktreePath)
 		return sess, pol, nil
 	}
 
 	registerReadTools(srv, cfg, requireSession)
 	registerWriteTools(srv, cfg, requireSession)
 	return srv
-}
-
-func loadWorktreePolicy(worktreePath string) *schema.Policy {
-	pol, err := schema.LoadPolicy(filepath.Join(worktreePath, "schema", "policy.yaml"))
-	if err != nil {
-		return schema.DefaultPolicy()
-	}
-	return pol
 }

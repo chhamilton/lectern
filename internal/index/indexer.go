@@ -485,16 +485,6 @@ func (db *DB) ListOrphans(ctx context.Context) ([]PageRecord, error) {
 	return scanPageRows(rows)
 }
 
-// ListAllPages returns all indexed wiki pages sorted by canonical path.
-func (db *DB) ListAllPages(ctx context.Context) ([]PageRecord, error) {
-	rows, err := db.Reader.QueryContext(ctx, `SELECT `+pageSelectCols+` FROM pages p ORDER BY p.path`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanPageRows(rows)
-}
-
 func (db *DB) queryStrings(ctx context.Context, query string, args ...any) ([]string, error) {
 	rows, err := db.Reader.QueryContext(ctx, query, args...)
 	if err != nil {

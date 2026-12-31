@@ -243,10 +243,6 @@ func TestStateDBPoolsPATsThrottlingExpiryAndJobsLifecycle(t *testing.T) {
 	if err != nil || len(summaries) != 2 {
 		t.Fatalf("expected 2 active pending job summaries (excluding committed fastJob), got %+v (%v)", summaries, err)
 	}
-	pending, err := db.ListActivePendingJobs(ctx)
-	if err != nil || len(pending) != 2 {
-		t.Fatalf("expected 2 active pending jobs, got %d (%v)", len(pending), err)
-	}
 
 	// Claim enforces max_concurrent_mutators = 1!
 	claimed1, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: time.Minute, MaxConcurrentMutators: 1})
