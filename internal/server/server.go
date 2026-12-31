@@ -18,6 +18,7 @@ import (
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/consolidate"
 	"github.com/chhamilton/lectern/internal/github"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/mcp/public"
@@ -71,6 +72,11 @@ type Config struct {
 	MaxT1Retries          int
 	LeaseDuration         time.Duration
 	MaintenanceInterval   time.Duration
+	ConsolidationInterval time.Duration
+	MaxBatchRetries       int
+	BlobGCInterval        time.Duration
+	BlobGCGracePeriod     time.Duration
+	MCPGrantRateLimit     auth.GrantRateLimitConfig
 	Now                   func() time.Time
 }
 
@@ -81,6 +87,8 @@ type Instance struct {
 	StateDB       *state.DB
 	BlobStore     *blobs.Store
 	Coordinator   *Coordinator
+	Planner       *consolidate.Planner
+	GrantLimiter  *auth.GrantRateLimiter
 	OIDC          *auth.OIDCHandler
 	OAuth         *oauth.Server
 	CertLoader    *auth.HotReloadCertLoader
@@ -129,6 +137,18 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	}
 	if cfg.AuthGCInterval <= 0 {
 		cfg.AuthGCInterval = 1 * time.Hour
+	}
+	if cfg.ConsolidationInterval <= 0 {
+		cfg.ConsolidationInterval = 24 * time.Hour
+	}
+	if cfg.MaxBatchRetries <= 0 {
+		cfg.MaxBatchRetries = consolidate.DefaultMaxBatchRetries
+	}
+	if cfg.BlobGCInterval <= 0 {
+		cfg.BlobGCInterval = 24 * time.Hour
+	}
+	if cfg.BlobGCGracePeriod <= 0 {
+		cfg.BlobGCGracePeriod = blobs.DefaultBlobGCGracePeriod
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -316,8 +336,32 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		TrustedProxies: trustedProxies,
 		Now:            cfg.Now,
 	})
+	failedAuthLimiter := auth.NewFailedAuthLimiter(auth.RateLimitConfig{
+		TrustedProxies: trustedProxies,
+		Now:            cfg.Now,
+	})
+	grantCfg := cfg.MCPGrantRateLimit
+	if grantCfg.Now == nil {
+		grantCfg.Now = cfg.Now
+	}
+	grantLimiter := auth.NewGrantRateLimiter(grantCfg)
 
-	pubHandler := buildPublicMux(cfg, indexDB, stateDB, blobStore, coord, oidcHandler, oauthServer, preAuthLimiter)
+	planner, err := consolidate.NewPlanner(consolidate.Config{
+		RepoRoot:        cfg.RepoRoot,
+		Repo:            repo,
+		IndexDB:         indexDB,
+		StateDB:         stateDB,
+		MaxBatchRetries: cfg.MaxBatchRetries,
+		OnJobsEnqueued:  coord.notifyJobAvailable,
+		Now:             cfg.Now,
+	})
+	if err != nil {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+		return nil, err
+	}
+
+	pubHandler := buildPublicMux(cfg, indexDB, stateDB, blobStore, coord, planner, oidcHandler, oauthServer, preAuthLimiter, failedAuthLimiter, grantLimiter)
 	wrkHandler := buildWorkerMux(cfg, prefixes, indexDB, stateDB, coord)
 
 	return &Instance{
@@ -326,6 +370,8 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		StateDB:       stateDB,
 		BlobStore:     blobStore,
 		Coordinator:   coord,
+		Planner:       planner,
+		GrantLimiter:  grantLimiter,
 		OIDC:          oidcHandler,
 		OAuth:         oauthServer,
 		CertLoader:    certLoader,
@@ -415,6 +461,15 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 	gcTicker := time.NewTicker(inst.Config.AuthGCInterval)
 	defer gcTicker.Stop()
 
+	consolidateTicker := time.NewTicker(inst.Config.ConsolidationInterval)
+	defer consolidateTicker.Stop()
+
+	blobGCTicker := time.NewTicker(inst.Config.BlobGCInterval)
+	defer blobGCTicker.Stop()
+
+	// Catch up overdue daily tasks across restarts (M5-P2-3).
+	inst.runDueDailyMaintenance(ctx)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -432,9 +487,13 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 		case <-ticker.C:
 			_, _ = inst.Coordinator.ReapExpiredLeases(ctx, inst.Coordinator.nowUTC())
 			_, _ = inst.Coordinator.RetryCommitReadyJobs(ctx)
+			if inst.Planner != nil {
+				_, _, _, _ = inst.Planner.EvaluateRunningBatches(ctx)
+			}
 			if inst.OAuth != nil {
 				_ = inst.OAuth.SyncRevocations(ctx)
 			}
+			inst.runDueDailyMaintenance(ctx)
 		case <-ghTicker.C:
 			if inst.Coordinator.GitHub != nil || inst.Coordinator.HasRemote {
 				_, _ = inst.Coordinator.SyncGitHubPRs(ctx)
@@ -445,6 +504,10 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 			if inst.OAuth != nil {
 				inst.OAuth.Revocations.PruneExpiredJTIs(now)
 			}
+		case <-consolidateTicker.C:
+			inst.runDueDailyMaintenance(ctx)
+		case <-blobGCTicker.C:
+			inst.runDueDailyMaintenance(ctx)
 		}
 	}
 }
@@ -455,9 +518,12 @@ func buildPublicMux(
 	stateDB *state.DB,
 	blobStore *blobs.Store,
 	coord *Coordinator,
+	planner *consolidate.Planner,
 	oidcHandler *auth.OIDCHandler,
 	oauthServer *oauth.Server,
 	preAuthLimiter *auth.PreAuthRateLimiter,
+	failedAuthLimiter *auth.FailedAuthLimiter,
+	grantLimiter *auth.GrantRateLimiter,
 ) http.Handler {
 	mux := http.NewServeMux()
 	base := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
@@ -486,20 +552,26 @@ func buildPublicMux(
 	mux.Handle("POST /auth/logout", preAuthLimiter.Wrap(http.HandlerFunc(oidcHandler.HandleLogout)))
 
 	blobHandler := auth.OriginGuard(cfg.AllowedOrigins,
-		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeIngest, blobs.NewUploadHandler(blobStore)))
+		failedAuthLimiter.Wrap(auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeIngest, grantLimiter.Wrap(blobs.NewUploadHandler(blobStore)))))
 	mux.Handle("/api/v1/blobs", blobHandler)
 
 	adminReviewHandler := auth.OriginGuard(cfg.AllowedOrigins,
-		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, coord.NewAdminReviewHandler()))
+		failedAuthLimiter.Wrap(auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, coord.NewAdminReviewHandler())))
 	mux.Handle("/api/v1/reviews", adminReviewHandler)
 	mux.Handle("/api/v1/reviews/", adminReviewHandler)
 
+	adminMaintHandler := auth.OriginGuard(cfg.AllowedOrigins,
+		failedAuthLimiter.Wrap(auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, buildAdminMaintenanceHandler(cfg, stateDB, coord, planner))))
+	mux.Handle("/api/v1/consolidate", adminMaintHandler)
+	mux.Handle("/api/v1/consolidate/", adminMaintHandler)
+	mux.Handle("/api/v1/admin/gc-blobs", adminMaintHandler)
+
 	adminOAuthClientsHandler := auth.OriginGuard(cfg.AllowedOrigins,
-		auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, oauthServer.NewAdminClientsHandler()))
+		failedAuthLimiter.Wrap(auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, oauthServer.NewAdminClientsHandler())))
 	mux.Handle("/api/v1/oauth/clients", adminOAuthClientsHandler)
 	mux.Handle("/api/v1/oauth/clients/", adminOAuthClientsHandler)
 
-	mcpHandler := public.NewHandler(public.Config{
+	mcpHandler := failedAuthLimiter.Wrap(public.NewHandler(public.Config{
 		RepoRoot:       cfg.RepoRoot,
 		PublicBaseURL:  cfg.PublicBaseURL,
 		AllowedOrigins: cfg.AllowedOrigins,
@@ -507,7 +579,8 @@ func buildPublicMux(
 		StateDB:        stateDB,
 		Verifier:       bearerVerifier,
 		Coordinator:    coord,
-	})
+		GrantLimiter:   grantLimiter,
+	}))
 	mux.Handle("/mcp", mcpHandler)
 
 	webHandler := web.NewHandler(web.Config{
@@ -519,6 +592,7 @@ func buildPublicMux(
 		BlobStore:      blobStore,
 		OAuthServer:    oauthServer,
 		Reviews:        &webReviewAdapter{coord: coord},
+		Consolidation:  &webConsolidationAdapter{planner: planner, db: stateDB, nowFn: cfg.Now},
 		Sessions:       oidcHandler,
 	})
 	oauthServer.SetRenderConsent(webHandler.RenderConsent)

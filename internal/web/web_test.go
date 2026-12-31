@@ -457,12 +457,23 @@ func TestM4WebAuditRegressions(t *testing.T) {
 		Sessions:      sessStub,
 	})
 
-	// PNG blob serves 200 with sandbox CSP; PDF blob returns 415 on inline image route; missing blob returns 404.
+	// PNG blob serves 200 with sandbox CSP + ETag, honors If-None-Match (304); PDF blob returns 415 on inline image route; missing blob returns 404.
 	pngRec := httptest.NewRecorder()
 	pngReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/"+pngRes.BlobSHA256, nil)
 	h.ServeHTTP(pngRec, pngReq)
+	wantETag := `"` + pngRes.BlobSHA256 + `"`
 	if pngRec.Code != http.StatusOK || pngRec.Header().Get("Content-Type") != "image/png" || !strings.Contains(pngRec.Header().Get("Content-Security-Policy"), "sandbox") {
 		t.Fatalf("GET /blobs/sha256/<png> = %d ct=%q csp=%q", pngRec.Code, pngRec.Header().Get("Content-Type"), pngRec.Header().Get("Content-Security-Policy"))
+	}
+	if pngRec.Header().Get("ETag") != wantETag {
+		t.Fatalf("M5-P1-4: expected ETag %s, got %q", wantETag, pngRec.Header().Get("ETag"))
+	}
+	notModRec := httptest.NewRecorder()
+	notModReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/"+pngRes.BlobSHA256, nil)
+	notModReq.Header.Set("If-None-Match", wantETag)
+	h.ServeHTTP(notModRec, notModReq)
+	if notModRec.Code != http.StatusNotModified {
+		t.Fatalf("M5-P1-4: expected 304 Not Modified for matching ETag, got %d", notModRec.Code)
 	}
 	pdfRec := httptest.NewRecorder()
 	pdfReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/blobs/sha256/"+pdfRes.BlobSHA256, nil)
@@ -550,5 +561,162 @@ func TestM4WebAuditRegressions(t *testing.T) {
 	h.ServeHTTP(missJobRec, missJobReq)
 	if missJobRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing /admin/jobs/{id}, got %d", missJobRec.Code)
+	}
+}
+
+type stubConsolidation struct {
+	batches       []state.ConsolidationBatch
+	quarantined   []state.ConsolidationTargetFailure
+	unquarantined []string
+	calls         []bool
+	err           error
+}
+
+func (sc *stubConsolidation) TriggerConsolidation(_ context.Context, force bool) (string, int, error) {
+	sc.calls = append(sc.calls, force)
+	if sc.err != nil {
+		return "", 0, sc.err
+	}
+	return "enqueued", 1, nil
+}
+
+func (sc *stubConsolidation) ListConsolidationBatches(_ context.Context, _ int) ([]state.ConsolidationBatch, error) {
+	return sc.batches, nil
+}
+
+func (sc *stubConsolidation) ListQuarantinedTargets(_ context.Context) ([]state.ConsolidationTargetFailure, error) {
+	return sc.quarantined, nil
+}
+
+func (sc *stubConsolidation) UnquarantineTarget(_ context.Context, targetKey string) error {
+	if sc.err != nil {
+		return sc.err
+	}
+	sc.unquarantined = append(sc.unquarantined, targetKey)
+	return nil
+}
+
+func TestWebUIConsolidationTriggerAndBatchTable(t *testing.T) {
+	ctx := context.Background()
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+
+	sess := &stubWebSession{
+		configured: true,
+		sess: &auth.SessionView{
+			Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-cons", ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}
+
+	// Without Consolidation backend wired, POST /admin/consolidate returns 503.
+	hNil := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		Sessions:      sess,
+	})
+	rec503 := httptest.NewRecorder()
+	req503, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate", strings.NewReader("csrf_token=csrf-cons"))
+	req503.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req503.Header.Set("Origin", "https://wiki.example.com")
+	hNil.ServeHTTP(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without consolidation backend, got %d", rec503.Code)
+	}
+
+	consStub := &stubConsolidation{
+		batches: []state.ConsolidationBatch{{
+			ID: "batch-1", BaseSHA: "aaaa111", TargetSHA: "bbbb222", Status: state.ConsolidationBatchCompleted, CreatedAt: "2026-12-31T00:00:00Z", CompletedAt: "2026-12-31T00:01:00Z",
+		}},
+		quarantined: []state.ConsolidationTargetFailure{{
+			TargetKey: "q-key-1", FailureCount: 3, QuarantinedAt: "2026-12-31T00:02:00Z", LastError: "boom",
+		}},
+	}
+	h := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		Consolidation: consStub,
+		Sessions:      sess,
+	})
+
+	// GET /admin/jobs renders trigger form, batch rows, and quarantined targets.
+	jobsRec := httptest.NewRecorder()
+	jobsReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs", nil)
+	h.ServeHTTP(jobsRec, jobsReq)
+	if jobsRec.Code != http.StatusOK || !strings.Contains(jobsRec.Body.String(), "Run Incremental Consolidation") || !strings.Contains(jobsRec.Body.String(), "batch-1") || !strings.Contains(jobsRec.Body.String(), "q-key-1") {
+		t.Fatalf("GET /admin/jobs missing consolidation/quarantine UI: %d\n%s", jobsRec.Code, jobsRec.Body.String())
+	}
+
+	// Missing CSRF token -> 403.
+	badRec := httptest.NewRecorder()
+	badReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate", strings.NewReader(""))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badReq.Header.Set("Origin", "https://wiki.example.com")
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF, got %d", badRec.Code)
+	}
+
+	// Valid CSRF incremental and forced triggers -> 303 /admin/jobs.
+	for _, tc := range []struct {
+		body      string
+		wantForce bool
+	}{
+		{"csrf_token=csrf-cons", false},
+		{"csrf_token=csrf-cons&force=true", true},
+	} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "https://wiki.example.com")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/admin/jobs" {
+			t.Fatalf("POST /admin/consolidate (%s) = %d %s", tc.body, rec.Code, rec.Header().Get("Location"))
+		}
+		if consStub.calls[len(consStub.calls)-1] != tc.wantForce {
+			t.Fatalf("expected force=%v, got %v", tc.wantForce, consStub.calls[len(consStub.calls)-1])
+		}
+	}
+
+	// Planner error -> 500.
+	consStub.err = context.DeadlineExceeded
+	errRec := httptest.NewRecorder()
+	errReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate", strings.NewReader("csrf_token=csrf-cons"))
+	errReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	errReq.Header.Set("Origin", "https://wiki.example.com")
+	h.ServeHTTP(errRec, errReq)
+	if errRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on consolidation error, got %d", errRec.Code)
+	}
+	// Unquarantine POST: 503 nil backend, 403 missing CSRF, 303 valid, 500 error.
+	uq503 := httptest.NewRecorder()
+	uqReq503, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate/unquarantine", strings.NewReader("csrf_token=csrf-cons&target_key=q-key-1"))
+	uqReq503.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uqReq503.Header.Set("Origin", "https://wiki.example.com")
+	hNil.ServeHTTP(uq503, uqReq503)
+	if uq503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 unquarantine without backend, got %d", uq503.Code)
+	}
+	consStub.err = nil
+	uqOK := httptest.NewRecorder()
+	uqReqOK, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate/unquarantine", strings.NewReader("csrf_token=csrf-cons&target_key=q-key-1"))
+	uqReqOK.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uqReqOK.Header.Set("Origin", "https://wiki.example.com")
+	h.ServeHTTP(uqOK, uqReqOK)
+	if uqOK.Code != http.StatusSeeOther || len(consStub.unquarantined) != 1 || consStub.unquarantined[0] != "q-key-1" {
+		t.Fatalf("POST /admin/consolidate/unquarantine = %d unq=%v", uqOK.Code, consStub.unquarantined)
+	}
+	consStub.err = context.DeadlineExceeded
+	uqErr := httptest.NewRecorder()
+	uqReqErr, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/consolidate/unquarantine", strings.NewReader("csrf_token=csrf-cons&target_key=q-key-1"))
+	uqReqErr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uqReqErr.Header.Set("Origin", "https://wiki.example.com")
+	h.ServeHTTP(uqErr, uqReqErr)
+	if uqErr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on unquarantine error, got %d", uqErr.Code)
 	}
 }

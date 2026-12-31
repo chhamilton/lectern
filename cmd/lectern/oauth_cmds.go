@@ -53,7 +53,7 @@ func cmdOAuthClient(args []string, stdout io.Writer) error {
 				Client       state.OAuthClient `json:"client"`
 				ClientSecret string            `json:"client_secret"`
 			}
-			err := callAdminReviewJSON(ctx, *serverURL, *token, http.MethodPost, "/api/v1/oauth/clients", map[string]any{
+			err := callAdminAPIJSON(ctx, *serverURL, *token, http.MethodPost, "/api/v1/oauth/clients", map[string]any{
 				"client_id":       *clientID,
 				"client_name":     *clientName,
 				"redirect_uris":   splitCSV(*redirectURIs),
@@ -114,7 +114,7 @@ func cmdOAuthClient(args []string, stdout io.Writer) error {
 		ctx := context.Background()
 		var clients []state.OAuthClient
 		if strings.TrimSpace(*serverURL) != "" {
-			if err := callAdminReviewJSON(ctx, *serverURL, *token, http.MethodGet, "/api/v1/oauth/clients", nil, &clients); err != nil {
+			if err := callAdminAPIJSON(ctx, *serverURL, *token, http.MethodGet, "/api/v1/oauth/clients", nil, &clients); err != nil {
 				return err
 			}
 		} else {
@@ -161,7 +161,7 @@ func cmdOAuthClient(args []string, stdout io.Writer) error {
 		ctx := context.Background()
 		targetID := strings.TrimSpace(fs.Arg(0))
 		if strings.TrimSpace(*serverURL) != "" {
-			if err := callAdminReviewJSON(ctx, *serverURL, *token, http.MethodDelete, "/api/v1/oauth/clients/"+url.PathEscape(targetID), nil, nil); err != nil {
+			if err := callAdminAPIJSON(ctx, *serverURL, *token, http.MethodDelete, "/api/v1/oauth/clients/"+url.PathEscape(targetID), nil, nil); err != nil {
 				return err
 			}
 		} else {

@@ -28,7 +28,7 @@ See [docs/architecture.md](docs/architecture.md) for the full topology-independe
 | **M2: Public MCP, Blobs & Worker Loop** | `state.db` dual pools, scoped PATs, streaming `POST /api/v1/blobs`, `lectern ingest`, stateless Streamable HTTP `/mcp` (9 tools + 3 resources + pending-queue overlay), synchronous `owner_trusted` `wiki_propose_patch` fast path, TLS `:8081` `/internal/jobs/*` control plane (`retry_t1`, `commit_ready`), role-gated `/worker/mcp` (13 tools + worktree overlay), isolated `lectern worker`. | **Complete** |
 | **M3: Tier B/C Review & GitHub Sync** | `effective_trust` provenance classifier, verified `T1-DELETE` split/merge deletion tracking, phase-aware `review_queued`/`review_leased` read-only `reviewer`, rebase-conflict `base_commit` advancement, outbound GitHub PR creation & numeric-`user.id`-filtered comment polling (`pr_revision` loop + `Generated-Sync: true` post-merge commit), `lectern review` CLI & `/api/v1/reviews*`. | **Complete** |
 | **M4: Web UI, OIDC & Embedded OAuth 2.1** | Upstream OIDC login bridge (`__Host-lectern_oidc_tx` + `__Host-lectern_session`), embedded OAuth 2.1 AS (CIMD SSRF guard, DCR modes, static clients, PKCE `S256`, RFC 8707/9207, `0600` EdDSA/ES256 `15m` `at+jwt` tokens, `RevocationCache` + `oauth_revocation_seq` sync, AEAD-sealed `/oauth/consent`), pre-auth token-bucket rate limiters, hourly `state.db` TTL GC, hardened Web UI, `lectern oauth-client` CLI. | **Complete** |
-| **M5: Consolidation & Blob GC** | Deterministic incremental consolidation planner (`consolidation_batches`, 2–4 page micro-jobs, 1-hop contradiction scan), reference-counted `lectern gc-blobs`, per-grant `/mcp` rate limiting, and SQLite `.backup` / restore drill tooling. | **Planned (Next)** |
+| **M5: Consolidation & Blob GC** | Deterministic incremental consolidation planner (`consolidation_batches`, 2–4 page micro-jobs, 1-hop contradiction scan), reference-counted `lectern gc-blobs`, per-grant `/mcp` rate limiting, and SQLite `VACUUM INTO` online backup / restore drill tooling. | **Complete** |
 
 ---
 
@@ -49,6 +49,9 @@ See [docs/architecture.md](docs/architecture.md) for the full topology-independe
 | `lectern token` | Create, list, or revoke scoped Personal Access Tokens (`create`, `list`, `revoke`). |
 | `lectern oauth-client` | Manage pre-registered OAuth 2.1 clients locally (`--state-db`) or via `/api/v1/oauth/clients` (`--server` / `--token`). |
 | `lectern review` | List, inspect unified diffs, approve, or reject `Tier C` human-review changes (`list`, `diff`, `approve`, `reject`). |
+| `lectern consolidate` | Run incremental consolidation planning or list recent batches (`--force`, `--list`, `--server`). |
+| `lectern gc-blobs` | Sweep unreferenced archival blobs older than the grace period (`--grace`, `--dry-run`, `--server`). |
+| `lectern backup` | Write and integrity-check an online `VACUUM INTO` SQLite snapshot of `state.db` (`--out`). |
 
 ### Example Workflow
 
@@ -102,6 +105,11 @@ make build
 ./bin/lectern review list --server http://127.0.0.1:8080 --token "$LECTERN_PAT"
 ./bin/lectern review diff --server http://127.0.0.1:8080 --token "$LECTERN_PAT" <change-id>
 ./bin/lectern review approve --server http://127.0.0.1:8080 --token "$LECTERN_PAT" <change-id>
+
+# Trigger incremental consolidation, dry-run blob GC, and create a live state.db snapshot
+./bin/lectern consolidate --server http://127.0.0.1:8080 --token "$LECTERN_PAT"
+./bin/lectern gc-blobs --server http://127.0.0.1:8080 --token "$LECTERN_PAT" --dry-run
+./bin/lectern backup --state-db ./data/db/state.db --out ./backups/state.db
 ```
 
 ---
@@ -112,5 +120,5 @@ make build
 make lint         # go vet ./...
 make test         # go test -race ./... + >=84% per-package isolated & >=85% module coverage gates
 make check-leaks  # secret, token, and private-network literal scan
-make test-e2e     # multi-container Docker E2E suite (M1-M4 lifecycle, worker TLS, OIDC + OAuth 2.1 + Web UI)
+make test-e2e     # multi-container Docker E2E suite (M1-M5 lifecycle, worker TLS, OIDC + OAuth 2.1 + Web UI, consolidation, blob GC, backup/restore)
 ```

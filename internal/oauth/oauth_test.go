@@ -1021,12 +1021,18 @@ func TestM4OAuthAuditRegressions(t *testing.T) {
 		t.Fatalf("M4-P0-3: expected refresh retry after invalid_scope to succeed, got %d %s", retryRec.Code, retryRec.Body.String())
 	}
 
-	// M4-P0-1: Simulate out-of-process `lectern oauth-client remove` directly against state.db -> live 15m JWT rejected immediately!
+	// M4-P0-1 + M5-P1-3: Simulate out-of-process `lectern oauth-client remove` directly against state.db.
+	// VerifyBearer throttles SyncRevocations to RevocationSyncInterval (1s) so repeated JWT calls do zero per-request SQLite reads:
+	// within +100ms it may still serve from cache; once clock advances past 1s, the live 15m JWT is rejected!
 	if _, err := stDB.RevokeOAuthClient(ctx, "cli-static-1"); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := as.VerifyBearer(ctx, tokOut.AccessToken); err != nil {
+		t.Fatalf("M5-P1-3: expected VerifyBearer to avoid immediate SQLite SyncRevocations within throttle window, got %v", err)
+	}
+	now = now.Add(2 * time.Second)
 	if _, _, err := as.VerifyBearer(ctx, tokOut.AccessToken); !errors.Is(err, auth.ErrUnauthorized) {
-		t.Fatalf("M4-P0-1: expected out-of-process DB client revocation to reject live 15m JWT immediately, got %v", err)
+		t.Fatalf("M4-P0-1/M5-P1-3: expected out-of-process DB client revocation to reject live 15m JWT after throttle window, got %v", err)
 	}
 
 	// M4-P1-1: Re-adding cli-static-1 out-of-process clears revocation so new tokens for cli-static-1 work!

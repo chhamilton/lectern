@@ -80,22 +80,23 @@ type sealedConsentPayload struct {
 
 // Config configures the embedded single-owner OAuth 2.1 Authorization Server.
 type Config struct {
-	PublicBaseURL         string
-	AllowedOrigins        []string
-	SigningKeyPath        string
-	Signer                *Signer          // optional pre-loaded signer
-	Sealer                *auth.AEADSealer // optional AEAD sealer for consent tokens; auto-generated if nil
-	StateDB               *state.DB
-	SessionAuth           SessionAuth
-	CIMDAllowPatterns     []string
-	CIMDHTTPClient        *http.Client // optional override for unit tests; defaults to NewSSRFSafeCIMDClient
-	CIMDCacheTTL          time.Duration
-	DCRMode               string   // "disabled" (default) | "allowlist_redirects" | "enabled"
-	DCRAllowRedirectHosts []string // allowed redirect URI hostnames when DCRMode == "allowlist_redirects"
-	AccessTokenTTL        time.Duration
-	RefreshTokenTTL       time.Duration
-	RenderConsent         func(w http.ResponseWriter, r *http.Request, data ConsentData)
-	Now                   func() time.Time
+	PublicBaseURL          string
+	AllowedOrigins         []string
+	SigningKeyPath         string
+	Signer                 *Signer          // optional pre-loaded signer
+	Sealer                 *auth.AEADSealer // optional AEAD sealer for consent tokens; auto-generated if nil
+	StateDB                *state.DB
+	SessionAuth            SessionAuth
+	CIMDAllowPatterns      []string
+	CIMDHTTPClient         *http.Client // optional override for unit tests; defaults to NewSSRFSafeCIMDClient
+	CIMDCacheTTL           time.Duration
+	DCRMode                string   // "disabled" (default) | "allowlist_redirects" | "enabled"
+	DCRAllowRedirectHosts  []string // allowed redirect URI hostnames when DCRMode == "allowlist_redirects"
+	AccessTokenTTL         time.Duration
+	RefreshTokenTTL        time.Duration
+	RevocationSyncInterval time.Duration
+	RenderConsent          func(w http.ResponseWriter, r *http.Request, data ConsentData)
+	Now                    func() time.Time
 }
 
 // Server implements Lectern's embedded single-owner OAuth 2.1 Authorization Server and auth.Verifier.
@@ -108,6 +109,8 @@ type Server struct {
 	cimdClient        *http.Client
 	Revocations       *RevocationCache
 	lastRevocationSeq atomic.Int64
+	lastRevSyncNano   atomic.Int64
+	revSyncInterval   time.Duration
 	nowFn             func() time.Time
 }
 
@@ -175,17 +178,23 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	revCache.Replace(snap.RevokedClients, snap.RevokedFamilies, snap.RevokedJTIs)
 
+	revSyncInterval := cfg.RevocationSyncInterval
+	if revSyncInterval <= 0 {
+		revSyncInterval = 1 * time.Second
+	}
 	srv := &Server{
-		cfg:            cfg,
-		issuer:         issuer,
-		mcpResourceURL: issuer + "/mcp",
-		signer:         signer,
-		sealer:         sealer,
-		cimdClient:     cimdClient,
-		Revocations:    revCache,
-		nowFn:          nowFn,
+		cfg:             cfg,
+		issuer:          issuer,
+		mcpResourceURL:  issuer + "/mcp",
+		signer:          signer,
+		sealer:          sealer,
+		cimdClient:      cimdClient,
+		Revocations:     revCache,
+		revSyncInterval: revSyncInterval,
+		nowFn:           nowFn,
 	}
 	srv.lastRevocationSeq.Store(snap.Seq)
+	srv.lastRevSyncNano.Store(nowFn().UTC().UnixNano())
 	return srv, nil
 }
 
@@ -210,7 +219,20 @@ func (s *Server) SyncRevocations(ctx context.Context) error {
 	}
 	s.Revocations.Replace(snap.RevokedClients, snap.RevokedFamilies, snap.RevokedJTIs)
 	s.lastRevocationSeq.Store(snap.Seq)
+	s.lastRevSyncNano.Store(s.nowFn().UTC().UnixNano())
 	return nil
+}
+
+func (s *Server) syncRevocationsThrottled(ctx context.Context, now time.Time) {
+	nowNano := now.UnixNano()
+	last := s.lastRevSyncNano.Load()
+	if last != 0 && nowNano-last < int64(s.revSyncInterval) {
+		return
+	}
+	if !s.lastRevSyncNano.CompareAndSwap(last, nowNano) {
+		return
+	}
+	_ = s.SyncRevocations(ctx)
 }
 
 // VerifyBearer validates an asymmetric 15m OAuth 2.1 JWT access token against signature,
@@ -221,7 +243,7 @@ func (s *Server) VerifyBearer(ctx context.Context, rawToken string) (*auth.Princ
 	if err != nil {
 		return nil, time.Time{}, auth.ErrUnauthorized
 	}
-	_ = s.SyncRevocations(ctx)
+	s.syncRevocationsThrottled(ctx, now)
 	if s.Revocations.IsRevoked(now, claims.JTI, claims.GrantID, claims.ClientID) {
 		return nil, time.Time{}, auth.ErrUnauthorized
 	}

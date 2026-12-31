@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/state"
@@ -128,7 +129,7 @@ func (c *Coordinator) ProposeKnowledge(ctx context.Context, p *auth.Principal, i
 }
 
 func validateInlineSubmission(headName, headVal, bodyName, bodyVal string, maxBytes int) (string, error) {
-	trimmedHead := strings.TrimSpace(headVal)
+	trimmedHead := gitops.SanitizeCommitLine(headVal)
 	if trimmedHead == "" {
 		return "", fmt.Errorf("%s is required", headName)
 	}

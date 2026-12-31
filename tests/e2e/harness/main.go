@@ -101,6 +101,49 @@ func runHarness() error {
 		return os.WriteFile(outFile, []byte(`{"verdict":"approve","summary":"E2E Tier B review passed"}`), 0o600)
 	}
 
+	if role == "consolidator" {
+		rawMutRes, rawMutErr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "worktree_write_file",
+			Arguments: map[string]any{"path": "raw/forbidden-consolidate.md", "content": "overwrite attempt"},
+		})
+		if rawMutErr == nil && (rawMutRes == nil || !rawMutRes.IsError) {
+			return fmt.Errorf("expected consolidator worktree_write_file on raw/ to be rejected")
+		}
+		healthRes, herr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "search_index",
+			Arguments: map[string]any{"query": "orphan", "include_repo_health": true},
+		})
+		if herr != nil || (healthRes != nil && healthRes.IsError) {
+			return fmt.Errorf("consolidator search_index(include_repo_health=true) failed: err=%v msg=%s", herr, toolErrText(healthRes))
+		}
+		readRes, rerr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "worktree_read_file",
+			Arguments: map[string]any{"path": "wiki/hubs/overview.md"},
+		})
+		if rerr != nil || (readRes != nil && readRes.IsError) {
+			return fmt.Errorf("consolidator worktree_read_file failed: err=%v msg=%s", rerr, toolErrText(readRes))
+		}
+		editRes, eerr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "worktree_edit_file",
+			Arguments: map[string]any{
+				"path":     "wiki/hubs/overview.md",
+				"old_text": "Central hub page.",
+				"new_text": "Central hub linking [Orphan Note](../concepts/orphan-note.md).",
+			},
+		})
+		if eerr != nil || (editRes != nil && editRes.IsError) {
+			return fmt.Errorf("consolidator worktree_edit_file failed: err=%v msg=%s", eerr, toolErrText(editRes))
+		}
+		valRes, verr := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "worktree_validate",
+			Arguments: map[string]any{},
+		})
+		if verr != nil || (valRes != nil && valRes.IsError) {
+			return fmt.Errorf("consolidator worktree_validate failed: err=%v msg=%s", verr, toolErrText(valRes))
+		}
+		return os.WriteFile(outFile, []byte(`{"summary":"linked orphan page into overview hub"}`), 0o600)
+	}
+
 	rawPath, _ := jobInfo.Payload["raw_path"].(string)
 	if rawPath == "" {
 		return fmt.Errorf("missing raw_path in job payload: %s", rawJSON)
@@ -210,4 +253,17 @@ func runHarness() error {
 		return fmt.Errorf("turn 1 validate failed: err=%v res=%+v", err, resVal)
 	}
 	return os.WriteFile(outFile, []byte(`{"summary":"compile distributed snapshots source"}`), 0o600)
+}
+
+func toolErrText(res *mcp.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "; ")
 }

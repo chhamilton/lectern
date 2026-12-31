@@ -54,6 +54,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdWorker(rest, stdout)
 	case "review":
 		err = cmdReview(rest, stdout)
+	case "consolidate":
+		err = cmdConsolidate(rest, stdout)
+	case "gc-blobs":
+		err = cmdGCBlobs(rest, stdout)
+	case "backup":
+		err = cmdBackup(rest, stdout)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -94,6 +100,9 @@ Commands:
   token         Create, list, or revoke scoped personal access tokens (PATs)
   oauth-client  Add, list, or remove pre-registered OAuth 2.1 clients
   review        List, diff, approve, or reject Tier C human-review changes
+  consolidate   Trigger incremental wiki consolidation or list recent batches
+  gc-blobs      Sweep unreferenced archival blobs older than grace period
+  backup        Create a verified online SQLite snapshot of state.db
   init      Initialize a Lectern wiki repository layout and schema files
   validate  Run Tier 1 deterministic validation against a wiki repository
   reindex   Rebuild or incrementally update the SQLite FTS5/graph index

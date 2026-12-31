@@ -681,3 +681,32 @@ func sortedKeys[V any](m map[string]V) []string {
 	slices.Sort(keys)
 	return keys
 }
+
+// ResolveWikiRawRefs extracts sorted unique canonical raw/ paths referenced by a wiki page's
+// frontmatter sources: list and inline body Markdown links.
+func ResolveWikiRawRefs(relPath string, data []byte) []string {
+	seen := make(map[string]struct{})
+	fmRaw, body, bodyOffset, serr := SplitFrontmatter(data)
+	if serr == nil && len(fmRaw) > 0 {
+		if fm, _, derr := DecodeWikiFrontmatter(fmRaw); derr == nil && fm != nil {
+			for _, src := range fm.Sources {
+				if res, lerr := ClassifyAndResolveLink(relPath, src); lerr == nil && res.Kind == LinkKindRaw && res.CanonicalPath != "" {
+					seen[res.CanonicalPath] = struct{}{}
+				}
+			}
+		}
+	}
+	scanBody := data
+	if serr == nil {
+		scanBody = body
+	} else {
+		bodyOffset = 0
+	}
+	spans, _ := ScanInlineLinks(scanBody, bodyOffset)
+	for _, sp := range spans {
+		if res, lerr := ClassifyAndResolveLink(relPath, sp.RawDest); lerr == nil && res.Kind == LinkKindRaw && res.CanonicalPath != "" {
+			seen[res.CanonicalPath] = struct{}{}
+		}
+	}
+	return sortedKeys(seen)
+}

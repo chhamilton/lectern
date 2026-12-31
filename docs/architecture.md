@@ -534,12 +534,24 @@ CREATE TABLE oauth_revoked_jti (
 );
 
 CREATE TABLE consolidation_batches (
-    id           TEXT PRIMARY KEY,            -- UUIDv7
-    base_sha     TEXT NOT NULL,
-    target_sha   TEXT NOT NULL,
-    status       TEXT NOT NULL,               -- 'running' | 'completed' | 'completed_with_quarantine' | 'partial_failed'
-    created_at   TEXT NOT NULL,
-    completed_at TEXT
+    id             TEXT PRIMARY KEY,          -- UUIDv7
+    base_sha       TEXT NOT NULL,
+    target_sha     TEXT NOT NULL,
+    status         TEXT NOT NULL,             -- 'running' | 'completed' | 'completed_with_quarantine' | 'partial_failed'
+    advance_cursor INTEGER NOT NULL DEFAULT 1, -- 0 when truncated by max_jobs_per_batch
+    created_at     TEXT NOT NULL,
+    completed_at   TEXT
+);
+CREATE UNIQUE INDEX idx_consolidation_running
+    ON consolidation_batches(status)
+    WHERE status = 'running';
+
+CREATE TABLE consolidation_target_failures (
+    target_key     TEXT PRIMARY KEY,
+    failure_count  INTEGER NOT NULL DEFAULT 0,
+    quarantined_at TEXT,
+    last_error     TEXT,
+    updated_at     TEXT NOT NULL
 );
 
 CREATE TABLE jobs (
@@ -581,6 +593,7 @@ CREATE UNIQUE INDEX idx_jobs_idempotency
     WHERE idempotency_key IS NOT NULL;
 CREATE INDEX idx_jobs_status ON jobs(status, created_at);
 CREATE INDEX idx_jobs_pr ON jobs(pr_number) WHERE pr_number IS NOT NULL;
+CREATE INDEX idx_jobs_batch ON jobs(batch_id) WHERE batch_id IS NOT NULL;
 
 CREATE TABLE job_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -596,7 +609,7 @@ CREATE TABLE sync_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
--- Keys: 'last_origin_sha', 'last_consolidation_sha'
+-- Keys: 'last_origin_sha', 'last_consolidation_sha', 'last_consolidation_run_at', 'last_blob_gc_at'
 ```
 
 **Hourly `state.db` TTL Garbage Collection:** `lectern serve` runs an hourly cleanup sweep purging expired `sessions`, expired `oidc_transactions`, expired/consumed `oauth_auth_codes`, expired `oauth_revoked_jti`, expired `oauth_refresh_tokens`, and unconsented `client_kind = 'dcr'` `oauth_clients` older than `1h`.
@@ -819,7 +832,9 @@ lectern/
 | `lectern ingest <path> [--title ...] [--uri ...] [--self-authored]` | Local CLI ingestion helper: extracts text locally, streams optional archival binary via `POST /api/v1/blobs`, and submits `wiki_submit_source` via PAT. |
 | `lectern reindex [--full]` | Rebuilds or catches up `index.db` from `repo/`. |
 | `lectern validate [--path ...]` | Runs Tier 1 validator standalone (usable in CI or pre-commit hooks). |
+| `lectern consolidate [--force\|--list\|--unquarantine <key>]` | Runs incremental consolidation planning, lists batches & quarantined targets, or clears quarantine state. |
 | `lectern gc-blobs [--dry-run]` | Sweeps unreferenced expired blobs from `blobs/sha256/`. |
+| `lectern backup --out <path>` | Writes a `0600` online `VACUUM INTO` snapshot of `state.db` verified with `PRAGMA integrity_check`. |
 | `lectern token create\|list\|revoke` | Manages scoped PATs with explicit `trust_level`. |
 | `lectern oauth-client add\|list\|remove` | Manages pre-registered OAuth 2.1 clients. |
 | `lectern review list\|diff\|approve\|reject` | CLI mirror of Web UI Tier C review actions. |

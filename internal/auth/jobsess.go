@@ -31,14 +31,27 @@ var ErrToolBudgetExceeded = errors.New("worker tool-call budget exceeded")
 
 // JobSession binds an ephemeral lectern_job_* token to one leased job, role, worktree, and deadline.
 type JobSession struct {
-	TokenHash    string
-	JobID        string
-	WorkerID     string
-	Role         string // "compiler" | "reviewer" | "consolidator"
-	WorktreePath string
-	Deadline     time.Time
-	MaxToolCalls int
-	ToolCalls    atomic.Int32
+	TokenHash        string
+	JobID            string
+	WorkerID         string
+	Role             string // "compiler" | "reviewer" | "consolidator"
+	WorktreePath     string
+	Deadline         time.Time
+	MaxToolCalls     int
+	ToolCalls        atomic.Int32
+	TaintedUntrusted atomic.Bool
+}
+
+// MarkTaintedUntrusted records that this leased session read a non-owner_trusted raw/ source.
+func (s *JobSession) MarkTaintedUntrusted() {
+	if s != nil {
+		s.TaintedUntrusted.Store(true)
+	}
+}
+
+// IsTaintedUntrusted reports whether this leased session read any non-owner_trusted raw/ source.
+func (s *JobSession) IsTaintedUntrusted() bool {
+	return s != nil && s.TaintedUntrusted.Load()
 }
 
 // CanMutate reports whether the session role is permitted to call mutating worktree tools.
@@ -166,6 +179,18 @@ func (s *JobSessionStore) RevokeForJob(jobID string) {
 		delete(s.byJobID, jobID)
 	}
 	s.mu.Unlock()
+}
+
+// IsJobTainted reports whether the active ephemeral session for jobID read any non-owner_trusted raw/ source.
+func (s *JobSessionStore) IsJobTainted(jobID string) bool {
+	s.mu.RLock()
+	h, ok := s.byJobID[jobID]
+	var sess *JobSession
+	if ok {
+		sess = s.byHash[h]
+	}
+	s.mu.RUnlock()
+	return sess.IsTaintedUntrusted()
 }
 
 // RevokeHash invalidates a specific token hash if still active.

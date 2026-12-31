@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,5 +198,151 @@ func TestBlobStoreParallelDeduplicationAndQuotaEnforcement(t *testing.T) {
 	}
 	if used, _ := store.TotalBytes(); used != 80 {
 		t.Fatalf("expected TotalBytes=80 (<= MaxTotalBytes 100), got %d", used)
+	}
+}
+
+func TestCollectRepoRawBlobHashesAndGCSweep(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewStore(Opts{Root: t.TempDir(), MaxBlobBytes: 1024, MaxTotalBytes: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawRef, _ := store.PutStream(ctx, strings.NewReader("%PDF-1.7 raw-referenced"), "application/pdf")
+	jobRef, _ := store.PutStream(ctx, strings.NewReader("%PDF-1.7 active-job-referenced"), "application/pdf")
+	reuploaded, _ := store.PutStream(ctx, strings.NewReader("%PDF-1.7 reuploaded-near-gc"), "application/pdf")
+	expired, _ := store.PutStream(ctx, strings.NewReader("%PDF-1.7 expired-unreferenced"), "application/pdf")
+
+	now := time.Now().UTC()
+	tenDaysAgo := now.Add(-10 * 24 * time.Hour)
+	for _, h := range []string{rawRef.BlobSHA256, jobRef.BlobSHA256, reuploaded.BlobSHA256, expired.BlobSHA256} {
+		p, _ := store.PathFor(h)
+		if err := os.Chtimes(p, tenDaysAgo, tenDaysAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Re-upload reuploaded blob near GC cutoff -> dedup refreshes mtime to now!
+	if res, err := store.PutStream(ctx, strings.NewReader("%PDF-1.7 reuploaded-near-gc"), "application/pdf"); err != nil || !res.Deduplicated {
+		t.Fatalf("expected dedup re-upload, got %+v (%v)", res, err)
+	}
+
+	// Create stale temp file to verify cleanup on live sweep.
+	staleTmp := filepath.Join(store.Root, ".tmp", "blob-stale")
+	_ = os.WriteFile(staleTmp, []byte("partial"), 0o600)
+	_ = os.Chtimes(staleTmp, tenDaysAgo, tenDaysAgo)
+
+	// Build repo raw/ referencing rawRef.BlobSHA256 (missing raw/ & symlink raw/ cases also checked).
+	emptyRepo := t.TempDir()
+	if refs, err := CollectRepoRawBlobHashes(emptyRepo); err != nil || len(refs) != 0 {
+		t.Fatalf("expected empty refs on repo without raw/, got %+v (%v)", refs, err)
+	}
+	symRepo := t.TempDir()
+	if serr := os.Symlink(t.TempDir(), filepath.Join(symRepo, "raw")); serr == nil {
+		if _, err := CollectRepoRawBlobHashes(symRepo); err == nil {
+			t.Fatal("expected symlink raw/ rejected by CollectRepoRawBlobHashes")
+		}
+	}
+	// Sweep on brand-new store missing sha256 subdir is a clean no-op.
+	missingRoot := filepath.Join(t.TempDir(), "fresh")
+	_ = os.RemoveAll(missingRoot)
+	freshStore := &Store{Root: missingRoot}
+	if emptyRes, err := freshStore.Sweep(ctx, GCOpts{}); err != nil || emptyRes.Scanned != 0 {
+		t.Fatalf("expected clean no-op sweep on missing sha256 dir, got %+v (%v)", emptyRes, err)
+	}
+	repo := t.TempDir()
+	rawFile := filepath.Join(repo, "raw", "2026", "12", "doc--11111111.md")
+	_ = os.MkdirAll(filepath.Dir(rawFile), 0o755)
+	_ = os.WriteFile(rawFile, []byte("---\nblob_sha256: "+rawRef.BlobSHA256+"\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: owner\ntitle: Doc\ntrust_level: owner_trusted\n---\nStub\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "raw", "2026", "12", "nofm.md"), []byte("no frontmatter\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "raw", "2026", "12", "badfm.md"), []byte("---\nblob_sha256: [unclosed\n---\n"), 0o644)
+
+	refs, err := CollectRepoRawBlobHashes(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := refs[rawRef.BlobSHA256]; !ok {
+		t.Fatalf("expected rawRef in collected hashes: %+v", refs)
+	}
+	// Union with active job reference.
+	refs[jobRef.BlobSHA256] = struct{}{}
+
+	// Dry run reports ONLY expired blob and deletes nothing.
+	dry, err := store.Sweep(ctx, GCOpts{Referenced: refs, GracePeriod: 7 * 24 * time.Hour, DryRun: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.Scanned != 4 || dry.KeptReferenced != 2 || dry.KeptWithinGrace != 1 || dry.DeletedCount != 1 || dry.DeletedHashes[0] != expired.BlobSHA256 {
+		t.Fatalf("unexpected dry GC result: %+v", dry)
+	}
+	if !store.Has(expired.BlobSHA256) {
+		t.Fatal("dry run must not delete blob")
+	}
+
+	// Live sweep deletes ONLY expired blob + stale temp file and updates TotalBytes().
+	live, err := store.Sweep(ctx, GCOpts{Referenced: refs, DryRun: false, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.DeletedCount != 1 || live.DeletedHashes[0] != expired.BlobSHA256 || live.ReclaimedBytes != expired.Bytes {
+		t.Fatalf("unexpected live GC result: %+v", live)
+	}
+	if store.Has(expired.BlobSHA256) {
+		t.Fatal("expected expired blob deleted")
+	}
+	for _, keep := range []string{rawRef.BlobSHA256, jobRef.BlobSHA256, reuploaded.BlobSHA256} {
+		if !store.Has(keep) {
+			t.Fatalf("expected referenced/refreshed blob %s preserved", keep)
+		}
+	}
+	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
+		t.Fatal("expected stale temp file removed during live GC sweep")
+	}
+	wantUsed := rawRef.Bytes + jobRef.Bytes + reuploaded.Bytes
+	if used, _ := store.TotalBytes(); used != wantUsed {
+		t.Fatalf("expected TotalBytes=%d after GC, got %d", wantUsed, used)
+	}
+	// Exercise context cancellation & ForceZeroGrace + subtractUsedBytes floor clamping.
+	store.subtractUsedBytes(wantUsed + 9999)
+	if used, _ := store.TotalBytes(); used != 0 {
+		t.Fatalf("expected TotalBytes clamped at 0, got %d", used)
+	}
+	cancCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.Sweep(cancCtx, GCOpts{ForceZeroGrace: true}); err == nil {
+		t.Fatal("expected canceled context error from Sweep")
+	}
+	if res, err := store.Sweep(ctx, GCOpts{ForceZeroGrace: true, DryRun: true}); err != nil || res.DeletedCount != 3 {
+		t.Fatalf("expected ForceZeroGrace dry sweep to flag remaining 3 unreferenced blobs, got %+v (%v)", res, err)
+	}
+	// Non-hash file under sha256/ and nested directory in .tmp/ are ignored safely.
+	_ = os.WriteFile(filepath.Join(store.Root, "sha256", "ignore.txt"), []byte("x"), 0o644)
+	_ = os.MkdirAll(filepath.Join(store.Root, ".tmp", "nested"), 0o755)
+	if _, err := store.Sweep(ctx, GCOpts{Referenced: refs, DryRun: false}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPutStreamQuotaSelfHealAfterOutOfProcessDelete(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewStore(Opts{Root: t.TempDir(), MaxBlobBytes: 100, MaxTotalBytes: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := store.PutStream(ctx, strings.NewReader("0123456789abcdef"), "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate out-of-process CLI `lectern gc-blobs` removing the blob directly from disk.
+	p1, err := store.PathFor(r1.BlobSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p1); err != nil {
+		t.Fatal(err)
+	}
+	// Uploading another 16-byte blob must rescan disk usage and succeed instead of ErrQuotaExceeded.
+	if _, err := store.PutStream(ctx, strings.NewReader("fedcba9876543210"), "text/plain"); err != nil {
+		t.Fatalf("M5-P0-3: expected PutStream quota self-heal after external delete, got %v", err)
 	}
 }

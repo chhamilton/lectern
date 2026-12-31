@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/chhamilton/lectern/internal/github"
+	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
@@ -333,7 +334,7 @@ func (c *Coordinator) syncExternalOriginMain(ctx context.Context) (bool, error) 
 		if herr == nil && curHead == lastSHA {
 			return nil
 		}
-		if msg, merr := c.Repo.CommitMessage(gctx, "HEAD"); merr == nil && strings.Contains(msg, "Generated-Sync: true") {
+		if msg, merr := c.Repo.CommitMessage(gctx, "HEAD"); merr == nil && gitops.HasCommitTrailer(msg, "Generated-Sync", "true") {
 			return nil
 		}
 		_, gerr := index.GenerateIndices(repoPath)

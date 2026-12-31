@@ -57,7 +57,8 @@ func NewHandler(cfg Config) http.Handler {
 	if base != "" {
 		metaURL = base + "/.well-known/oauth-protected-resource"
 	}
-	authed := auth.NewMCPBearerMiddleware(cfg.Verifier, metaURL)(streamHandler)
+	limited := cfg.GrantLimiter.Wrap(streamHandler)
+	authed := auth.NewMCPBearerMiddleware(cfg.Verifier, metaURL)(limited)
 	return auth.OriginGuard(cfg.AllowedOrigins, authed)
 }
 

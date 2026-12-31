@@ -523,10 +523,72 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Worker Queue — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
 </head>
 <body>
 {{template "nav" .Nav}}
 <main class="container">
+  <section class="card">
+    <h1>Consolidation Batches</h1>
+    {{if .CanConsolidate}}
+    <div class="actions-row">
+      <form method="post" action="/admin/consolidate" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+        <button type="submit" class="btn primary">Run Incremental Consolidation</button>
+      </form>
+      <form method="post" action="/admin/consolidate" class="inline-form" data-confirm="Force a full-wiki consolidation scan across all indexed pages?">
+        <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+        <input type="hidden" name="force" value="true">
+        <button type="submit" class="btn">Force Full Scan</button>
+      </form>
+    </div>
+    {{end}}
+    {{if .Batches}}
+      <table class="data-table">
+        <thead><tr><th>Batch ID</th><th>Status</th><th>Range</th><th>Created</th><th>Completed</th></tr></thead>
+        <tbody>
+        {{range .Batches}}
+          <tr>
+            <td><code>{{.ID}}</code></td>
+            <td><span class="badge">{{.Status}}</span></td>
+            <td><code>{{.BaseSHA}}</code> → <code>{{.TargetSHA}}</code></td>
+            <td class="muted">{{.CreatedAt}}</td>
+            <td class="muted">{{if .CompletedAt}}{{.CompletedAt}}{{else}}—{{end}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    {{else}}
+      <p class="muted">No consolidation batches recorded yet.</p>
+    {{end}}
+  </section>
+  {{if .Quarantined}}
+  <section class="card">
+    <h2>Quarantined Consolidation Targets</h2>
+    <table class="data-table">
+      <thead><tr><th>Target Key</th><th>Failures</th><th>Quarantined</th><th>Last Error</th><th>Action</th></tr></thead>
+      <tbody>
+      {{range .Quarantined}}
+        <tr>
+          <td><code>{{.TargetKey}}</code></td>
+          <td>{{.FailureCount}}</td>
+          <td class="muted">{{.QuarantinedAt}}</td>
+          <td>{{.LastError}}</td>
+          <td>
+            {{if $.CanConsolidate}}
+            <form method="post" action="/admin/consolidate/unquarantine" class="inline-form">
+              <input type="hidden" name="csrf_token" value="{{$.Nav.CSRFToken}}">
+              <input type="hidden" name="target_key" value="{{.TargetKey}}">
+              <button type="submit" class="btn">Unquarantine</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </section>
+  {{end}}
   <section class="card">
     <h1>Worker Queue &amp; Recent Jobs</h1>
     {{if .Jobs}}

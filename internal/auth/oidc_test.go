@@ -594,3 +594,153 @@ func TestM4AuthAuditRegressions(t *testing.T) {
 		t.Fatalf("M4-P1-5: expected Origin matching PublicBaseURL origin to pass OriginGuard, got %d", rec.Code)
 	}
 }
+
+func TestGrantRateLimiterIsolationAndEviction(t *testing.T) {
+	var nilGL *GrantRateLimiter
+	if !nilGL.Allow("pat:1") {
+		t.Fatal("nil GrantRateLimiter must allow")
+	}
+	baseHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	if nilGL.Wrap(baseHandler) == nil {
+		t.Fatal("nil GrantRateLimiter.Wrap must return next")
+	}
+
+	now := time.Date(2026, 12, 31, 7, 0, 0, 0, time.UTC)
+	gl := NewGrantRateLimiter(GrantRateLimitConfig{
+		PerGrantRPS:      1,
+		PerGrantBurst:    2,
+		MaxTrackedGrants: 2,
+		Now:              func() time.Time { return now },
+	})
+	wrapped := gl.Wrap(baseHandler)
+
+	// Unauthenticated request passes through.
+	unauthRec := httptest.NewRecorder()
+	wrapped.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if unauthRec.Code != http.StatusOK {
+		t.Fatalf("expected unauthenticated pass-through 200, got %d", unauthRec.Code)
+	}
+
+	callAs := func(grantID, actorID string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "198.51.100.50:1234" // exact same source IP for both grants
+		req = req.WithContext(WithPrincipal(req.Context(), &Principal{
+			GrantID: grantID,
+			ActorID: actorID,
+		}))
+		wrapped.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Exhaust pat:1 (burst=2) -> 3rd call returns 429 Too Many Requests.
+	if callAs("pat:1", "a1") != http.StatusOK || callAs("pat:1", "a1") != http.StatusOK || callAs("pat:1", "a1") != http.StatusTooManyRequests {
+		t.Fatal("expected pat:1 burst 2 allowed then 429")
+	}
+	// Distinct grant pat:2 from the exact same IP MUST still receive 200 OK!
+	if code := callAs("pat:2", "a2"); code != http.StatusOK {
+		t.Fatalf("expected distinct grant pat:2 isolated from pat:1 on same IP, got %d", code)
+	}
+	// Third grant evicts oldest bucket cleanly (ActorID fallback when GrantID empty).
+	now = now.Add(time.Second)
+	if code := callAs("", "actor-3"); code != http.StatusOK {
+		t.Fatalf("expected actor-3 fallback allowed with eviction, got %d", code)
+	}
+}
+
+func TestFailedAuthLimiterAndJobSessionTaint(t *testing.T) {
+	// JobSession taint flags + JobSessionStore.IsJobTainted.
+	store := NewJobSessionStore()
+	if store.IsJobTainted("missing-job") {
+		t.Fatal("missing job must not report tainted")
+	}
+	_, sess, err := store.Mint("job-t1", "w1", RoleConsolidator, t.TempDir(), time.Now().Add(time.Minute), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.IsTaintedUntrusted() || store.IsJobTainted("job-t1") {
+		t.Fatal("fresh session must not be tainted")
+	}
+	sess.MarkTaintedUntrusted()
+	if !sess.IsTaintedUntrusted() || !store.IsJobTainted("job-t1") {
+		t.Fatal("M5-P0-1: expected session and store to report tainted after MarkTaintedUntrusted")
+	}
+
+	// FailedAuthLimiter: nil safe, empty Authorization unthrottled, valid 200 unthrottled, invalid flood 429 before next.
+	var nilFL *FailedAuthLimiter
+	nilFL.RecordFailure("198.51.100.1")
+	okH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer valid" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	if nilFL.Wrap(okH) == nil {
+		t.Fatal("nil FailedAuthLimiter.Wrap must return next")
+	}
+
+	now := time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC)
+	fl := NewFailedAuthLimiter(RateLimitConfig{
+		PerIPRPS:      1,
+		PerIPBurst:    2,
+		MaxTrackedIPs: 2,
+		Now:           func() time.Time { return now },
+	})
+	calls := 0
+	counting := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		okH.ServeHTTP(w, r)
+	})
+	wrapped := fl.Wrap(counting)
+
+	// Empty header passes through unconditionally (RFC 9728 discovery).
+	for range 5 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "198.51.100.99:5555"
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("empty Authorization header must return 401 unthrottled, got %d", rec.Code)
+		}
+	}
+	// Valid header does not consume failure tokens.
+	for range 5 {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "198.51.100.99:5555"
+		req.Header.Set("Authorization", "Bearer valid")
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid Authorization must stay 200, got %d", rec.Code)
+		}
+	}
+	// Two invalid Authorization calls consume burst=2; 3rd returns 429 WITHOUT invoking next.
+	callsBefore := calls
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.RemoteAddr = "198.51.100.99:5555"
+		req.Header.Set("Authorization", "Bearer invalid")
+		wrapped.ServeHTTP(rec, req)
+		if i < 2 && rec.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid attempt %d expected 401, got %d", i, rec.Code)
+		}
+		if i == 2 && (rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1") {
+			t.Fatalf("invalid attempt 2 expected 429 + Retry-After: 1, got %d %q", rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+	if calls-callsBefore != 2 {
+		t.Fatalf("expected 3rd invalid attempt blocked before next (calls=%d)", calls-callsBefore)
+	}
+
+	// Verify statusRecorder implements Flush and Unwrap.
+	baseRec := httptest.NewRecorder()
+	sr := &statusRecorder{ResponseWriter: baseRec, status: http.StatusOK}
+	sr.Flush()
+	if sr.Unwrap() != baseRec {
+		t.Fatal("statusRecorder.Unwrap must return underlying ResponseWriter")
+	}
+}

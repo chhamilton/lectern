@@ -99,13 +99,17 @@ CREATE TABLE IF NOT EXISTS oauth_revoked_jti (
 );
 
 CREATE TABLE IF NOT EXISTS consolidation_batches (
-    id           TEXT PRIMARY KEY,
-    base_sha     TEXT NOT NULL,
-    target_sha   TEXT NOT NULL,
-    status       TEXT NOT NULL,
-    created_at   TEXT NOT NULL,
-    completed_at TEXT
+    id             TEXT PRIMARY KEY,
+    base_sha       TEXT NOT NULL,
+    target_sha     TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    advance_cursor INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL,
+    completed_at   TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_consolidation_running
+    ON consolidation_batches(status)
+    WHERE status = 'running';
 
 CREATE TABLE IF NOT EXISTS jobs (
     id                 TEXT PRIMARY KEY,
@@ -148,6 +152,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
     WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_pr ON jobs(pr_number) WHERE pr_number IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs(batch_id) WHERE batch_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS consolidation_target_failures (
+    target_key     TEXT PRIMARY KEY,
+    failure_count  INTEGER NOT NULL DEFAULT 0,
+    quarantined_at TEXT,
+    last_error     TEXT,
+    updated_at     TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS job_events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,6 +244,36 @@ func ensureJobsColumns(ctx context.Context, writer *sql.DB) error {
 				return err
 			}
 		}
+	}
+	bRows, err := writer.QueryContext(ctx, `PRAGMA table_info('consolidation_batches')`)
+	if err != nil {
+		return err
+	}
+	haveBatch := make(map[string]bool)
+	for bRows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := bRows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
+			_ = bRows.Close()
+			return err
+		}
+		haveBatch[strings.ToLower(name)] = true
+	}
+	if err := bRows.Close(); err != nil {
+		return err
+	}
+	if !haveBatch["advance_cursor"] {
+		if _, err := writer.ExecContext(ctx, `ALTER TABLE consolidation_batches ADD COLUMN advance_cursor INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if _, err := writer.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_consolidation_running ON consolidation_batches(status) WHERE status = 'running'`); err != nil {
+		return err
 	}
 	return nil
 }

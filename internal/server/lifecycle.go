@@ -136,7 +136,7 @@ func (c *Coordinator) stagePatchPageWorktree(ctx context.Context, wtPath, origBa
 	return markdown.WriteFileAtomic(dstAbs, merged)
 }
 
-func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Request, job *state.JobRecord, wtPath string, req CompleteRequest) {
+func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Request, job *state.JobRecord, wtPath string, req CompleteRequest, sessionTainted bool) {
 	ctx := r.Context()
 	var payload StoredJobPayload
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
@@ -191,10 +191,13 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
-			newTok, _, merr := c.Sessions.Mint(job.ID, req.WorkerID, roleForJob(job), wtPath, hardDeadline, c.MaxToolCalls)
+			newTok, newSess, merr := c.Sessions.Mint(job.ID, req.WorkerID, roleForJob(job), wtPath, hardDeadline, c.MaxToolCalls)
 			if merr != nil {
 				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": merr.Error()})
 				return
+			}
+			if sessionTainted {
+				newSess.MarkTaintedUntrusted()
 			}
 			writeControlJSON(w, http.StatusOK, CompleteResponse{
 				Outcome:        workerapi.OutcomeRetryT1,
@@ -222,8 +225,16 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// 3. Classify Tier A vs Tier B vs Tier C.
-	tier, tierReason := classifyReviewTier(job, diff, deletes, pol)
+	// 3. Classify Tier A vs Tier B vs Tier C (defense-in-depth taint gate for M5-P0-1).
+	forceTierB := sessionTainted
+	taintReason := ""
+	if sessionTainted {
+		taintReason = "session read non-owner_trusted raw/ source via read_raw_source"
+	} else if c.modifiedWikiCitesUntrustedRaw(wtPath, diff.ModifiedPaths) {
+		forceTierB = true
+		taintReason = "modified wiki page cites non-owner_trusted raw/ source"
+	}
+	tier, tierReason := classifyReviewTier(job, diff, deletes, pol, forceTierB, taintReason)
 	switch tier {
 	case "C":
 		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierCTransitionOpts{
@@ -400,7 +411,34 @@ func (c *Coordinator) commitJobWorktree(ctx context.Context, job *state.JobRecor
 	return CompleteResponse{}, cerr
 }
 
-func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes []markdown.DeleteCheck, pol *schema.Policy) (tier, reason string) {
+func (c *Coordinator) modifiedWikiCitesUntrustedRaw(wtPath string, modified []string) bool {
+	for _, rel := range modified {
+		if !strings.HasPrefix(rel, "wiki/") || !strings.HasSuffix(rel, ".md") || markdown.IsGeneratedPath(rel) {
+			continue
+		}
+		data, err := markdown.ReadRegularFile(filepath.Join(wtPath, filepath.FromSlash(rel)), rel)
+		if err != nil {
+			continue
+		}
+		for _, rawRel := range markdown.ResolveWikiRawRefs(rel, data) {
+			rawBytes, rerr := markdown.ReadRegularFile(filepath.Join(wtPath, filepath.FromSlash(rawRel)), rawRel)
+			if rerr != nil {
+				return true
+			}
+			fmBytes, _, _, serr := markdown.SplitFrontmatter(rawBytes)
+			if serr != nil || len(fmBytes) == 0 {
+				return true
+			}
+			rfm, derr := markdown.DecodeRawFrontmatter(fmBytes)
+			if derr != nil || rfm == nil || rfm.TrustLevel != auth.TrustOwnerTrusted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes []markdown.DeleteCheck, pol *schema.Policy, forceTierB bool, taintReason string) (tier, reason string) {
 	if job.JobType == state.JobTypePRRevision || job.ReviewTier == "C" || job.PRBranch != "" {
 		if strings.TrimSpace(job.ReviewNotes) != "" {
 			return "C", ""
@@ -424,6 +462,12 @@ func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes 
 	}
 	if job.EscalateTierB {
 		return "B", "escalate_tier_b set on job"
+	}
+	if forceTierB {
+		if taintReason != "" {
+			return "B", taintReason
+		}
+		return "B", "untrusted raw/ source taint requires Tier B adversarial review"
 	}
 	if len(deletes) > 0 {
 		return "B", "verified T1-DELETE split/merge deletion requires Tier B review"

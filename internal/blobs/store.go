@@ -247,7 +247,12 @@ func (s *Store) PutStream(ctx context.Context, r io.Reader, contentType string) 
 	}
 
 	if s.usedBytes.Load()+written > s.MaxTotalBytes {
-		return nil, ErrQuotaExceeded
+		if rescanned, rerr := scanDirectoryBytes(filepath.Join(s.Root, "sha256")); rerr == nil {
+			s.usedBytes.Store(rescanned)
+		}
+		if s.usedBytes.Load()+written > s.MaxTotalBytes {
+			return nil, ErrQuotaExceeded
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {

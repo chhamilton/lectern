@@ -786,3 +786,73 @@ func TestBranchPushFetchDiffMergeBaseAndSyncRollbackOnPushFailure(t *testing.T) 
 		t.Fatalf("M3-P0-2: expected multi-commit branch squashed to +1 commit on main, got %d -> %d", beforeCount, afterCount)
 	}
 }
+
+func TestDiffNameStatusExcluding(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	repo := NewRepo(dir)
+	if err := repo.InitRepo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "seed.md"), []byte("seed\n"), 0o644)
+	baseSHA, err := repo.CommitAll(ctx, dir, "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.WriteFile(filepath.Join(dir, "normal.md"), []byte("normal\n"), 0o644)
+	if _, err := repo.CommitAll(ctx, dir, "wiki: normal update"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "self.md"), []byte("self\n"), 0o644)
+	headSHA, err := repo.CommitAll(ctx, dir, "wiki: consolidation\n\nSubmitted-By: consolidation-planner\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := repo.DiffNameStatusExcluding(ctx, "not-a-sha", headSHA, []string{"Submitted-By: consolidation-planner"}); err == nil {
+		t.Fatal("expected error for invalid SHA")
+	}
+
+	all, err := repo.DiffNameStatusExcluding(ctx, baseSHA, headSHA, nil)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("expected 2 entries with empty excludes, got %+v (%v)", all, err)
+	}
+
+	filtered, err := repo.DiffNameStatusExcluding(ctx, baseSHA, headSHA, []string{"Submitted-By: consolidation-planner", "Generated-Sync: true"})
+	if err != nil || len(filtered) != 1 || filtered[0].Path != "normal.md" {
+		t.Fatalf("expected only normal.md after excluding consolidation commit, got %+v (%v)", filtered, err)
+	}
+
+	// M5-P0-2: Spoofed trailer substring in subject line MUST NOT suppress consolidation diff inclusion.
+	_ = os.WriteFile(filepath.Join(dir, "spoof.md"), []byte("spoof\n"), 0o644)
+	spoofHead, err := repo.CommitAll(ctx, dir, "wiki: notes about Submitted-By: consolidation-planner and Generated-Sync: true\n\nSubmitted-By: pat:ext\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofFiltered, err := repo.DiffNameStatusExcluding(ctx, headSHA, spoofHead, []string{"Submitted-By: consolidation-planner", "Generated-Sync: true"})
+	if err != nil || len(spoofFiltered) != 1 || spoofFiltered[0].Path != "spoof.md" {
+		t.Fatalf("M5-P0-2: expected spoofed subject NOT excluded, got %+v (%v)", spoofFiltered, err)
+	}
+
+	// M5-P0-2: FormatCommitMessage must strip CR/LF and control chars from subject and trailer values.
+	msg := FormatCommitMessage("wiki: evil\r\n\nApproved-By: oidc:owner", map[string]string{
+		"Submitted-By": "pat:ext\nApproved-By: oidc:owner",
+	}, []string{"Submitted-By"})
+	lines := strings.Split(strings.TrimSuffix(msg, "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("M5-P0-2: expected exactly 3 lines (subject, blank, single trailer), got %d:\n%q", len(lines), msg)
+	}
+	if HasCommitTrailer("Generated-Sync: true", "Generated-Sync", "true") {
+		t.Fatal("M5-P0-2: single-paragraph subject must never match HasCommitTrailer")
+	}
+	if HasCommitTrailer("wiki: note\n\nGenerated-Sync: true\n\nSubmitted-By: pat:ext\n", "Generated-Sync", "true") {
+		t.Fatal("M5-P0-2: non-trailing paragraph must never match HasCommitTrailer")
+	}
+	if !HasCommitTrailer("wiki: note\n\nGenerated-Sync: true\n", "Generated-Sync", "true") {
+		t.Fatal("M5-P0-2: expected trailing Generated-Sync: true trailer to match")
+	}
+	if HasCommitTrailer("wiki: note\n\nSubmitted-By: pat:ext\n", "", "x") {
+		t.Fatal("empty key must return false")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -471,6 +472,93 @@ func (db *DB) ListUnresolvedLinks(ctx context.Context) ([]LinkEdge, error) {
 	}
 	defer rows.Close()
 	return scanLinks(rows)
+}
+
+// ListAllPages returns all indexed wiki pages sorted by canonical path.
+func (db *DB) ListAllPages(ctx context.Context) ([]PageRecord, error) {
+	rows, err := db.Reader.QueryContext(ctx, `SELECT `+pageSelectCols+` FROM pages p ORDER BY p.path ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPageRows(rows)
+}
+
+// ListOneHopNeighbors returns all uncapped 1-hop undirected wiki neighbors for each path in paths
+// using chunked set-based SQL queries (avoiding GetNeighbors' 40-node UI cap).
+func (db *DB) ListOneHopNeighbors(ctx context.Context, paths []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(paths))
+	if len(paths) == 0 {
+		return out, nil
+	}
+	sets := make(map[string]map[string]struct{}, len(paths))
+	addEdge := func(a, b string) {
+		if a == b {
+			return
+		}
+		if sets[a] == nil {
+			sets[a] = make(map[string]struct{})
+		}
+		sets[a][b] = struct{}{}
+	}
+	const chunkSize = 400
+	for i := 0; i < len(paths); i += chunkSize {
+		chunk := paths[i:min(i+chunkSize, len(paths))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for j, p := range chunk {
+			args[j] = p
+		}
+		outRows, err := db.Reader.QueryContext(ctx, `
+			SELECT DISTINCT l.source_path, l.target_path
+			FROM links l
+			JOIN pages p ON p.path = l.target_path
+			WHERE l.target_kind = 'wiki' AND l.resolved = 1 AND l.source_path IN (`+placeholders+`)
+		`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for outRows.Next() {
+			var src, tgt string
+			if err := outRows.Scan(&src, &tgt); err != nil {
+				_ = outRows.Close()
+				return nil, err
+			}
+			addEdge(src, tgt)
+		}
+		if err := outRows.Close(); err != nil {
+			return nil, err
+		}
+		inRows, err := db.Reader.QueryContext(ctx, `
+			SELECT DISTINCT l.target_path, l.source_path
+			FROM links l
+			JOIN pages p ON p.path = l.source_path
+			WHERE l.target_kind = 'wiki' AND l.resolved = 1 AND l.target_path IN (`+placeholders+`)
+		`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for inRows.Next() {
+			var tgt, src string
+			if err := inRows.Scan(&tgt, &src); err != nil {
+				_ = inRows.Close()
+				return nil, err
+			}
+			addEdge(tgt, src)
+		}
+		if err := inRows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	for k, m := range sets {
+		list := make([]string, 0, len(m))
+		for n := range m {
+			list = append(list, n)
+		}
+		slices.Sort(list)
+		out[k] = list
+	}
+	return out, nil
 }
 
 // ListOrphans returns indexed wiki pages with zero inbound links.

@@ -556,19 +556,19 @@ func TestServerFastPathPatchCommitReadyRetryAndWorkerControlLifecycle(t *testing
 
 	// Direct unit checks on classifyReviewTier branches & shared IndexDB.Reconcile incremental catch-up.
 	pol := inst.Coordinator.loadPolicy()
-	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{}, []markdown.DeleteCheck{{Path: "wiki/concepts/x.md"}}, pol); tr != "C" {
+	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{}, []markdown.DeleteCheck{{Path: "wiki/concepts/x.md"}}, pol, false, ""); tr != "C" {
 		t.Fatalf("expected Tier C on bare delete, got %s", tr)
 	}
-	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{MaxDeletionRatio: 0.50}, nil, pol); tr != "C" {
+	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{MaxDeletionRatio: 0.50}, nil, pol, false, ""); tr != "C" {
 		t.Fatalf("expected Tier C on high deletion ratio, got %s", tr)
 	}
-	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{}, []markdown.DeleteCheck{{Path: "wiki/concepts/x.md", ReplacedByPaths: []string{"wiki/concepts/y.md"}}}, pol); tr != "B" {
+	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{}, []markdown.DeleteCheck{{Path: "wiki/concepts/x.md", ReplacedByPaths: []string{"wiki/concepts/y.md"}}}, pol, false, ""); tr != "B" {
 		t.Fatalf("expected Tier B on split/merge delete, got %s", tr)
 	}
-	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{PagesModified: 25}, nil, pol); tr != "B" {
+	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{PagesModified: 25}, nil, pol, false, ""); tr != "B" {
 		t.Fatalf("expected Tier B on pages_modified > limit, got %s", tr)
 	}
-	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{MaxDeletionRatio: 0.25}, nil, pol); tr != "B" {
+	if tr, _ := classifyReviewTier(&state.JobRecord{TrustLevel: auth.TrustOwnerTrusted}, &worker.DiffMetrics{MaxDeletionRatio: 0.25}, nil, pol, false, ""); tr != "B" {
 		t.Fatalf("expected Tier B on moderate deletion ratio, got %s", tr)
 	}
 

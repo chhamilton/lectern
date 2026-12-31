@@ -85,7 +85,7 @@ func cmdReviewList(args []string, stdout io.Writer) error {
 		var wrapper struct {
 			Reviews []server.ReviewSummary `json:"reviews"`
 		}
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews", nil, &wrapper); err != nil {
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews", nil, &wrapper); err != nil {
 			return err
 		}
 		reviews = wrapper.Reviews
@@ -134,7 +134,7 @@ func cmdReviewDiff(args []string, stdout io.Writer) error {
 	var diff *server.ReviewDiff
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewDiff
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews/"+url.PathEscape(jobID)+"/diff", nil, &out); err != nil {
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews/"+url.PathEscape(jobID)+"/diff", nil, &out); err != nil {
 			return err
 		}
 		diff = &out
@@ -180,7 +180,7 @@ func cmdReviewApprove(args []string, stdout io.Writer) error {
 	var res *server.ReviewActionResult
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewActionResult
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/approve", nil, &out); err != nil {
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/approve", nil, &out); err != nil {
 			return err
 		}
 		res = &out
@@ -219,7 +219,7 @@ func cmdReviewReject(args []string, stdout io.Writer) error {
 	var res *server.ReviewActionResult
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewActionResult
-		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/reject", server.RejectReviewRequest{Reason: *reason}, &out); err != nil {
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/reject", server.RejectReviewRequest{Reason: *reason}, &out); err != nil {
 			return err
 		}
 		res = &out
@@ -309,7 +309,7 @@ func openLocalReviewCoordinator(ctx context.Context, tf reviewTargetFlags) (*ser
 	return coord, cleanup, nil
 }
 
-func callAdminReviewJSON(ctx context.Context, serverURL, token, method, path string, reqBody any, respDst any) error {
+func callAdminAPIJSON(ctx context.Context, serverURL, token, method, path string, reqBody any, respDst any) error {
 	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	tok := strings.TrimSpace(token)
 	if tok == "" {
@@ -343,7 +343,7 @@ func callAdminReviewJSON(ctx context.Context, serverURL, token, method, path str
 		return rerr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("review API %s %s failed (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return fmt.Errorf("admin API %s %s failed (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	if respDst != nil && len(data) > 0 {
 		return json.Unmarshal(data, respDst)

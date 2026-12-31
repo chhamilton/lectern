@@ -355,3 +355,55 @@ func TestPublicMCPToolsResourcesOutgoingRedLinksAndStatusSanitization(t *testing
 		t.Fatalf("unexpected sanitized retry_t1 event: %+v", sanEvents)
 	}
 }
+
+func TestPublicMCPPerGrantRateLimiting(t *testing.T) {
+	ctx := context.Background()
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+
+	pat1, _, err := stDB.CreatePAT(ctx, state.CreatePATOpts{Label: "g1", Scopes: []string{auth.ScopeRead}, TrustLevel: auth.TrustExternalUntrusted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat2, _, err := stDB.CreatePAT(ctx, state.CreatePATOpts{Label: "g2", Scopes: []string{auth.ScopeRead}, TrustLevel: auth.TrustExternalUntrusted})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC)
+	h := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		Verifier:      stDB,
+		GrantLimiter: auth.NewGrantRateLimiter(auth.GrantRateLimitConfig{
+			PerGrantRPS:   1,
+			PerGrantBurst: 1,
+			Now:           func() time.Time { return now },
+		}),
+	})
+
+	postMCP := func(token string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.RemoteAddr = "198.51.100.99:4444"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+token)
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := postMCP(pat1); code == http.StatusTooManyRequests {
+		t.Fatalf("first pat1 call should not be rate limited, got %d", code)
+	}
+	if code := postMCP(pat1); code != http.StatusTooManyRequests {
+		t.Fatalf("expected second pat1 call to hit 429, got %d", code)
+	}
+	// pat2 from the exact same RemoteAddr must still succeed!
+	if code := postMCP(pat2); code == http.StatusTooManyRequests {
+		t.Fatalf("expected pat2 isolated from pat1 rate limit on same IP, got %d", code)
+	}
+}

@@ -213,9 +213,16 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 }
 
 func sanitizeLogField(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.Join(strings.Fields(s), " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func writeIfChanged(absPath string, next []byte) (bool, error) {

@@ -366,6 +366,12 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if jobOut := mustCall(consSess, "worktree_get_job", map[string]any{}); !strings.Contains(jobOut, "Consolidator role") {
 		t.Fatalf("expected Consolidator instructions, got %s", jobOut)
 	}
+	if spInst := roleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateSplit, auth.TrustOwnerTrusted); !strings.Contains(spInst, "replaced_by_paths") {
+		t.Fatalf("M5-P2-2: expected consolidate_split instructions to mention replaced_by_paths, got %s", spInst)
+	}
+	if ctInst := roleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateContradictions, auth.TrustExternalUntrusted); !strings.Contains(ctInst, "status: disputed") || !strings.Contains(ctInst, "read_raw_source") {
+		t.Fatalf("M5-P2-2: expected consolidate_contradictions instructions to mention status: disputed and read_raw_source, got %s", ctInst)
+	}
 	if healthOut := mustCall(consSess, "search_index", map[string]any{"query": "Missing", "include_repo_health": true}); !strings.Contains(healthOut, "wiki/concepts/missing-red.md") {
 		t.Fatalf("expected dirty newly-created missing-red.md in search_index, got %s", healthOut)
 	}

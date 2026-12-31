@@ -1088,6 +1088,7 @@ func TestDockerE2EM4OIDCOAuth21AndWebUI(t *testing.T) {
 		"--state-db", "/data/db/state.db",
 		"e2e-mcp-client",
 	)
+	time.Sleep(1100 * time.Millisecond)
 	if _, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             hostServerURL + "/mcp",
 		HTTPClient:           &http.Client{Timeout: 5 * time.Second, Transport: auth.NewBearerTransport(nil, tok3.AccessToken)},
@@ -1170,5 +1171,481 @@ func TestDockerE2EM4OIDCOAuth21AndWebUI(t *testing.T) {
 	_ = postLogoutResp.Body.Close()
 	if postLogoutResp.StatusCode != http.StatusFound {
 		t.Fatalf("expected 302 redirect to /login after logout, got %d", postLogoutResp.StatusCode)
+	}
+}
+
+func TestDockerE2EM5ConsolidationBlobGCAndBackupRestore(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, "docker", "build", "-t", e2eImage, repoRoot)
+
+	harnessDir := t.TempDir()
+	if err := os.Chmod(harnessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	harnessBin := filepath.Join(harnessDir, "e2e-harness")
+	buildCmd := exec.Command("go", "build", "-tags=e2e", "-trimpath", "-o", harnessBin, "./harness")
+	buildCmd.Dir = filepath.Join(repoRoot, "tests", "e2e")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build e2e-harness failed: %v\n%s", err, out)
+	}
+	if err := os.Chmod(harnessBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	for _, sub := range []string{"", "db", "config", "repo", "blobs", "worktrees", "backups"} {
+		p := filepath.Join(dataDir, sub)
+		if err := os.MkdirAll(p, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, 0o777)
+	}
+	hostUG := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+
+	// Seed repo with committed raw/ file referencing blobRaw, plus hub and orphan concept.
+	rawBlobBytes := "e2e-m5-raw-referenced-blob"
+	rawBlobHash := fmt.Sprintf("%x", sha256.Sum256([]byte(rawBlobBytes)))
+	runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir+":/data", e2eImage, "init", "--repo", "/data/repo")
+
+	writeSeed := func(rel, content string) {
+		abs := filepath.Join(dataDir, "repo", filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSeed("raw/2026/12/raw-ref--aaaa1111.md", fmt.Sprintf(`---
+blob_sha256: %s
+ingested_at: 2026-12-31T00:00:00Z
+submitted_by: pat:e2e-m5-admin
+title: E2E Raw Ref
+trust_level: owner_trusted
+---
+Raw reference content for M5 consolidation and blob GC verification.
+`, rawBlobHash))
+	writeSeed("wiki/hubs/overview.md", `---
+aliases:
+  - overview
+created: 2026-12-31
+sources:
+  - ../../raw/2026/12/raw-ref--aaaa1111.md
+status: active
+summary: Overview hub page for M5 E2E wiki.
+tags:
+  - hub
+title: Overview
+type: hub
+updated: 2026-12-31
+---
+# Overview
+
+Central hub page.
+`)
+	writeSeed("wiki/concepts/orphan-note.md", `---
+aliases:
+  - orphan-note
+created: 2026-12-31
+sources:
+  - ../../raw/2026/12/raw-ref--aaaa1111.md
+status: active
+summary: Isolated orphan concept awaiting hub backlink.
+tags:
+  - notes
+title: Orphan Note
+type: concept
+updated: 2026-12-31
+---
+# Orphan Note
+
+Orphan topic body waiting to be linked from the overview hub.
+`)
+	runCmd(t, "git", "-c", "safe.directory=*", "-C", filepath.Join(dataDir, "repo"), "add", "-A")
+	runCmd(t, "git", "-c", "safe.directory=*", "-C", filepath.Join(dataDir, "repo"), "-c", "user.name=E2E", "-c", "user.email=e2e@local", "commit", "-m", "seed m5 e2e wiki")
+
+	mintPAT := func(label, scopes string) string {
+		out, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir+":/data", e2eImage,
+			"token", "create",
+			"--state-db", "/data/db/state.db",
+			"--label", label,
+			"--scopes", scopes,
+			"--trust", "owner_trusted",
+			"--json",
+		)
+		var doc struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil || !strings.HasPrefix(doc.Token, "lectern_pat_") {
+			t.Fatalf("unexpected PAT JSON for %s: %s (%v)", label, out, err)
+		}
+		return doc.Token
+	}
+	patAdmin := mintPAT("e2e-m5-admin", "wiki:read,wiki:propose,wiki:ingest,wiki:admin")
+	patRateA := mintPAT("e2e-m5-rate-a", "wiki:read")
+	patRateB := mintPAT("e2e-m5-rate-b", "wiki:read")
+
+	netName := fmt.Sprintf("lectern-e2e-m5-net-%d", os.Getpid())
+	srvName := fmt.Sprintf("lectern-e2e-m5-srv-%d", os.Getpid())
+	srvRestoreName := fmt.Sprintf("lectern-e2e-m5-rst-%d", os.Getpid())
+	runCmd(t, "docker", "network", "create", netName)
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", srvName, srvRestoreName).Run()
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+	})
+
+	hostPubPort := reserveHostPort(t)
+	runCmd(t, "docker", "run", "-d",
+		"--name", srvName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"--network", netName,
+		"--network-alias", "lectern-server",
+		"-p", "127.0.0.1:"+hostPubPort+":8080",
+		"-v", dataDir+":/data",
+		e2eImage, "serve",
+		"--data-dir", "/data",
+		"--public-addr", "0.0.0.0:8080",
+		"--worker-addr", "0.0.0.0:8081",
+		"--public-url", "http://lectern-server:8080",
+		"--worker-secret", "e2e-m5-worker-secret",
+		"--worker-allow-ips", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1",
+		"--mcp-grant-rps", "0.05",
+		"--mcp-grant-burst", "12",
+		"--tls-self-signed",
+		"--tls-san-hosts", "lectern-server",
+	)
+	waitHealthy := func(baseURL, cname string) {
+		for range 60 {
+			if resp, err := http.Get(baseURL + "/healthz"); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		logs, _ := exec.Command("docker", "logs", cname).CombinedOutput()
+		t.Fatalf("%s failed to become healthy:\n%s", cname, logs)
+	}
+	hostServerURL := "http://127.0.0.1:" + hostPubPort
+	waitHealthy(hostServerURL, srvName)
+
+	uploadBlob := func(payload string) string {
+		req, _ := http.NewRequest(http.MethodPost, hostServerURL+"/api/v1/blobs", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+patAdmin)
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("blob upload failed %d: %s", resp.StatusCode, b)
+		}
+		var doc struct {
+			BlobSHA256 string `json:"blob_sha256"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.BlobSHA256
+	}
+	blobRaw := uploadBlob(rawBlobBytes)
+	if blobRaw != rawBlobHash {
+		t.Fatalf("blobRaw mismatch: got %s want %s", blobRaw, rawBlobHash)
+	}
+
+	// 1. Per-grant /mcp rate limiting: unauthenticated 401 + WWW-Authenticate, PATRateA 429, PATRateB 200 on same IP.
+	unauthReq, _ := http.NewRequest(http.MethodPost, hostServerURL+"/mcp", strings.NewReader(`{}`))
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized || !strings.Contains(unauthResp.Header.Get("WWW-Authenticate"), "resource_metadata=") {
+		t.Fatalf("expected 401 + resource_metadata, got %d %q", unauthResp.StatusCode, unauthResp.Header.Get("WWW-Authenticate"))
+	}
+	mcpInit := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e-rl","version":"1.0"}}}`
+	saw429 := false
+	for range 20 {
+		req, _ := http.NewRequest(http.MethodPost, hostServerURL+"/mcp", strings.NewReader(mcpInit))
+		req.Header.Set("Authorization", "Bearer "+patRateA)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if resp.Header.Get("Retry-After") == "" {
+				t.Fatal("expected Retry-After header on 429")
+			}
+			saw429 = true
+			break
+		}
+	}
+	if !saw429 {
+		t.Fatal("expected PATRateA to hit 429 Too Many Requests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cl := mcp.NewClient(&mcp.Implementation{Name: "e2e-m5-client", Version: "1.0"}, nil)
+	sessB, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             hostServerURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, patRateB)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected PATRateB unaffected by PATRateA rate limit: %v", err)
+	}
+	if _, err := sessB.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_index", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("PATRateB wiki_get_index failed: %v", err)
+	}
+	_ = sessB.Close()
+
+	// 2. Incremental consolidation -> isolated consolidator worker -> batch completed -> noop cursor advance.
+	consOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "--network", netName, e2eImage,
+		"consolidate", "--server", "http://lectern-server:8080", "--token", patAdmin, "--json",
+	)
+	var consRes struct {
+		Status        string   `json:"status"`
+		SpawnedJobIDs []string `json:"spawned_job_ids"`
+	}
+	if err := json.Unmarshal([]byte(consOut), &consRes); err != nil || consRes.Status != "enqueued" || len(consRes.SpawnedJobIDs) == 0 {
+		t.Fatalf("unexpected consolidate output: %s (%v)", consOut, err)
+	}
+
+	tlsCertHost := filepath.Join(dataDir, "config", "worker-tls.crt")
+	wrkOut, _ := runDockerExpectCode(t, 0, "run", "--rm",
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"--network", netName,
+		"-v", harnessBin+":/usr/local/bin/e2e-harness:ro",
+		"-v", tlsCertHost+":/certs/ca.crt:ro",
+		e2eImage, "worker",
+		"--server", "https://lectern-server:8081",
+		"--worker-secret", "e2e-m5-worker-secret",
+		"--tls-ca", "/certs/ca.crt",
+		"--roles", "compile",
+		"--harness-cmd", "/usr/local/bin/e2e-harness",
+		"--worker-model", "e2e-harness/m5",
+		"--once",
+	)
+	if !strings.Contains(wrkOut, "handled=true") {
+		t.Fatalf("unexpected consolidator worker output: %s", wrkOut)
+	}
+
+	listOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "--network", netName, e2eImage,
+		"consolidate", "--list", "--server", "http://lectern-server:8080", "--token", patAdmin, "--json",
+	)
+	if !strings.Contains(listOut, `"completed"`) {
+		t.Fatalf("expected completed consolidation batch in --list output:\n%s", listOut)
+	}
+	consOut2, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "--network", netName, e2eImage,
+		"consolidate", "--server", "http://lectern-server:8080", "--token", patAdmin, "--json",
+	)
+	if !strings.Contains(consOut2, `"status": "noop"`) {
+		t.Fatalf("expected noop on second consolidate after cursor advance:\n%s", consOut2)
+	}
+
+	// 3. Reference-counted blob GC: raw-ref, active-job, recent, re-uploaded (dedup mtime refresh), and expired unref.
+	blobPath := func(h string) string {
+		return filepath.Join(dataDir, "blobs", "sha256", h[:2], h[2:4], h)
+	}
+
+	blobActiveJob := uploadBlob("e2e-m5-active-job-blob")
+	blobRecent := uploadBlob("e2e-m5-recent-unref-blob")
+	blobReuploaded := uploadBlob("e2e-m5-reuploaded-unref-blob")
+	blobExpired := uploadBlob("e2e-m5-expired-unref-blob")
+
+	// Queue an active source job referencing blobActiveJob (do not run worker so it stays queued).
+	sessAdmin, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             hostServerURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, patAdmin)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect admin MCP failed: %v", err)
+	}
+	subRes, err := sessAdmin.CallTool(ctx, &mcp.CallToolParams{
+		Name: "wiki_submit_source",
+		Arguments: map[string]any{
+			"title":            "Pending Blob Holder",
+			"content_markdown": "Holds active blob during GC.",
+			"blob_sha256":      blobActiveJob,
+			"blob_mime":        "text/plain",
+			"self_authored":    true,
+		},
+	})
+	_ = sessAdmin.Close()
+	if err != nil || subRes.IsError {
+		t.Fatalf("wiki_submit_source for active blob failed: err=%v res=%+v", err, subRes)
+	}
+
+	// Backdate blobReuploaded and blobExpired by 10 days; then re-upload blobReuploaded to verify dedup mtime refresh.
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(blobPath(blobReuploaded), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(blobPath(blobExpired), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if got := uploadBlob("e2e-m5-reuploaded-unref-blob"); got != blobReuploaded {
+		t.Fatalf("re-upload hash mismatch: %s vs %s", got, blobReuploaded)
+	}
+
+	dryOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "--network", netName, e2eImage,
+		"gc-blobs", "--server", "http://lectern-server:8080", "--token", patAdmin, "--dry-run", "--json",
+	)
+	var dryRes struct {
+		DryRun        bool     `json:"dry_run"`
+		DeletedCount  int      `json:"deleted_count"`
+		DeletedHashes []string `json:"deleted_hashes"`
+	}
+	if err := json.Unmarshal([]byte(dryOut), &dryRes); err != nil || !dryRes.DryRun || dryRes.DeletedCount != 1 || dryRes.DeletedHashes[0] != blobExpired {
+		t.Fatalf("unexpected dry-run gc-blobs output: %s (%v)", dryOut, err)
+	}
+	if _, serr := os.Stat(blobPath(blobExpired)); serr != nil {
+		t.Fatalf("expected blobExpired still present after dry-run: %v", serr)
+	}
+
+	liveOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "--network", netName, e2eImage,
+		"gc-blobs", "--server", "http://lectern-server:8080", "--token", patAdmin, "--json",
+	)
+	var liveRes struct {
+		DryRun        bool     `json:"dry_run"`
+		DeletedCount  int      `json:"deleted_count"`
+		DeletedHashes []string `json:"deleted_hashes"`
+	}
+	if err := json.Unmarshal([]byte(liveOut), &liveRes); err != nil || liveRes.DryRun || liveRes.DeletedCount != 1 || liveRes.DeletedHashes[0] != blobExpired {
+		t.Fatalf("unexpected live gc-blobs output: %s (%v)", liveOut, err)
+	}
+	if _, serr := os.Stat(blobPath(blobExpired)); !os.IsNotExist(serr) {
+		t.Fatalf("expected blobExpired deleted after live GC, err=%v", serr)
+	}
+	for _, kept := range []string{blobRaw, blobActiveJob, blobRecent, blobReuploaded} {
+		if _, serr := os.Stat(blobPath(kept)); serr != nil {
+			t.Fatalf("expected blob %s preserved after GC: %v", kept, serr)
+		}
+	}
+
+	// 4. Live online SQLite backup while lectern-server is running + clean-directory restore drill.
+	bkpOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir+":/data", e2eImage,
+		"backup", "--state-db", "/data/db/state.db", "--out", "/data/backups/state-backup.db", "--json",
+	)
+	var bkpRes struct {
+		Bytes       int64  `json:"bytes"`
+		SHA256      string `json:"sha256"`
+		IntegrityOK bool   `json:"integrity_ok"`
+	}
+	if err := json.Unmarshal([]byte(bkpOut), &bkpRes); err != nil || !bkpRes.IntegrityOK || bkpRes.Bytes <= 0 || bkpRes.SHA256 == "" {
+		t.Fatalf("unexpected backup output: %s (%v)", bkpOut, err)
+	}
+	bkpHostPath := filepath.Join(dataDir, "backups", "state-backup.db")
+	bkpInfo, err := os.Stat(bkpHostPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bkpInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected backup mode 0600, got %o", bkpInfo.Mode().Perm())
+	}
+
+	restoreDir := t.TempDir()
+	for _, sub := range []string{"", "db", "config", "repo", "blobs", "worktrees"} {
+		p := filepath.Join(restoreDir, sub)
+		if err := os.MkdirAll(p, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, 0o777)
+	}
+	copyDir := func(src, dst string) {
+		if err := filepath.WalkDir(src, func(p string, d os.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			rel, _ := filepath.Rel(src, p)
+			target := filepath.Join(dst, rel)
+			if d.IsDir() {
+				return os.MkdirAll(target, 0o777)
+			}
+			data, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			info, ierr := d.Info()
+			if ierr != nil {
+				return ierr
+			}
+			return os.WriteFile(target, data, info.Mode().Perm())
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyDir(filepath.Join(dataDir, "repo"), filepath.Join(restoreDir, "repo"))
+	copyDir(filepath.Join(dataDir, "blobs"), filepath.Join(restoreDir, "blobs"))
+	copyDir(filepath.Join(dataDir, "config"), filepath.Join(restoreDir, "config"))
+	rawBkp, err := os.ReadFile(bkpHostPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(restoreDir, "db", "state.db"), rawBkp, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild index.db strictly from restored repo/.
+	reidxOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", restoreDir+":/data", e2eImage,
+		"reindex", "--repo", "/data/repo", "--db", "/data/db/index.db", "--full",
+	)
+	if !strings.Contains(reidxOut, "rebuilt full index") {
+		t.Fatalf("unexpected restore reindex output: %s", reidxOut)
+	}
+
+	// Boot a fresh lectern-server on restoreDir and verify restored PAT auth + rebuilt FTS5 search.
+	restorePort := reserveHostPort(t)
+	runCmd(t, "docker", "run", "-d",
+		"--name", srvRestoreName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"--network", netName,
+		"-p", "127.0.0.1:"+restorePort+":8080",
+		"-v", restoreDir+":/data",
+		e2eImage, "serve",
+		"--data-dir", "/data",
+		"--public-addr", "0.0.0.0:8080",
+		"--worker-addr", "0.0.0.0:8081",
+		"--public-url", "http://127.0.0.1:"+restorePort,
+		"--worker-secret", "e2e-m5-worker-secret",
+		"--tls-self-signed",
+	)
+	restoreURL := "http://127.0.0.1:" + restorePort
+	waitHealthy(restoreURL, srvRestoreName)
+
+	rSess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             restoreURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, patAdmin)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("restored lectern-server rejected backed-up PAT: %v", err)
+	}
+	defer rSess.Close()
+	searchRes, err := rSess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_search", Arguments: map[string]any{"query": "orphan"}})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("restored wiki_search failed: err=%v res=%+v", err, searchRes)
+	}
+	searchJSON, _ := json.Marshal(searchRes.StructuredContent)
+	if !strings.Contains(string(searchJSON), "wiki/concepts/orphan-note.md") {
+		t.Fatalf("expected orphan-note.md in restored FTS5 search results, got %s", searchJSON)
 	}
 }

@@ -140,6 +140,241 @@ func (rl *PreAuthRateLimiter) Wrap(next http.Handler) http.Handler {
 	})
 }
 
+// GrantRateLimitConfig configures authenticated per-grant token-bucket rate limiting on /mcp and /api/v1/blobs.
+type GrantRateLimitConfig struct {
+	PerGrantRPS      float64
+	PerGrantBurst    int
+	MaxTrackedGrants int
+	Now              func() time.Time
+}
+
+// GrantRateLimiter enforces bounded-memory per-grant (Principal.GrantID) token-bucket limits
+// so shared NAT/platform egress IPs from distinct connectors never starve one another.
+type GrantRateLimiter struct {
+	perGrantRPS      rate.Limit
+	perGrantBurst    int
+	maxTrackedGrants int
+	nowFn            func() time.Time
+
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+}
+
+// NewGrantRateLimiter constructs a GrantRateLimiter with safe production defaults.
+func NewGrantRateLimiter(cfg GrantRateLimitConfig) *GrantRateLimiter {
+	if cfg.PerGrantRPS <= 0 {
+		cfg.PerGrantRPS = 10
+	}
+	if cfg.PerGrantBurst <= 0 {
+		cfg.PerGrantBurst = 30
+	}
+	if cfg.MaxTrackedGrants <= 0 {
+		cfg.MaxTrackedGrants = 4096
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &GrantRateLimiter{
+		perGrantRPS:      rate.Limit(cfg.PerGrantRPS),
+		perGrantBurst:    cfg.PerGrantBurst,
+		maxTrackedGrants: cfg.MaxTrackedGrants,
+		nowFn:            nowFn,
+		buckets:          make(map[string]*ipBucket),
+	}
+}
+
+// Allow reports whether an authenticated request for grantKey should be permitted at the current instant.
+func (gl *GrantRateLimiter) Allow(grantKey string) bool {
+	if gl == nil {
+		return true
+	}
+	key := strings.TrimSpace(grantKey)
+	if key == "" {
+		return true
+	}
+	now := gl.nowFn()
+	gl.mu.Lock()
+	b, ok := gl.buckets[key]
+	if !ok {
+		if len(gl.buckets) >= gl.maxTrackedGrants {
+			evictOldestBucket(gl.buckets, now, gl.maxTrackedGrants)
+		}
+		b = &ipBucket{
+			limiter: rate.NewLimiter(gl.perGrantRPS, gl.perGrantBurst),
+		}
+		gl.buckets[key] = b
+	}
+	b.lastSeen = now
+	gl.mu.Unlock()
+	return b.limiter.AllowN(now, 1)
+}
+
+// Wrap rate-limits authenticated requests keyed by Principal.GrantID (fallback ActorID).
+// Unauthenticated requests pass through so bearer middleware preserves RFC 9728 401 responses.
+func (gl *GrantRateLimiter) Wrap(next http.Handler) http.Handler {
+	if gl == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := PrincipalFromTokenInfo(r.Context(), nil)
+		if p != nil {
+			key := strings.TrimSpace(p.GrantID)
+			if key == "" {
+				key = strings.TrimSpace(p.ActorID)
+			}
+			if !gl.Allow(key) {
+				w.Header().Set("Retry-After", "1")
+				writeJSONError(w, http.StatusTooManyRequests, "grant rate limit exceeded")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// FailedAuthLimiter penalizes per-IP floods of invalid non-empty Authorization headers
+// before bearer verification hits SQLite or JWT signature verification (M5-P1-3).
+// Requests with an empty Authorization header pass through unthrottled to preserve RFC 9728 401 discovery.
+type FailedAuthLimiter struct {
+	perIPRPS       rate.Limit
+	perIPBurst     int
+	maxTrackedIPs  int
+	trustedProxies []netip.Prefix
+	nowFn          func() time.Time
+
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+}
+
+// NewFailedAuthLimiter constructs a FailedAuthLimiter with safe defaults (2 failed/s, burst 10).
+func NewFailedAuthLimiter(cfg RateLimitConfig) *FailedAuthLimiter {
+	if cfg.PerIPRPS <= 0 {
+		cfg.PerIPRPS = 2
+	}
+	if cfg.PerIPBurst <= 0 {
+		cfg.PerIPBurst = 10
+	}
+	if cfg.MaxTrackedIPs <= 0 {
+		cfg.MaxTrackedIPs = 4096
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &FailedAuthLimiter{
+		perIPRPS:       rate.Limit(cfg.PerIPRPS),
+		perIPBurst:     cfg.PerIPBurst,
+		maxTrackedIPs:  cfg.MaxTrackedIPs,
+		trustedProxies: cfg.TrustedProxies,
+		nowFn:          nowFn,
+		buckets:        make(map[string]*ipBucket),
+	}
+}
+
+func (fl *FailedAuthLimiter) isBlocked(ipKey string, now time.Time) bool {
+	fl.mu.Lock()
+	b, ok := fl.buckets[ipKey]
+	if ok {
+		b.lastSeen = now
+	}
+	fl.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return b.limiter.TokensAt(now) < 1
+}
+
+// RecordFailure consumes one failure token for ipKey.
+func (fl *FailedAuthLimiter) RecordFailure(ipKey string) {
+	if fl == nil {
+		return
+	}
+	now := fl.nowFn()
+	fl.mu.Lock()
+	b, ok := fl.buckets[ipKey]
+	if !ok {
+		if len(fl.buckets) >= fl.maxTrackedIPs {
+			evictOldestBucket(fl.buckets, now, fl.maxTrackedIPs)
+		}
+		b = &ipBucket{
+			limiter: rate.NewLimiter(fl.perIPRPS, fl.perIPBurst),
+		}
+		fl.buckets[ipKey] = b
+	}
+	b.lastSeen = now
+	fl.mu.Unlock()
+	_ = b.limiter.AllowN(now, 1)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+// Wrap rejects per-IP invalid Authorization header floods with 429 before invoking next,
+// while leaving empty-header requests unthrottled so RFC 9728 401 discovery always succeeds.
+func (fl *FailedAuthLimiter) Wrap(next http.Handler) http.Handler {
+	if fl == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ipKey := ExtractClientIP(r, fl.trustedProxies)
+		if fl.isBlocked(ipKey, fl.nowFn()) {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if rec.status == http.StatusUnauthorized {
+			fl.RecordFailure(ipKey)
+		}
+	})
+}
+
+func evictOldestBucket(buckets map[string]*ipBucket, now time.Time, maxTracked int) {
+	cutoff := now.Add(-10 * time.Minute)
+	for k, b := range buckets {
+		if b.lastSeen.Before(cutoff) {
+			delete(buckets, k)
+		}
+	}
+	if len(buckets) < maxTracked {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for k, b := range buckets {
+		if oldestKey == "" || b.lastSeen.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = b.lastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(buckets, oldestKey)
+	}
+}
+
 // ExtractClientIP resolves the caller's source IP, trusting X-Forwarded-For / X-Real-IP strictly
 // when r.RemoteAddr belongs to trustedProxies (preventing XFF header spoofing by untrusted clients).
 func ExtractClientIP(r *http.Request, trustedProxies []netip.Prefix) string {

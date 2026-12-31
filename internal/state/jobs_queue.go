@@ -11,10 +11,16 @@ import (
 
 // Job types.
 const (
-	JobTypeIngestSource     = "ingest_source"
-	JobTypeProposeKnowledge = "propose_knowledge"
-	JobTypePatchPage        = "patch_page"
-	JobTypePRRevision       = "pr_revision"
+	JobTypeIngestSource              = "ingest_source"
+	JobTypeProposeKnowledge          = "propose_knowledge"
+	JobTypePatchPage                 = "patch_page"
+	JobTypePRRevision                = "pr_revision"
+	JobTypeConsolidateContradictions = "consolidate_contradictions"
+	JobTypeConsolidateSplit          = "consolidate_split"
+	JobTypeConsolidateRedlinks       = "consolidate_redlinks"
+	JobTypeConsolidateOrphans        = "consolidate_orphans"
+
+	SyncKeyLastConsolidationSHA = "last_consolidation_sha"
 )
 
 // Job execution phases.
@@ -104,6 +110,7 @@ type JobEvent struct {
 type EnqueueJobOpts struct {
 	ID             string // optional pre-generated UUIDv7
 	IdempotencyKey string
+	BatchID        string
 	JobType        string
 	SubmittedBy    string
 	Provider       string
@@ -280,6 +287,10 @@ func (db *DB) EnqueueJob(ctx context.Context, opts EnqueueJobOpts) (*JobRecord, 
 	if idem != "" {
 		idemNull = sql.NullString{String: idem, Valid: true}
 	}
+	var batchNull sql.NullString
+	if b := strings.TrimSpace(opts.BatchID); b != "" {
+		batchNull = sql.NullString{String: b, Valid: true}
+	}
 	var baseNull sql.NullString
 	if opts.BaseCommit != "" {
 		baseNull = sql.NullString{String: opts.BaseCommit, Valid: true}
@@ -293,12 +304,12 @@ func (db *DB) EnqueueJob(ctx context.Context, opts EnqueueJobOpts) (*JobRecord, 
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO jobs (
-			id, idempotency_key, job_type, phase, status,
+			id, idempotency_key, batch_id, job_type, phase, status,
 			submitted_by, provider, auth_method, trust_level,
 			summary, payload_json, target_paths, base_commit, escalate_tier_b,
 			max_attempts, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, idemNull, opts.JobType, PhaseCompile, StatusQueued,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, idemNull, batchNull, opts.JobType, PhaseCompile, StatusQueued,
 		opts.SubmittedBy, opts.Provider, opts.AuthMethod, opts.TrustLevel,
 		summary, opts.PayloadJSON, string(targetsJSON), baseNull, escInt,
 		maxAtt, now, now)

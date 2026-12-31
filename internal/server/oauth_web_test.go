@@ -453,6 +453,7 @@ func TestM4IntegratedOIDCBridgeCIMDOAuth21MCPJWTInstantRevocationAndWebUI(t *tes
 		t.Fatal(err)
 	}
 	_ = separateDB.Close()
+	time.Sleep(1100 * time.Millisecond)
 
 	if _, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             pubURL + "/mcp",

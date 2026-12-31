@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"html/template"
+	"io"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -55,6 +57,14 @@ type ReviewBackend interface {
 	RejectReview(ctx context.Context, jobID, actor, reason string) error
 }
 
+// ConsolidationBackend provides incremental consolidation triggers, batch listing, and quarantine reset to the Web UI.
+type ConsolidationBackend interface {
+	TriggerConsolidation(ctx context.Context, force bool) (string, int, error)
+	ListConsolidationBatches(ctx context.Context, limit int) ([]state.ConsolidationBatch, error)
+	ListQuarantinedTargets(ctx context.Context) ([]state.ConsolidationTargetFailure, error)
+	UnquarantineTarget(ctx context.Context, targetKey string) error
+}
+
 // SessionAuthenticator verifies browser session cookies and reports whether upstream OIDC is enabled.
 type SessionAuthenticator interface {
 	Configured() bool
@@ -71,6 +81,7 @@ type Config struct {
 	BlobStore      *blobs.Store
 	OAuthServer    *oauth.Server
 	Reviews        ReviewBackend
+	Consolidation  ConsolidationBackend
 	Sessions       SessionAuthenticator
 }
 
@@ -132,6 +143,8 @@ func (h *Handler) registerRoutes() {
 
 	h.mux.HandleFunc("GET /admin/jobs", h.requireOwnerGET(h.handleJobsList))
 	h.mux.HandleFunc("GET /admin/jobs/{id}", h.requireOwnerGET(h.handleJobDetail))
+	h.mux.HandleFunc("POST /admin/consolidate", h.requireOwnerPOST(h.handleRunConsolidation))
+	h.mux.HandleFunc("POST /admin/consolidate/unquarantine", h.requireOwnerPOST(h.handleUnquarantineConsolidation))
 	h.mux.HandleFunc("GET /admin/tokens", h.requireOwnerGET(h.handleTokensView("")))
 	h.mux.HandleFunc("POST /admin/tokens", h.requireOwnerPOST(h.handleCreateToken))
 	h.mux.HandleFunc("POST /admin/tokens/{id}/revoke", h.requireOwnerPOST(h.handleRevokeToken))
@@ -412,41 +425,103 @@ func (h *Handler) handleBlobImage(w http.ResponseWriter, r *http.Request, _ *aut
 		http.NotFound(w, r)
 		return
 	}
-	absPath, err := h.cfg.BlobStore.PathFor(r.PathValue("hash"))
+	hash := strings.ToLower(strings.TrimSpace(r.PathValue("hash")))
+	absPath, err := h.cfg.BlobStore.PathFor(hash)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := markdown.ReadRegularFile(absPath, "blob")
+	lfi, err := os.Lstat(absPath)
+	if err != nil || !lfi.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(absPath)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	sniff := http.DetectContentType(data)
+	defer func() { _ = f.Close() }()
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		http.NotFound(w, r)
+		return
+	}
+	var head [512]byte
+	n, rerr := f.Read(head[:])
+	if rerr != nil && rerr != io.EOF {
+		http.Error(w, "failed to inspect blob", http.StatusInternalServerError)
+		return
+	}
+	sniff := http.DetectContentType(head[:n])
 	switch sniff {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
 	default:
 		http.Error(w, "blob is not a renderable raster image", http.StatusUnsupportedMediaType)
 		return
 	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		http.Error(w, "failed to read blob", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
 	w.Header().Set("Content-Type", sniff)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	w.Header().Set("ETag", `"`+hash+`"`)
+	http.ServeContent(w, r, hash, ffi.ModTime(), f)
 }
 
 func (h *Handler) handleJobsList(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
 	ctx := r.Context()
-	var jobs []state.PendingJobSummary
+	var (
+		jobs        []state.PendingJobSummary
+		batches     []state.ConsolidationBatch
+		quarantined []state.ConsolidationTargetFailure
+	)
 	if h.cfg.StateDB != nil {
 		jobs, _ = h.cfg.StateDB.ListRecentJobSummaries(ctx, 50)
 	}
+	if h.cfg.Consolidation != nil {
+		batches, _ = h.cfg.Consolidation.ListConsolidationBatches(ctx, 20)
+		quarantined, _ = h.cfg.Consolidation.ListQuarantinedTargets(ctx)
+	} else if h.cfg.StateDB != nil {
+		batches, _ = h.cfg.StateDB.ListConsolidationBatches(ctx, 20)
+		quarantined, _ = h.cfg.StateDB.ListQuarantinedTargets(ctx)
+	}
 	h.renderHTML(w, http.StatusOK, "jobs", map[string]any{
-		"Nav":  h.buildNav(ctx, sv, ""),
-		"Jobs": jobs,
+		"Nav":            h.buildNav(ctx, sv, ""),
+		"Jobs":           jobs,
+		"Batches":        batches,
+		"Quarantined":    quarantined,
+		"CanConsolidate": h.cfg.Consolidation != nil,
 	})
+}
+
+func (h *Handler) handleUnquarantineConsolidation(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, _ *auth.Principal) {
+	if h.cfg.Consolidation == nil {
+		http.Error(w, "consolidation planner unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	key := strings.TrimSpace(r.PostFormValue("target_key"))
+	if err := h.cfg.Consolidation.UnquarantineTarget(r.Context(), key); err != nil {
+		http.Error(w, "unquarantine failed", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin/jobs", http.StatusSeeOther)
+}
+
+func (h *Handler) handleRunConsolidation(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, _ *auth.Principal) {
+	if h.cfg.Consolidation == nil {
+		http.Error(w, "consolidation planner unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	force := strings.EqualFold(strings.TrimSpace(r.PostFormValue("force")), "true")
+	if _, _, err := h.cfg.Consolidation.TriggerConsolidation(r.Context(), force); err != nil {
+		http.Error(w, "consolidation trigger failed", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin/jobs", http.StatusSeeOther)
 }
 
 func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {

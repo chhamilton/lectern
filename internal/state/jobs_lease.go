@@ -35,6 +35,7 @@ func (db *DB) ClaimNextJob(ctx context.Context, opts ClaimOpts) (*JobRecord, err
 		leaseDur = 90 * time.Second
 	}
 	wantCompile := len(opts.Roles) == 0 || slices.Contains(opts.Roles, "compile") || slices.Contains(opts.Roles, "compiler")
+	wantConsolidate := slices.Contains(opts.Roles, "consolidate") || slices.Contains(opts.Roles, "consolidator")
 	wantReview := slices.Contains(opts.Roles, "review") || slices.Contains(opts.Roles, "reviewer")
 
 	tx, err := db.Writer.BeginTx(ctx, nil)
@@ -49,13 +50,18 @@ func (db *DB) ClaimNextJob(ctx context.Context, opts ClaimOpts) (*JobRecord, err
 
 	// Prefer draining review_queued first (work-conserving; finishes already-compiled jobs).
 	if wantReview {
-		rec, err := tryClaimPhaseTx(ctx, tx, StatusReviewQueued, StatusReviewLeased, PhaseReview, "review_attempts", "review_leased", maxRev, opts.WorkerID, expStr, nowStr)
+		rec, err := tryClaimPhaseTx(ctx, tx, StatusReviewQueued, StatusReviewLeased, PhaseReview, "review_attempts", "review_leased", maxRev, opts.WorkerID, expStr, nowStr, "")
 		if err != nil || rec != nil {
 			return rec, err
 		}
 	}
 	if wantCompile {
-		rec, err := tryClaimPhaseTx(ctx, tx, StatusQueued, StatusLeased, PhaseCompile, "attempts", "leased", maxMut, opts.WorkerID, expStr, nowStr)
+		rec, err := tryClaimPhaseTx(ctx, tx, StatusQueued, StatusLeased, PhaseCompile, "attempts", "leased", maxMut, opts.WorkerID, expStr, nowStr, "")
+		if err != nil || rec != nil {
+			return rec, err
+		}
+	} else if wantConsolidate {
+		rec, err := tryClaimPhaseTx(ctx, tx, StatusQueued, StatusLeased, PhaseCompile, "attempts", "leased", maxMut, opts.WorkerID, expStr, nowStr, "consolidate_%")
 		if err != nil || rec != nil {
 			return rec, err
 		}
@@ -63,7 +69,7 @@ func (db *DB) ClaimNextJob(ctx context.Context, opts ClaimOpts) (*JobRecord, err
 	return nil, nil
 }
 
-func tryClaimPhaseTx(ctx context.Context, tx *sql.Tx, queuedStatus, leasedStatus, phase, attemptCol, eventType string, maxActive int, workerID, expStr, nowStr string) (*JobRecord, error) {
+func tryClaimPhaseTx(ctx context.Context, tx *sql.Tx, queuedStatus, leasedStatus, phase, attemptCol, eventType string, maxActive int, workerID, expStr, nowStr, jobTypeLike string) (*JobRecord, error) {
 	var active int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = ?`, leasedStatus).Scan(&active); err != nil {
 		return nil, err
@@ -72,7 +78,12 @@ func tryClaimPhaseTx(ctx context.Context, tx *sql.Tx, queuedStatus, leasedStatus
 		return nil, nil
 	}
 	var id string
-	qerr := tx.QueryRowContext(ctx, `SELECT id FROM jobs WHERE status = ? ORDER BY created_at ASC LIMIT 1`, queuedStatus).Scan(&id)
+	var qerr error
+	if jobTypeLike != "" {
+		qerr = tx.QueryRowContext(ctx, `SELECT id FROM jobs WHERE status = ? AND job_type LIKE ? ORDER BY created_at ASC LIMIT 1`, queuedStatus, jobTypeLike).Scan(&id)
+	} else {
+		qerr = tx.QueryRowContext(ctx, `SELECT id FROM jobs WHERE status = ? ORDER BY created_at ASC LIMIT 1`, queuedStatus).Scan(&id)
+	}
 	if errors.Is(qerr, sql.ErrNoRows) {
 		return nil, nil
 	}

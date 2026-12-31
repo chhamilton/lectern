@@ -95,6 +95,8 @@ type Coordinator struct {
 
 	idemMu       sync.Mutex
 	idemInFlight map[string]chan struct{}
+
+	beforeRepoScanHook func() // test hook invoked between active-job and raw/ scans in SweepBlobs
 }
 
 // CoordinatorOpts configures a Coordinator instance.

@@ -172,6 +172,79 @@ func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]Dif
 	if err != nil {
 		return nil, fmt.Errorf("git diff --name-status: %w (%s)", err, strings.TrimSpace(stderr))
 	}
+	return parseNameStatusLines(out), nil
+}
+
+// DiffNameStatusExcluding returns added, modified, and deleted paths across commits in
+// fromSHA..toSHA whose trailing trailer block does not match any "Key: Value" entry in excludeTrailers.
+func (r *Repo) DiffNameStatusExcluding(ctx context.Context, fromSHA, toSHA string, excludeTrailers []string) ([]DiffEntry, error) {
+	if len(excludeTrailers) == 0 {
+		return r.DiffNameStatus(ctx, fromSHA, toSHA)
+	}
+	if !hexCommitRe.MatchString(fromSHA) || !hexCommitRe.MatchString(toSHA) {
+		return nil, fmt.Errorf("invalid diff commit SHAs %q..%q", fromSHA, toSHA)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "log", "--no-renames", "--name-status", "--format=%x1e%B%x1f", "--end-of-options", fromSHA+".."+toSHA)
+	if err != nil {
+		return nil, fmt.Errorf("git log --name-status: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	var pairs [][2]string
+	for _, raw := range excludeTrailers {
+		k, v, ok := strings.Cut(strings.TrimSpace(raw), ":")
+		if !ok {
+			continue
+		}
+		pairs = append(pairs, [2]string{strings.TrimSpace(k), strings.TrimSpace(v)})
+	}
+	var entries []DiffEntry
+	for _, rec := range strings.Split(out, "\x1e") {
+		if strings.TrimSpace(rec) == "" {
+			continue
+		}
+		msg, filesPart, ok := strings.Cut(rec, "\x1f")
+		if !ok {
+			continue
+		}
+		excluded := false
+		for _, kv := range pairs {
+			if HasCommitTrailer(msg, kv[0], kv[1]) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		entries = append(entries, parseNameStatusLines(filesPart)...)
+	}
+	return entries, nil
+}
+
+// HasCommitTrailer reports whether commitMsg ends with a blank-line-separated trailer block
+// containing an exact "key: value" line. Single-paragraph messages never match.
+func HasCommitTrailer(commitMsg, key, value string) bool {
+	wantKey := strings.TrimSpace(key)
+	wantVal := strings.TrimSpace(value)
+	if wantKey == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(commitMsg, "\r\n", "\n")
+	norm = strings.TrimRight(norm, "\n")
+	blocks := strings.Split(norm, "\n\n")
+	if len(blocks) < 2 {
+		return false
+	}
+	last := blocks[len(blocks)-1]
+	for _, line := range strings.Split(last, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok && strings.EqualFold(strings.TrimSpace(k), wantKey) && strings.TrimSpace(v) == wantVal {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNameStatusLines(out string) []DiffEntry {
 	var entries []DiffEntry
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
@@ -181,13 +254,12 @@ func (r *Repo) DiffNameStatus(ctx context.Context, fromSHA, toSHA string) ([]Dif
 		if len(parts) != 2 {
 			continue
 		}
-		status := parts[0][:1]
 		entries = append(entries, DiffEntry{
-			Status: status,
+			Status: parts[0][:1],
 			Path:   filepath.ToSlash(strings.TrimSpace(parts[1])),
 		})
 	}
-	return entries, nil
+	return entries
 }
 
 // ReadBlobAtCommit returns raw file bytes at commit:canonicalPath.
@@ -473,14 +545,33 @@ func (r *Repo) SquashOntoInWorktree(ctx context.Context, worktreePath, baseRef, 
 	return nil
 }
 
-// FormatCommitMessage formats a subject line followed by structured Git trailers.
+// SanitizeCommitLine strips ASCII control characters (< 0x20, 0x7f) and collapses whitespace
+// onto a single line so untrusted strings cannot inject forged Git trailers.
+func SanitizeCommitLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// FormatCommitMessage formats a single-line subject followed by sanitized structured Git trailers.
 func FormatCommitMessage(subject string, trailers map[string]string, order []string) string {
 	var b strings.Builder
-	b.WriteString(strings.TrimSpace(subject))
+	b.WriteString(SanitizeCommitLine(subject))
 	b.WriteString("\n\n")
 	for _, k := range order {
-		if v, ok := trailers[k]; ok && strings.TrimSpace(v) != "" {
-			fmt.Fprintf(&b, "%s: %s\n", k, strings.TrimSpace(v))
+		if v, ok := trailers[k]; ok {
+			sk := SanitizeCommitLine(k)
+			sv := SanitizeCommitLine(v)
+			if sk != "" && sv != "" {
+				fmt.Fprintf(&b, "%s: %s\n", sk, sv)
+			}
 		}
 	}
 	return strings.TrimRight(b.String(), "\n") + "\n"

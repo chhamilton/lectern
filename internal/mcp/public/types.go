@@ -175,5 +175,6 @@ type Config struct {
 	IndexDB        *index.DB
 	StateDB        *state.DB
 	Verifier       auth.Verifier
+	GrantLimiter   *auth.GrantRateLimiter
 	Coordinator    WriteCoordinator
 }

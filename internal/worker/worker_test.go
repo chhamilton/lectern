@@ -364,6 +364,23 @@ printf '{"response":"{\\"verdict\\":\\"approve\\",\\"summary\\":\\"agy preset re
 	if _, err := NewTLSClient(badCA); err == nil {
 		t.Fatal("expected NewTLSClient error on invalid PEM content")
 	}
+	// M5-P2-2: Validate worker --roles strictly at startup.
+	if _, err := NewRunner(RunnerConfig{
+		ServerBaseURL: "https://127.0.0.1:8081",
+		WorkerSecret:  "sec",
+		Roles:         []string{"bogus-role"},
+		Executor:      &inProcRetryT1Executor{},
+	}); err == nil {
+		t.Fatal("M5-P2-2: expected NewRunner error on unknown role")
+	}
+	if _, err := NewRunner(RunnerConfig{
+		ServerBaseURL: "https://127.0.0.1:8081",
+		WorkerSecret:  "sec",
+		Roles:         []string{"consolidator"},
+		Executor:      &inProcRetryT1Executor{},
+	}); err != nil {
+		t.Fatalf("M5-P2-2: expected NewRunner to accept consolidator role, got %v", err)
+	}
 
 	// Non-zero CommandExecutor exit formats stderr via cappedBuffer.String(); stdout JSON fallback + TLSCAPath env propagation.
 	_, crashErr := (&CommandExecutor{

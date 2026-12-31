@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chhamilton/lectern/internal/blobs"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/server"
@@ -527,5 +528,115 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 	}
 	if !inst.OAuth.Revocations.IsRevoked(time.Now(), "", "", "remote-cli-1") {
 		t.Fatal("M4-P0-1: expected remote oauth-client remove to update running server RevocationCache synchronously")
+	}
+
+	// M5: `lectern consolidate`, `lectern gc-blobs`, and `lectern backup` CLI tests (local + remote + error paths).
+	writeWiki(t, filepath.Join(dataDir, "repo"), "wiki/concepts/cli-orphan.md", markdown.WikiFrontmatter{
+		Aliases: []string{"cli-orphan"}, Created: "2026-12-31", Status: "active", Summary: "CLI orphan page.", Tags: []string{"cli"}, Title: "CLI Orphan", Type: "concept", Updated: "2026-12-31",
+	}, "# CLI Orphan\n\nUnlinked concept for consolidation CLI test.\n")
+	gitRun := func(repo string, args ...string) {
+		c := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	gitRun(filepath.Join(dataDir, "repo"), "add", "-A")
+	gitRun(filepath.Join(dataDir, "repo"), "-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "add cli orphan")
+
+	// Local consolidate run + --list (text & json).
+	localData := t.TempDir()
+	localRepo := filepath.Join(localData, "repo")
+	if code, _, errOut := execRun(t, "init", "--repo", localRepo); code != 0 {
+		t.Fatalf("init localRepo failed: %s", errOut)
+	}
+	writeWiki(t, localRepo, "wiki/concepts/local-orphan.md", markdown.WikiFrontmatter{
+		Aliases: []string{"local-orphan"}, Created: "2026-12-31", Status: "active", Summary: "Local orphan page.", Tags: []string{"cli"}, Title: "Local Orphan", Type: "concept", Updated: "2026-12-31",
+	}, "# Local Orphan\n\nLocal consolidation test.\n")
+	gitRun(localRepo, "add", "-A")
+	gitRun(localRepo, "-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "seed local orphan")
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData); code != 0 || !strings.Contains(out, "status=enqueued") {
+		t.Fatalf("local consolidate text failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData, "--json"); code != 0 || !strings.Contains(out, `"status": "running"`) {
+		t.Fatalf("local consolidate json while running failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData, "--list"); code != 0 || !strings.Contains(out, "[running]") {
+		t.Fatalf("local consolidate --list text failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData, "--list", "--json"); code != 0 || !strings.Contains(out, `"batches"`) {
+		t.Fatalf("local consolidate --list json failed: %d %s %s", code, out, errOut)
+	}
+
+	// Remote consolidate run + --list via running test server.
+	if code, out, errOut := execRun(t, "consolidate", "--server", srvURL, "--token", adminTok, "--force", "--json"); code != 0 || !strings.Contains(out, `"status"`) {
+		t.Fatalf("remote consolidate failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--server", srvURL, "--token", adminTok, "--list", "--json"); code != 0 || !strings.Contains(out, `"batches"`) || !strings.Contains(out, `"quarantined"`) {
+		t.Fatalf("remote consolidate --list failed: %d %s %s", code, out, errOut)
+	}
+	// M5-P2-1: Local and remote --unquarantine CLI paths.
+	localStDB, err := state.Open(context.Background(), filepath.Join(localData, "db", "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = localStDB.Writer.ExecContext(context.Background(), `
+		INSERT INTO consolidation_target_failures (target_key, failure_count, quarantined_at, last_error, updated_at)
+		VALUES ('cli-q-target', 3, '2026-12-30T00:00:00Z', 'err', '2026-12-30T00:00:00Z')
+	`)
+	_ = localStDB.Close()
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData, "--list"); code != 0 || !strings.Contains(out, "QUARANTINED") || !strings.Contains(out, "cli-q-target") {
+		t.Fatalf("local consolidate --list missing quarantined line: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--data-dir", localData, "--unquarantine", "cli-q-target"); code != 0 || !strings.Contains(out, "unquarantined 1") {
+		t.Fatalf("local consolidate --unquarantine failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "consolidate", "--server", srvURL, "--token", adminTok, "--unquarantine", "all", "--json"); code != 0 || !strings.Contains(out, `"cleared"`) {
+		t.Fatalf("remote consolidate --unquarantine all failed: %d %s %s", code, out, errOut)
+	}
+
+	// Local gc-blobs: invalid negative grace, dry-run, live --grace 0s, text & json.
+	if code, _, _ := execRun(t, "gc-blobs", "--data-dir", localData, "--grace", "-1h"); code == 0 {
+		t.Fatal("expected error for negative --grace")
+	}
+	localStore, err := blobs.NewStore(blobs.Opts{Root: filepath.Join(localData, "blobs")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putRes, err := localStore.PutStream(context.Background(), strings.NewReader("stale-cli-blob"), "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleBlobPath, _ := localStore.PathFor(putRes.BlobSHA256)
+	if code, out, errOut := execRun(t, "gc-blobs", "--data-dir", localData, "--grace", "0s", "--dry-run"); code != 0 || !strings.Contains(out, "dry-run") || !strings.Contains(out, "deleted=1") {
+		t.Fatalf("local gc-blobs dry-run failed: %d %s %s", code, out, errOut)
+	}
+	if _, serr := os.Stat(staleBlobPath); serr != nil {
+		t.Fatalf("expected blob preserved after dry-run: %v", serr)
+	}
+	if code, out, errOut := execRun(t, "gc-blobs", "--data-dir", localData, "--grace", "0s", "--json"); code != 0 || !strings.Contains(out, `"deleted_count": 1`) {
+		t.Fatalf("local gc-blobs live failed: %d %s %s", code, out, errOut)
+	}
+	if _, serr := os.Stat(staleBlobPath); !os.IsNotExist(serr) {
+		t.Fatalf("expected blob deleted after live gc-blobs, err=%v", serr)
+	}
+	if code, out, errOut := execRun(t, "gc-blobs", "--server", srvURL, "--token", adminTok, "--dry-run", "--json"); code != 0 || !strings.Contains(out, `"dry_run": true`) {
+		t.Fatalf("remote gc-blobs dry-run failed: %d %s %s", code, out, errOut)
+	}
+
+	// Backup CLI: missing --out error, live backup text + JSON, restore drill with reindex.
+	if code, _, _ := execRun(t, "backup", "--state-db", stPath); code == 0 {
+		t.Fatal("expected error when --out is omitted from backup")
+	}
+	backupOut := filepath.Join(t.TempDir(), "state-backup.db")
+	if code, out, errOut := execRun(t, "backup", "--state-db", stPath, "--out", backupOut); code != 0 || !strings.Contains(out, "integrity_ok=true") {
+		t.Fatalf("backup text failed: %d %s %s", code, out, errOut)
+	}
+	backupJSONOut := filepath.Join(t.TempDir(), "state-backup2.db")
+	if code, out, errOut := execRun(t, "backup", "--data-dir", dataDir, "--out", backupJSONOut, "--json"); code != 0 || !strings.Contains(out, `"integrity_ok": true`) {
+		t.Fatalf("backup json failed: %d %s %s", code, out, errOut)
+	}
+	restoredIdx := filepath.Join(t.TempDir(), "index.db")
+	if code, out, errOut := execRun(t, "reindex", "--repo", localRepo, "--db", restoredIdx, "--full"); code != 0 || !strings.Contains(out, "rebuilt full index") {
+		t.Fatalf("restore drill reindex failed: %d %s %s", code, out, errOut)
 	}
 }

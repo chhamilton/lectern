@@ -90,6 +90,18 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if len(cfg.Roles) == 0 {
 		cfg.Roles = []string{"compile", "review"}
+	} else {
+		normalized := make([]string, 0, len(cfg.Roles))
+		for _, r := range cfg.Roles {
+			nr := strings.ToLower(strings.TrimSpace(r))
+			switch nr {
+			case "compile", "compiler", "review", "reviewer", "consolidate", "consolidator":
+				normalized = append(normalized, nr)
+			default:
+				return nil, fmt.Errorf("invalid worker role %q (expected compile, review, or consolidator)", r)
+			}
+		}
+		cfg.Roles = normalized
 	}
 	if cfg.PollWait <= 0 {
 		cfg.PollWait = 5 * time.Second

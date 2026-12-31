@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/consolidate"
 	"github.com/chhamilton/lectern/internal/ingest"
 	"github.com/chhamilton/lectern/internal/server"
 	"github.com/chhamilton/lectern/internal/state"
@@ -259,6 +261,18 @@ func cmdServe(args []string, stdout io.Writer) error {
 	ghOwnerIDStr := fs.String("github-owner-id", envOrDefault("LECTERN_GITHUB_OWNER_ID", "0"), "immutable numeric GitHub user.id allowed to trigger PR revisions")
 	ghPollDur := fs.Duration("github-poll-interval", 60*time.Second, "outbound GitHub PR polling interval")
 	maxPRRevs := fs.Int("max-pr-revisions", server.DefaultMaxPRRevisions, "maximum automated PR revisions per Tier C PR")
+	defaultConsInterval, _ := time.ParseDuration(envOrDefault("LECTERN_CONSOLIDATION_INTERVAL", "24h"))
+	consInterval := fs.Duration("consolidation-interval", defaultConsInterval, "interval for automated incremental consolidation planning")
+	defaultMaxBatchRetries, _ := strconv.Atoi(envOrDefault("LECTERN_MAX_BATCH_RETRIES", strconv.Itoa(consolidate.DefaultMaxBatchRetries)))
+	maxBatchRetries := fs.Int("max-batch-retries", defaultMaxBatchRetries, "quarantine threshold for repeatedly failing consolidation targets")
+	defaultBlobGCInterval, _ := time.ParseDuration(envOrDefault("LECTERN_BLOB_GC_INTERVAL", "24h"))
+	blobGCInterval := fs.Duration("blob-gc-interval", defaultBlobGCInterval, "interval for automated reference-counted blob GC sweeps")
+	defaultBlobGCGrace, _ := time.ParseDuration(envOrDefault("LECTERN_BLOB_GC_GRACE", blobs.DefaultBlobGCGracePeriod.String()))
+	blobGCGrace := fs.Duration("blob-gc-grace", defaultBlobGCGrace, "grace period before unreferenced blobs are eligible for GC deletion")
+	defaultGrantRPS, _ := strconv.ParseFloat(envOrDefault("LECTERN_MCP_GRANT_RPS", "10"), 64)
+	mcpGrantRPS := fs.Float64("mcp-grant-rps", defaultGrantRPS, "per-grant sustained request rate limit on /mcp and /api/v1/blobs")
+	defaultGrantBurst, _ := strconv.Atoi(envOrDefault("LECTERN_MCP_GRANT_BURST", "30"))
+	mcpGrantBurst := fs.Int("mcp-grant-burst", defaultGrantBurst, "per-grant burst token bucket capacity on /mcp and /api/v1/blobs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -304,6 +318,14 @@ func cmdServe(args []string, stdout io.Writer) error {
 		GitHubOwnerID:         ghOwnerID,
 		GitHubPollInterval:    *ghPollDur,
 		MaxPRRevisions:        *maxPRRevs,
+		ConsolidationInterval: *consInterval,
+		MaxBatchRetries:       *maxBatchRetries,
+		BlobGCInterval:        *blobGCInterval,
+		BlobGCGracePeriod:     *blobGCGrace,
+		MCPGrantRateLimit: auth.GrantRateLimitConfig{
+			PerGrantRPS:   *mcpGrantRPS,
+			PerGrantBurst: *mcpGrantBurst,
+		},
 	})
 	if err != nil {
 		return err

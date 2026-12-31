@@ -392,6 +392,46 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 	if _, err := AppendMonthlyLog(repo, LogEntry{ChangeID: "z", SubmittedBy: "owner", ReviewTier: "A", Summary: "No NL"}); err != nil {
 		t.Fatal(err)
 	}
+	// M5-P0-2: Strip ASCII control chars (\x00, \x1b, \x7f, \r, \n) from monthly log entries.
+	if _, err := AppendMonthlyLog(repo, LogEntry{ChangeID: "ctrl", SubmittedBy: "owner\x1b", ReviewTier: "A", Summary: "bad\x00line\r\ninjected\x7f"}); err != nil {
+		t.Fatal(err)
+	}
+	logBytes, err := os.ReadFile(logAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(string(logBytes), "\x00\x1b\x7f\r") {
+		t.Fatalf("M5-P0-2: control characters survived in monthly log: %q", string(logBytes))
+	}
+
+	// M5-P1-2: ListOneHopNeighbors returns >40 neighbors without hitting GetNeighbors' 40-node cap.
+	nbRepo := t.TempDir()
+	nbDB, err := Open(ctx, filepath.Join(t.TempDir(), "nb.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nbDB.Close()
+	writeMD(t, nbRepo, "wiki/entities/popular.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-31", Sources: []string{}, Status: "stub",
+		Summary: "Popular entity.", Tags: []string{"g"}, Title: "Popular", Type: "entity", Updated: "2026-12-31",
+	}, "# Popular\n\nTarget of 45 backlinks.\n")
+	for i := 0; i < 45; i++ {
+		slug := "c-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26)))
+		writeMD(t, nbRepo, "wiki/concepts/"+slug+".md", markdown.WikiFrontmatter{
+			Aliases: []string{}, Created: "2026-12-31", Sources: []string{}, Status: "stub",
+			Summary: "Caller.", Tags: []string{"g"}, Title: "Caller " + slug, Type: "concept", Updated: "2026-12-31",
+		}, "# Caller\n\nLinks to [Popular](../entities/popular.md).\n")
+	}
+	if err := nbDB.RebuildFull(ctx, nbRepo, "nb1"); err != nil {
+		t.Fatal(err)
+	}
+	nbMap, err := nbDB.ListOneHopNeighbors(ctx, []string{"wiki/entities/popular.md"})
+	if err != nil || len(nbMap["wiki/entities/popular.md"]) != 45 {
+		t.Fatalf("M5-P1-2: expected 45 uncapped 1-hop neighbors, got %d (%v)", len(nbMap["wiki/entities/popular.md"]), err)
+	}
+	if empty, err := nbDB.ListOneHopNeighbors(ctx, nil); err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty map for nil paths, got %+v (%v)", empty, err)
+	}
 
 	// M1-P1-4: Title match outranks body-only match via weighted BM25, and summary-only match highlights via snippet(-1).
 	rankRepo := t.TempDir()
@@ -482,6 +522,9 @@ func TestIndexEdgeCasesAndErrors(t *testing.T) {
 	}
 	if total, err := bootDB.CountPages(ctx); err != nil || total != 1 {
 		t.Fatalf("CountPages = %d, %v", total, err)
+	}
+	if all, err := bootDB.ListAllPages(ctx); err != nil || len(all) != 1 || all[0].Path != "wiki/concepts/c1.md" || all[0].FileSHA256 == "" || all[0].LineCount <= 0 {
+		t.Fatalf("ListAllPages = %+v, %v", all, err)
 	}
 	if outEdges, err := bootDB.GetOutgoingLinks(ctx, "wiki/concepts/c1.md"); err != nil || len(outEdges) != 1 || outEdges[0].Resolved {
 		t.Fatalf("GetOutgoingLinks = %+v, %v", outEdges, err)

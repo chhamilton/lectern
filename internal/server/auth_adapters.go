@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/consolidate"
 	"github.com/chhamilton/lectern/internal/state"
 	"github.com/chhamilton/lectern/internal/web"
 )
@@ -113,4 +114,39 @@ func toWebReviewItem(r ReviewSummary) web.ReviewItem {
 		PRRevisionCount: r.PRRevisionCount,
 		TargetPaths:     r.TargetPaths,
 	}
+}
+
+type webConsolidationAdapter struct {
+	planner *consolidate.Planner
+	db      *state.DB
+	nowFn   func() time.Time
+}
+
+func (a *webConsolidationAdapter) TriggerConsolidation(ctx context.Context, force bool) (string, int, error) {
+	res, err := a.planner.Run(ctx, force)
+	if err != nil {
+		return "", 0, err
+	}
+	now := time.Now().UTC()
+	if a.nowFn != nil {
+		now = a.nowFn().UTC()
+	}
+	_ = a.db.SetSyncState(ctx, state.SyncKeyLastConsolidationRunAt, state.FormatTimestamp(now))
+	return res.Status, len(res.SpawnedJobIDs), nil
+}
+
+func (a *webConsolidationAdapter) ListConsolidationBatches(ctx context.Context, limit int) ([]state.ConsolidationBatch, error) {
+	if a.planner != nil {
+		_, _, _, _ = a.planner.EvaluateRunningBatches(ctx)
+	}
+	return a.db.ListConsolidationBatches(ctx, limit)
+}
+
+func (a *webConsolidationAdapter) ListQuarantinedTargets(ctx context.Context) ([]state.ConsolidationTargetFailure, error) {
+	return a.db.ListQuarantinedTargets(ctx)
+}
+
+func (a *webConsolidationAdapter) UnquarantineTarget(ctx context.Context, targetKey string) error {
+	_, err := a.db.ClearConsolidationQuarantine(ctx, targetKey)
+	return err
 }

@@ -150,6 +150,9 @@ func (c *Coordinator) handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Capture untrusted raw-source session taint BEFORE revoking the ephemeral token.
+	sessionTainted := c.Sessions.IsJobTainted(jobID)
+
 	// Revoke current ephemeral token immediately upon /complete.
 	c.Sessions.RevokeForJob(jobID)
 
@@ -158,7 +161,7 @@ func (c *Coordinator) handleComplete(w http.ResponseWriter, r *http.Request) {
 		c.completeReviewPhase(w, r, job, wtPath, req)
 		return
 	}
-	c.completeCompilePhase(w, r, job, wtPath, req)
+	c.completeCompilePhase(w, r, job, wtPath, req, sessionTainted)
 }
 
 func (c *Coordinator) handleFail(w http.ResponseWriter, r *http.Request) {
