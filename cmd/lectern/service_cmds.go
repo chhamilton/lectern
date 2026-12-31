@@ -254,7 +254,9 @@ func cmdServe(args []string, stdout io.Writer) error {
 	selfTLS := fs.Bool("tls-self-signed", false, "auto-generate self-signed ECDSA TLS keypair for :8081 if absent")
 	sanHosts := fs.String("tls-san-hosts", envOrDefault("LECTERN_TLS_SAN_HOSTS", ""), "comma-separated extra SAN DNS/IPs when generating self-signed TLS")
 	defaultHasRemote, _ := envBool("LECTERN_HAS_REMOTE", false)
-	hasRemote := fs.Bool("has-remote", defaultHasRemote, "fetch and push origin/main during 4-step Git transactions")
+	hasRemote := fs.Bool("has-remote", defaultHasRemote, "fetch and push origin/<branch> during 4-step Git transactions")
+	gitBranch := fs.String("git-branch", envOrDefault("LECTERN_GIT_BRANCH", "main"), "target Git branch for wiki commits and remote sync")
+	gitToken := fs.String("git-token", envOrDefault("LECTERN_GIT_TOKEN", ""), "optional HTTPS Git token for remote sync (falls back to LECTERN_GITHUB_TOKEN)")
 	ghRepo := fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> for Tier C PR sync")
 	ghToken := fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token for Tier C PR sync")
 	ghAPIURL := fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL override")
@@ -312,6 +314,8 @@ func cmdServe(args []string, stdout io.Writer) error {
 		AutoGenerateSelfTLS:   *selfTLS,
 		TLSSANHosts:           splitCSV(*sanHosts),
 		HasRemote:             *hasRemote,
+		GitBranch:             *gitBranch,
+		GitToken:              *gitToken,
 		GitHubRepo:            *ghRepo,
 		GitHubToken:           *ghToken,
 		GitHubAPIURL:          *ghAPIURL,

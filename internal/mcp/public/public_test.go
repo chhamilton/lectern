@@ -407,3 +407,94 @@ func TestPublicMCPPerGrantRateLimiting(t *testing.T) {
 		t.Fatalf("expected pat2 isolated from pat1 rate limit on same IP, got %d", code)
 	}
 }
+
+func TestV9Audit_P13_IndexFallbackWhenWikiIndexMissing(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	if _, err := index.BootstrapRepo(ctx, repo, false); err != nil {
+		t.Fatal(err)
+	}
+	fm := markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Fallback entity.", Tags: []string{"fb"}, Title: "Fallback Entity", Type: "entity", Updated: "2026-01-01",
+	}
+	hdr, err := markdown.CanonicalizeWikiFrontmatter(&fm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "wiki", "entities", "fallback-entity.md"), append(hdr, []byte("# Fallback Entity\n\nBody.\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "wiki", "index.md")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	r := gitops.NewRepo(repo)
+	if _, err := r.CommitAll(ctx, repo, "seed without index.md"); err != nil {
+		t.Fatal(err)
+	}
+	idxDB, err := index.Open(ctx, filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idxDB.Close()
+	if _, _, _, err := idxDB.Reconcile(ctx, r, repo, true); err != nil {
+		t.Fatal(err)
+	}
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+	pat, _, err := stDB.CreatePAT(ctx, state.CreatePATOpts{
+		Label: "reader", Scopes: []string{auth.ScopeRead}, TrustLevel: auth.TrustOwnerTrusted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(NewHandler(Config{
+		RepoRoot:      repo,
+		PublicBaseURL: "http://127.0.0.1",
+		IndexDB:       idxDB,
+		StateDB:       stDB,
+		Verifier:      stDB,
+	}))
+	defer srv.Close()
+
+	cl := mcp.NewClient(&mcp.Implementation{Name: "v9-test", Version: "1.0"}, nil)
+	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             srv.URL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second, Transport: auth.NewBearerTransport(nil, pat)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	toolRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_index"})
+	if err != nil || toolRes.IsError {
+		t.Fatalf("ADOPT-P1-3: expected wiki_get_index fallback when wiki/index.md missing, err=%v res=%+v", err, toolRes)
+	}
+	b, _ := json.Marshal(toolRes.StructuredContent)
+	if !strings.Contains(string(b), "# Wiki Index") {
+		t.Fatalf("ADOPT-P1-3: unexpected wiki_get_index content: %s", b)
+	}
+	resOut, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "wiki://index"})
+	if err != nil || len(resOut.Contents) == 0 || !strings.Contains(resOut.Contents[0].Text, "# Wiki Index") {
+		t.Fatalf("ADOPT-P1-3: expected wiki://index fallback when wiki/index.md missing, err=%v out=%+v", err, resOut)
+	}
+
+	// Symlinked wiki/index.md must still fail closed!
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	_ = os.WriteFile(outside, []byte("SECRET"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(repo, "wiki", "index.md")); err == nil {
+		if symRes, serr := sess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_index"}); serr == nil && (symRes == nil || !symRes.IsError) {
+			t.Fatalf("ADOPT-P0-1: expected wiki_get_index to reject symlinked wiki/index.md")
+		}
+		if _, serr := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "wiki://index"}); serr == nil {
+			t.Fatalf("ADOPT-P0-1: expected wiki://index to reject symlinked wiki/index.md")
+		}
+	}
+}

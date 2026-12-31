@@ -1,10 +1,12 @@
-.PHONY: build lint test docker-build test-e2e check-leaks clean
+.PHONY: build lint test docker-build docker-push test-e2e check-leaks clean
 
-BINARY ?= bin/lectern
-IMAGE  ?= lectern:e2e-test
+BINARY      ?= bin/lectern
+IMAGE       ?= lectern:e2e-test
+VERSION     ?= $(shell tr -d '[:space:]' < VERSION)
+DOCKER_REPO ?= chhamilton/lectern
 
 build:
-	CGO_ENABLED=0 go build -o $(BINARY) ./cmd/lectern
+	CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/lectern
 
 lint:
 	go vet ./...
@@ -22,7 +24,12 @@ test:
 		awk -v t="$$total" 'BEGIN { if (t + 0 < 85.0) { printf "ERROR: Full-module coverage %.1f%% < 85.0%%\n", t; exit 1 } }'
 
 docker-build:
-	docker build -t $(IMAGE) .
+	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+
+docker-push:
+	docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) -t $(DOCKER_REPO):$(VERSION) -t $(DOCKER_REPO):latest .
+	docker push $(DOCKER_REPO):$(VERSION)
+	docker push $(DOCKER_REPO):latest
 
 test-e2e:
 	go test -v -tags=e2e -timeout=5m ./tests/e2e/...

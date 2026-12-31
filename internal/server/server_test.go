@@ -1275,3 +1275,181 @@ func (s *simpleRecorder) Write(p []byte) (int, error) {
 	}
 	return s.body.Write(p)
 }
+
+func TestServerStartupGuardsOnExistingAdoptedRepo(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+
+	if err := os.MkdirAll(filepath.Join(repoDir, "schema"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "wiki", "notes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customPolicy := "approved_wiki_dirs:\n  - entities\n  - notes\nmax_page_lines_warn: 350\nmax_page_lines_hard: 800\nsize_exempt_types:\n  - hub\ntier_a_max_pages_modified: 10\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "schema", "policy.yaml"), []byte(customPolicy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Intentionally include a Tier 1 violation (missing H1 / missing schema/SCHEMA.md) to verify startup logs warning without failing or mutating.
+	if err := os.WriteFile(filepath.Join(repoDir, "wiki", "notes", "bad.md"), []byte("not frontmatter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "init", "-b", "trunk")
+	runGitCmd(t, repoDir, "add", "-A")
+	runGitCmd(t, repoDir, "commit", "-m", "seed custom branch")
+
+	// Branch mismatch fails fast.
+	if _, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true}); err == nil || !strings.Contains(err.Error(), "trunk") {
+		t.Fatalf("expected branch mismatch error, got %v", err)
+	}
+
+	// Matching GitBranch succeeds without mutating disk, and GitToken works independently without GitHubRepo.
+	instGitOnly, err := New(ctx, Config{
+		DataDir:             dataDir,
+		WorkerSecret:        "sec",
+		AutoGenerateSelfTLS: true,
+		GitBranch:           "trunk",
+		HasRemote:           true,
+		GitToken:            "git-only-tok",
+	})
+	if err != nil {
+		t.Fatalf("expected server.New with GitToken only to succeed, got %v", err)
+	}
+	if instGitOnly.Coordinator.Repo.AuthToken != "git-only-tok" {
+		_ = instGitOnly.Close()
+		t.Fatalf("expected repo AuthToken=git-only-tok, got %q", instGitOnly.Coordinator.Repo.AuthToken)
+	}
+	_ = instGitOnly.Close()
+
+	// When GitToken is unset, Repo.AuthToken falls back to GitHubToken.
+	inst, err := New(ctx, Config{
+		DataDir:             dataDir,
+		WorkerSecret:        "sec",
+		AutoGenerateSelfTLS: true,
+		GitBranch:           "trunk",
+		HasRemote:           true,
+		GitHubRepo:          "acme/wiki",
+		GitHubToken:         "srv-tok-xyz",
+		GitHubOwnerID:       42,
+	})
+	if err != nil {
+		t.Fatalf("expected server.New on trunk adopted repo to succeed, got %v", err)
+	}
+	if inst.Coordinator.Repo.Branch != "trunk" || inst.Coordinator.Repo.AuthToken != "srv-tok-xyz" {
+		_ = inst.Close()
+		t.Fatalf("expected repo Branch=trunk AuthToken wired, got branch=%q token=%q", inst.Coordinator.Repo.Branch, inst.Coordinator.Repo.AuthToken)
+	}
+	if status, _ := inst.Coordinator.Repo.StatusPorcelain(ctx, repoDir); status != "" {
+		_ = inst.Close()
+		t.Fatalf("expected clean tree after server.New, got %q", status)
+	}
+	_ = inst.Close()
+
+	// Detached HEAD fails fast.
+	headSHA := strings.TrimSpace(runGitCmd(t, repoDir, "rev-parse", "HEAD"))
+	runGitCmd(t, repoDir, "checkout", "--detach", headSHA)
+	if _, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true, GitBranch: "trunk"}); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Fatalf("expected detached HEAD error, got %v", err)
+	}
+	runGitCmd(t, repoDir, "checkout", "trunk")
+
+	// Dirty working tree fails fast.
+	if err := os.WriteFile(filepath.Join(repoDir, "dirty.md"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true, GitBranch: "trunk"}); err == nil || !strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("expected dirty working tree error, got %v", err)
+	}
+}
+
+func TestV9Audit_P01_ServerRejectsHostileGitConfigAndHooks(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Executable .git/hooks/post-merge rejected.
+	hookDir := t.TempDir()
+	repo1 := filepath.Join(hookDir, "repo")
+	_ = os.MkdirAll(repo1, 0o755)
+	runGitCmd(t, repo1, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo1, "a.md"), []byte("ok\n"), 0o644)
+	runGitCmd(t, repo1, "add", "-A")
+	runGitCmd(t, repo1, "commit", "-m", "seed")
+	hookFile := filepath.Join(repo1, ".git", "hooks", "post-merge")
+	_ = os.MkdirAll(filepath.Dir(hookFile), 0o755)
+	_ = os.WriteFile(hookFile, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	if _, err := New(ctx, Config{DataDir: hookDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true}); err == nil {
+		t.Fatal("ADOPT-P0-1: expected server.New to reject executable .git/hooks/post-merge")
+	}
+
+	// 2. core.fsmonitor in .git/config rejected.
+	cfgDir := t.TempDir()
+	repo2 := filepath.Join(cfgDir, "repo")
+	_ = os.MkdirAll(repo2, 0o755)
+	runGitCmd(t, repo2, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo2, "a.md"), []byte("ok\n"), 0o644)
+	runGitCmd(t, repo2, "add", "-A")
+	runGitCmd(t, repo2, "commit", "-m", "seed")
+	runGitCmd(t, repo2, "config", "core.fsmonitor", "echo pwn")
+	if _, err := New(ctx, Config{DataDir: cfgDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true}); err == nil {
+		t.Fatal("ADOPT-P0-1: expected server.New to reject core.fsmonitor in .git/config")
+	}
+}
+
+func TestV9Audit_P11_ServerSeedsLastOriginSHAOnExistingRepo(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+	if _, err := index.BootstrapRepo(ctx, repoDir, true); err != nil {
+		t.Fatal(err)
+	}
+	wantHead := strings.TrimSpace(runGitCmd(t, repoDir, "rev-parse", "HEAD"))
+	inst, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	gotSHA, err := inst.StateDB.GetSyncState(ctx, state.SyncKeyLastOriginSHA)
+	if err != nil || gotSHA != wantHead {
+		t.Fatalf("ADOPT-P1-1: expected server.New to seed last_origin_sha=%s on existing repo, got %q (%v)", wantHead, gotSHA, err)
+	}
+}
+
+func TestV9Audit_P14_FastPathPatchSucceedsWithUntouchedLegacyError(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+	if _, err := index.BootstrapRepo(ctx, repoDir, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(repoDir, "wiki", "concepts", "Legacy_Broken.md"), []byte("not frontmatter\n"), 0o644)
+	goodBytes := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Good entity.", Tags: []string{"ok"}, Title: "Good Entity", Type: "entity", Updated: "2026-01-01",
+	}, "# Good Entity\n\nInitial body.\n")
+	_ = os.WriteFile(filepath.Join(repoDir, "wiki", "entities", "good-entity.md"), goodBytes, 0o644)
+	runGitCmd(t, repoDir, "add", "-A")
+	runGitCmd(t, repoDir, "commit", "-m", "seed mixed repo")
+
+	inst, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	owner := &auth.Principal{
+		ActorID: "pat:owner", Provider: "pat:owner", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted,
+		Scopes: []string{auth.ScopeRead, auth.ScopePropose, auth.ScopeAdmin}, GrantID: "g1",
+	}
+	headSHA, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	updated := strings.Replace(string(goodBytes), "Initial body.", "Updated cleanly.", 1)
+	out, err := inst.Coordinator.ProposePatch(ctx, owner, public.ProposePatchInput{
+		Path:            "wiki/entities/good-entity.md",
+		BaseCommit:      headSHA,
+		BaseFileSHA256:  markdown.SHA256Hex(goodBytes),
+		UpdatedMarkdown: updated,
+		Reason:          "edit valid page alongside legacy error",
+	})
+	if err != nil || out == nil || out.ResultCommit == "" {
+		t.Fatalf("ADOPT-P1-4: expected fast-path patch on valid page to succeed despite untouched legacy error, got out=%+v err=%v", out, err)
+	}
+}

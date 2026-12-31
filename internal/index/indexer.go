@@ -61,21 +61,41 @@ type NeighborNode struct {
 // ErrNotFound is returned when a requested page or alias does not exist in index.db.
 var ErrNotFound = errors.New("page not found")
 
+// RebuildStats summarizes a full index.db rebuild.
+type RebuildStats struct {
+	IndexedPages int `json:"indexed_pages"`
+	RawFiles     int `json:"raw_files"`
+	SkippedPages int `json:"skipped_pages"`
+}
+
 // RebuildFull drops all indexed content and rebuilds index.db from repoRoot.
 func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error {
+	_, err := db.RebuildFullWithStats(ctx, repoRoot, commitSHA)
+	return err
+}
+
+// RebuildFullWithStats drops all indexed content, rebuilds index.db from repoRoot,
+// and reports indexed, raw, and skipped (unparseable) page counts.
+func (db *DB) RebuildFullWithStats(ctx context.Context, repoRoot, commitSHA string) (RebuildStats, error) {
+	var stats RebuildStats
 	wikiFiles, existingTargets, err := scanAllRepoMarkdown(repoRoot)
 	if err != nil {
-		return err
+		return stats, err
+	}
+	for p := range existingTargets {
+		if strings.HasPrefix(p, "raw/") {
+			stats.RawFiles++
+		}
 	}
 
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return stats, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pages`); err != nil {
-		return fmt.Errorf("clear pages: %w", err)
+		return stats, fmt.Errorf("clear pages: %w", err)
 	}
 
 	for rel, abs := range wikiFiles {
@@ -84,28 +104,33 @@ func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error
 		}
 		data, rerr := os.ReadFile(abs)
 		if rerr != nil {
-			return rerr
+			return stats, rerr
 		}
 		pg, perr := markdown.ParseWikiPage(rel, data)
 		if perr != nil {
 			// Fault-tolerant post-commit indexing: skip malformed files on main so server startup never crash-loops.
+			stats.SkippedPages++
 			continue
 		}
 		if err := upsertPageTx(ctx, tx, pg, func(target string) (bool, error) {
 			_, ok := existingTargets[target]
 			return ok, nil
 		}); err != nil {
-			return err
+			return stats, err
 		}
+		stats.IndexedPages++
 	}
 
 	if err := setMetaTx(ctx, tx, "indexed_commit_sha", commitSHA); err != nil {
-		return err
+		return stats, err
 	}
 	if err := setMetaTx(ctx, tx, "indexed_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
-		return err
+		return stats, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return stats, err
+	}
+	return stats, nil
 }
 
 // ApplyIncremental updates index.db in O(|changes|) using ON CONFLICT(path) DO UPDATE

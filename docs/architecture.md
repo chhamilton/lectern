@@ -811,7 +811,8 @@ lectern/
 │   │   ├── public/                # /mcp Streamable HTTP + Resources + 9 tools + SSE keepalives
 │   │   └── worker/                # /worker/mcp Streamable HTTP + role-gated tools + worktree overlay
 │   ├── web/                       # Server-rendered Go html/template + strict-CSP static JS/CSS
-│   ├── gitops/                    # git CLI wrapper (worktrees, 3-way merge, rebase abort, trailers)
+│   ├── adopt/                     # Existing Lectern repo adoption, safety auditing, blob verify & state seeding
+│   ├── gitops/                    # git CLI wrapper (worktrees, 3-way merge, origin-scoped HTTPS auth, trailers)
 │   ├── markdown/                  # goldmark AST, frontmatter canonicalizer, T1 rules, inline span scanner
 │   ├── index/                     # index.db external-content FTS5, incremental diff, deterministic index/log gen
 │   ├── state/                     # state.db pools, jobs, PATs, OAuth state, sync cursors
@@ -827,7 +828,9 @@ lectern/
 
 | Subcommand | Purpose |
 | :--- | :--- |
-| `lectern serve` | Starts `:8080` (public MCP, `/api/v1/blobs`, Web UI, OAuth/OIDC), `:8081` (TLS worker API + MCP), scheduler (consolidation planner, PR poller, blob GC). |
+| `lectern init [--repo <dir>] [--branch <name>]` | Initializes a new canonical Lectern Git repository (`schema/`, `raw/`, `wiki/`). |
+| `lectern adopt --data-dir <dir> (--from <url\|path> \| --in-place) [--branch <name>] [--git-token <tok>] [--blobs-from <dir>] [--consolidation-baseline head\|full] [--scaffold-missing [--push]] [--allow-t1-errors] [--timeout <dur>] [--json]` | Adopts an existing Lectern Git repository with full history, audits `.git/config`, `.git/hooks`, and tracked index modes (`120000`/`160000`) before rename, imports & SHA-256-verifies archival blobs, runs full Tier 1 preflight, rebuilds `index.db`, and non-destructively seeds/advances `state.db` sync cursors (`LECTERN_GIT_TOKEN` / `LECTERN_GITHUB_TOKEN`, `LECTERN_GIT_BRANCH`). |
+| `lectern serve` | Starts `:8080` (public MCP, `/api/v1/blobs`, Web UI, OAuth/OIDC), `:8081` (TLS worker API + MCP), scheduler (consolidation planner, PR poller, blob GC). Supports `--git-branch` / `LECTERN_GIT_BRANCH` and `--git-token` / `LECTERN_GIT_TOKEN` (origin-scoped child-env `GIT_CONFIG_*` HTTPS auth; never written to `.git/config`). |
 | `lectern worker` | Runs on isolated worker host: polls `:8081` and spawns the sandboxed agent harness for leased semantic, conflict, review, and consolidation jobs (never runs Git or fast-path merges). |
 | `lectern ingest <path> [--title ...] [--uri ...] [--self-authored]` | Local CLI ingestion helper: extracts text locally, streams optional archival binary via `POST /api/v1/blobs`, and submits `wiki_submit_source` via PAT. |
 | `lectern reindex [--full]` | Rebuilds or catches up `index.db` from `repo/`. |
@@ -837,7 +840,7 @@ lectern/
 | `lectern backup --out <path>` | Writes a `0600` online `VACUUM INTO` snapshot of `state.db` verified with `PRAGMA integrity_check`. |
 | `lectern token create\|list\|revoke` | Manages scoped PATs with explicit `trust_level`. |
 | `lectern oauth-client add\|list\|remove` | Manages pre-registered OAuth 2.1 clients. |
-| `lectern review list\|diff\|approve\|reject` | CLI mirror of Web UI Tier C review actions. |
+| `lectern review list\|diff\|approve\|reject` | CLI mirror of Web UI Tier C review actions (auto-detects checked-out branch in local mode or honors `--git-branch` / `LECTERN_GIT_BRANCH` and `--git-token` / `LECTERN_GIT_TOKEN`). |
 
 ### Web UI Security & Scope
 

@@ -119,3 +119,17 @@ func TestParsePolicyErrors(t *testing.T) {
 		t.Fatalf("expected error validating nil policy")
 	}
 }
+
+func TestV9Audit_LoadRepoPolicyRejectsSchemaDirSymlink(t *testing.T) {
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "policy.yaml"), DefaultPolicyYAML(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(repo, "schema")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := LoadRepoPolicy(repo); err == nil {
+		t.Fatal("ADOPT-P0-1: expected LoadRepoPolicy to reject symlinked schema/ directory")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -50,6 +51,9 @@ type reviewTargetFlags struct {
 	token           *string
 	hasRemote       *bool
 	hasRemoteEnvSet bool
+	gitBranch       *string
+	gitBranchEnvSet bool
+	gitToken        *string
 	ghRepo          *string
 	ghToken         *string
 	ghAPIURL        *string
@@ -58,6 +62,7 @@ type reviewTargetFlags struct {
 
 func bindReviewTargetFlags(fs *flag.FlagSet) reviewTargetFlags {
 	defaultHasRemote, envSet := envBool("LECTERN_HAS_REMOTE", false)
+	envBranch := strings.TrimSpace(os.Getenv("LECTERN_GIT_BRANCH"))
 	return reviewTargetFlags{
 		fs:              fs,
 		dataDir:         fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory (used in local mode when --server is unset)"),
@@ -65,6 +70,9 @@ func bindReviewTargetFlags(fs *flag.FlagSet) reviewTargetFlags {
 		token:           fs.String("token", envOrDefault("LECTERN_TOKEN", ""), "wiki:admin bearer token when --server is set"),
 		hasRemote:       fs.Bool("has-remote", defaultHasRemote, "fetch/push origin when operating directly on --data-dir (auto-detected if unset)"),
 		hasRemoteEnvSet: envSet,
+		gitBranch:       fs.String("git-branch", envBranch, "target Git branch in local mode (auto-detected from HEAD if unset)"),
+		gitBranchEnvSet: envBranch != "",
+		gitToken:        fs.String("git-token", envOrDefault("LECTERN_GIT_TOKEN", ""), "optional HTTPS Git token in local mode (falls back to --github-token)"),
 		ghRepo:          fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> in local mode"),
 		ghToken:         fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token in local mode"),
 		ghAPIURL:        fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL in local mode"),
@@ -264,12 +272,51 @@ func openLocalReviewCoordinator(ctx context.Context, tf reviewTargetFlags) (*ser
 		return nil, nil, err
 	}
 
+	repo := gitops.NewRepo(repoRoot)
+	gitBranchExplicit := tf.gitBranchEnvSet
+	if tf.fs != nil {
+		tf.fs.Visit(func(f *flag.Flag) {
+			if f.Name == "git-branch" {
+				gitBranchExplicit = true
+			}
+		})
+	}
+	if _, serr := os.Lstat(filepath.Join(repoRoot, ".git")); serr == nil {
+		if err := gitops.AuditGitDirSafety(repoRoot); err != nil {
+			_ = stateDB.Close()
+			_ = indexDB.Close()
+			return nil, nil, err
+		}
+		curBranch, berr := repo.CurrentBranch(ctx)
+		if !gitBranchExplicit && berr == nil && curBranch != "" {
+			repo.Branch = curBranch
+		} else if gitBranchExplicit {
+			wantBranch := strings.TrimSpace(*tf.gitBranch)
+			if wantBranch != "" {
+				repo.Branch = wantBranch
+			}
+			if berr == nil && curBranch != "" && curBranch != repo.Branch {
+				_ = stateDB.Close()
+				_ = indexDB.Close()
+				return nil, nil, fmt.Errorf("repository is on branch %q, expected %q (pass --git-branch %s)", curBranch, repo.Branch, curBranch)
+			}
+		}
+	} else if wantBranch := strings.TrimSpace(*tf.gitBranch); wantBranch != "" {
+		repo.Branch = wantBranch
+	}
+	if gitTok := strings.TrimSpace(*tf.gitToken); gitTok != "" {
+		repo.AuthToken = gitTok
+	} else {
+		repo.AuthToken = strings.TrimSpace(*tf.ghToken)
+	}
+
 	var ghClient *github.Client
 	if strings.TrimSpace(*tf.ghRepo) != "" || strings.TrimSpace(*tf.ghToken) != "" {
 		ghClient, err = github.NewClient(github.Config{
-			BaseURL: *tf.ghAPIURL,
-			Repo:    *tf.ghRepo,
-			Token:   *tf.ghToken,
+			BaseURL:    *tf.ghAPIURL,
+			Repo:       *tf.ghRepo,
+			Token:      *tf.ghToken,
+			BaseBranch: repo.Branch,
 		})
 		if err != nil {
 			_ = stateDB.Close()
@@ -277,8 +324,6 @@ func openLocalReviewCoordinator(ctx context.Context, tf reviewTargetFlags) (*ser
 			return nil, nil, err
 		}
 	}
-
-	repo := gitops.NewRepo(repoRoot)
 	hasRemoteExplicit := tf.hasRemoteEnvSet
 	if tf.fs != nil {
 		tf.fs.Visit(func(f *flag.Flag) {

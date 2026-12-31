@@ -143,7 +143,7 @@ func TestM3CritiqueRegressions_StaleFailSquashApproveBadRejectTargetPathsReconci
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lastSyncSHA, _ := inst.StateDB.GetSyncState(ctx, syncKeyLastOriginSHA); lastSyncSHA != patchOut.ResultCommit {
+	if lastSyncSHA, _ := inst.StateDB.GetSyncState(ctx, state.SyncKeyLastOriginSHA); lastSyncSHA != patchOut.ResultCommit {
 		t.Fatalf("M3-P1-5: expected last_origin_sha updated to %s after Tier A commit, got %q", patchOut.ResultCommit, lastSyncSHA)
 	}
 
@@ -383,4 +383,132 @@ func TestM3CritiqueRegressions_StaleFailSquashApproveBadRejectTargetPathsReconci
 	}
 	_, _ = callCtrl("/internal/jobs/"+jT1Bad.ID+"/fail", `{"worker_id":"w-rebase-pr","error":"abort test","retryable":false}`)
 	_ = fmt.Sprint()
+}
+
+func TestV9Audit_P02_NonMainBranchReviewDiffSquashApproveAndPRBase(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var capturedBase string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			var req struct {
+				Base string `json:"base"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			capturedBase = req.Base
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"number":9,"state":"open","html_url":"https://github.com/acme/wiki/pull/9"}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer ghSrv.Close()
+
+	bareRemote := filepath.Join(t.TempDir(), "trunk-origin.git")
+	runGitCmd(t, filepath.Dir(bareRemote), "init", "--bare", "-b", "trunk", bareRemote)
+
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+	if _, err := index.BootstrapRepoWithBranch(ctx, repoDir, "trunk", true); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "remote", "add", "origin", bareRemote)
+	runGitCmd(t, repoDir, "push", "-u", "origin", "trunk")
+
+	inst, err := New(ctx, Config{
+		DataDir:             dataDir,
+		WorkerSecret:        "sec",
+		AutoGenerateSelfTLS: true,
+		HasRemote:           true,
+		GitBranch:           "trunk",
+		GitHubRepo:          "acme/wiki",
+		GitHubToken:         "tok",
+		GitHubAPIURL:        ghSrv.URL,
+		GitHubOwnerID:       777,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	owner := &auth.Principal{
+		ActorID: "pat:owner", Provider: "pat:owner", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted,
+		Scopes: []string{auth.ScopeRead, auth.ScopePropose, auth.ScopeIngest, auth.ScopeAdmin}, GrantID: "g1",
+	}
+	enq, err := inst.Coordinator.ProposeKnowledge(ctx, owner, public.ProposeKnowledgeInput{
+		Summary: "Trunk Review Squash", ClaimsMarkdown: "External claim.", SelfAuthored: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHead, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	ctrlMux := inst.Coordinator.NewWorkerControlHandler()
+	callCtrl := func(path, rawBody string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, path, strings.NewReader(rawBody))
+		buf := &bytes.Buffer{}
+		rw := &simpleRecorder{hdr: make(http.Header), body: buf}
+		ctrlMux.ServeHTTP(rw, req)
+		return rw.code, buf.String()
+	}
+
+	// Commit 1 on review branch via Tier C escalation (no main branch exists!).
+	if code, body := callCtrl("/internal/jobs/claim", `{"worker_id":"w1","roles":["compile"]}`); code != http.StatusOK {
+		t.Fatalf("claim compile = %d %s", code, body)
+	}
+	wt := filepath.Join(inst.Config.WorktreesRoot, enq.ChangeID)
+	p1 := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-31", Sources: []string{},
+		Status: "stub", Summary: "Draft 1.", Tags: []string{"t"}, Title: "Trunk Page", Type: "concept", Updated: "2026-12-31",
+	}, "# Trunk Page\n\nDraft 1.\n")
+	_ = markdown.WriteFileAtomic(filepath.Join(wt, "wiki/concepts/trunk-page.md"), p1)
+	if code, body := callCtrl("/internal/jobs/"+enq.ChangeID+"/complete", `{"worker_id":"w1"}`); code != http.StatusOK {
+		t.Fatalf("complete compile = %d %s", code, body)
+	}
+	if code, body := callCtrl("/internal/jobs/claim", `{"worker_id":"r1","roles":["review"]}`); code != http.StatusOK {
+		t.Fatalf("claim review = %d %s", code, body)
+	}
+	if code, body := callCtrl("/internal/jobs/"+enq.ChangeID+"/complete", `{"worker_id":"r1","verdict":"escalate_human","summary":"needs human","findings":[]}`); code != http.StatusOK {
+		t.Fatalf("complete review = %d %s", code, body)
+	}
+
+	// Check GitHub PR base branch was "trunk".
+	mu.Lock()
+	gotBase := capturedBase
+	mu.Unlock()
+	if gotBase != "trunk" {
+		t.Fatalf("ADOPT-P0-2: expected GitHub PR base=\"trunk\", got %q", gotBase)
+	}
+
+	// Add a 2nd commit on review/<id> to test squash onto trunk.
+	revBranch := "review/" + enq.ChangeID
+	tmpWT := filepath.Join(t.TempDir(), "rev2")
+	runGitCmd(t, repoDir, "worktree", "add", tmpWT, revBranch)
+	p2 := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-31", Sources: []string{},
+		Status: "stub", Summary: "Draft 2.", Tags: []string{"t"}, Title: "Trunk Page", Type: "concept", Updated: "2026-12-31",
+	}, "# Trunk Page\n\nDraft 2 final.\n")
+	_ = os.WriteFile(filepath.Join(tmpWT, "wiki/concepts/trunk-page.md"), p2, 0o644)
+	runGitCmd(t, tmpWT, "add", "-A")
+	runGitCmd(t, tmpWT, "commit", "-m", "second revision")
+	runGitCmd(t, tmpWT, "push", "--force", "origin", revBranch)
+	runGitCmd(t, repoDir, "worktree", "remove", "--force", tmpWT)
+
+	// GetReviewDiff must succeed without refs/heads/main!
+	diff, err := inst.Coordinator.GetReviewDiff(ctx, enq.ChangeID)
+	if err != nil || !strings.Contains(diff.UnifiedDiff, "Draft 2 final.") {
+		t.Fatalf("ADOPT-P0-2: GetReviewDiff on trunk failed: diff=%+v err=%v", diff, err)
+	}
+
+	// ApproveReviewJob must squash both commits into strictly 1 commit on trunk.
+	res, err := inst.Coordinator.ApproveReviewJob(ctx, enq.ChangeID, "cli:owner")
+	if err != nil {
+		t.Fatalf("ADOPT-P0-2: ApproveReviewJob on trunk failed: %v", err)
+	}
+	cntStr := strings.TrimSpace(runGitCmd(t, repoDir, "rev-list", "--count", baseHead+".."+res.ResultCommit))
+	if cntStr != "1" {
+		t.Fatalf("ADOPT-P0-2: expected exactly 1 squashed commit on trunk, got %s", cntStr)
+	}
 }

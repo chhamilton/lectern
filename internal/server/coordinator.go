@@ -271,6 +271,15 @@ func formatJobCommitMessage(prefix, summary, submittedBy, provider, authMethod, 
 	return gitops.FormatCommitMessage(prefix+summary, trailers, commitTrailerOrder)
 }
 
+func (c *Coordinator) targetBranch() string {
+	if c != nil && c.Repo != nil {
+		if b := strings.TrimSpace(c.Repo.Branch); b != "" {
+			return b
+		}
+	}
+	return "main"
+}
+
 func (c *Coordinator) blobsRootPath() string {
 	if c.BlobStore == nil {
 		return ""
@@ -286,12 +295,34 @@ func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, co
 		BranchName:   branchName,
 		Message:      commitMsg,
 		HasRemote:    c.HasRemote,
-		ValidateFn: func(_ context.Context, wt string) error {
+		ValidateFn: func(vctx context.Context, wt string) error {
 			pol, perr := schema.LoadRepoPolicy(wt)
 			if perr != nil {
 				return perr
 			}
-			diags, err := markdown.ValidateRepo(wt, blobsRoot, pol)
+			var diags []markdown.Diagnostic
+			var err error
+			if diffs, derr := c.Repo.DiffNameStatusIn(vctx, wt, "HEAD~1", "HEAD"); derr == nil && len(diffs) > 0 {
+				var modified []string
+				var deleted []markdown.DeleteCheck
+				for _, d := range diffs {
+					if d.Status == "D" {
+						deleted = append(deleted, markdown.DeleteCheck{Path: d.Path})
+					} else {
+						modified = append(modified, d.Path)
+					}
+				}
+				diags, err = markdown.ValidateWorktreeChanges(markdown.ValidateChangesOpts{
+					RepoRoot:     wt,
+					BlobsRoot:    blobsRoot,
+					Policy:       pol,
+					Modified:     modified,
+					Deleted:      deleted,
+					EnforceRoles: false,
+				})
+			} else {
+				diags, err = markdown.ValidateRepo(wt, blobsRoot, pol)
+			}
 			if err != nil {
 				return err
 			}
@@ -323,7 +354,7 @@ func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, co
 		},
 	})
 	if err == nil && c.HasRemote && c.StateDB != nil && newSHA != "" {
-		_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
+		_ = c.StateDB.SetSyncState(ctx, state.SyncKeyLastOriginSHA, newSHA)
 	}
 	return newSHA, err
 }

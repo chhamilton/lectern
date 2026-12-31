@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -115,12 +116,15 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		if err := requireResourceRead(ctx, req); err != nil {
 			return nil, err
 		}
-		data, err := markdown.ReadRegularFile(filepath.Join(cfg.RepoRoot, "wiki", "index.md"), "wiki/index.md")
+		text, err := readOrComputeIndexMarkdown(cfg.RepoRoot)
 		if err != nil {
+			if strings.Contains(err.Error(), "T1-PATH") {
+				return nil, err
+			}
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
 		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: string(data)}},
+			Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: text}},
 		}, nil
 	})
 
@@ -141,7 +145,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		if !strings.HasPrefix(clean, "wiki/") || !strings.HasSuffix(clean, ".md") {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
-		data, err := markdown.ReadRegularFile(filepath.Join(cfg.RepoRoot, filepath.FromSlash(clean)), clean)
+		data, err := markdown.ReadRegularFileUnder(cfg.RepoRoot, clean)
 		if err != nil {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
@@ -158,7 +162,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		if _, err := requirePrincipalScope(ctx, req, auth.ScopeRead); err != nil {
 			return nil, GetIndexOutput{}, err
 		}
-		data, err := markdown.ReadRegularFile(filepath.Join(cfg.RepoRoot, "wiki", "index.md"), "wiki/index.md")
+		text, err := readOrComputeIndexMarkdown(cfg.RepoRoot)
 		if err != nil {
 			return nil, GetIndexOutput{}, err
 		}
@@ -172,7 +176,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 			return nil, GetIndexOutput{}, err
 		}
 		return nil, GetIndexOutput{
-			Markdown:           string(data),
+			Markdown:           text,
 			HeadCommit:         headSHA,
 			TotalPages:         totalPages,
 			UnresolvedRedLinks: redCount,
@@ -243,8 +247,7 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 		if err != nil {
 			return nil, GetPageOutput{}, err
 		}
-		abs := filepath.Join(cfg.RepoRoot, filepath.FromSlash(rec.Path))
-		data, err := markdown.ReadRegularFile(abs, rec.Path)
+		data, err := markdown.ReadRegularFileUnder(cfg.RepoRoot, rec.Path)
 		if err != nil {
 			return nil, GetPageOutput{}, err
 		}
@@ -383,6 +386,21 @@ func buildMCPServer(cfg Config, repo *gitops.Repo) *mcp.Server {
 	})
 
 	return srv
+}
+
+func readOrComputeIndexMarkdown(repoRoot string) (string, error) {
+	data, err := markdown.ReadRegularFileUnder(repoRoot, "wiki/index.md")
+	if err == nil {
+		return string(data), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	computed, cerr := index.ComputeIndices(repoRoot)
+	if cerr != nil {
+		return "", cerr
+	}
+	return string(computed["wiki/index.md"]), nil
 }
 
 func readSchemaMarkdown(repoRoot string) (string, error) {

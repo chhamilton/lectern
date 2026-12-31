@@ -1649,3 +1649,222 @@ Orphan topic body waiting to be linked from the overview hub.
 		t.Fatalf("expected orphan-note.md in restored FTS5 search results, got %s", searchJSON)
 	}
 }
+
+func TestDockerE2EAdoptExistingWiki(t *testing.T) {
+	ctx := context.Background()
+	hostUG := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+
+	tmp := t.TempDir()
+	bareRemote := filepath.Join(tmp, "origin.git")
+	seedDir := filepath.Join(tmp, "seed")
+	blobsBackup := filepath.Join(tmp, "blobs-backup")
+	dataDir := filepath.Join(tmp, "data")
+	for _, d := range []string{seedDir, blobsBackup, dataDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=E2E",
+			"GIT_AUTHOR_EMAIL=e2e@local",
+			"GIT_COMMITTER_NAME=E2E",
+			"GIT_COMMITTER_EMAIL=e2e@local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	gitIn(tmp, "init", "--bare", "-b", "main", bareRemote)
+
+	// Seed a realistic existing Lectern wiki with a raw/ archival blob reference.
+	runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", seedDir+":/repo", e2eImage,
+		"init", "--repo", "/repo",
+	)
+	blobData := []byte("adopted archival document bytes")
+	sum := sha256.Sum256(blobData)
+	blobHash := fmt.Sprintf("%x", sum)
+	blobDst := filepath.Join(blobsBackup, "sha256", blobHash[:2], blobHash[2:4], blobHash)
+	if err := os.MkdirAll(filepath.Dir(blobDst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobDst, blobData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawPath := filepath.Join(seedDir, "raw", "2026", "01", "legacy-note.md")
+	if err := os.MkdirAll(filepath.Dir(rawPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawContent := fmt.Sprintf("---\ntitle: Legacy Note\nsubmitted_by: pat:owner\ntrust_level: owner_trusted\ningested_at: 2026-01-01T00:00:00Z\nblob_sha256: %s\nblob_mime: text/plain\n---\n\nLegacy raw notes.\n", blobHash)
+	if err := os.WriteFile(rawPath, []byte(rawContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageContent := "---\naliases:\n  - Old Entity\ncreated: 2026-01-01\nsources:\n  - ../../raw/2026/01/legacy-note.md\nstatus: active\nsummary: Adopted legacy entity.\ntags:\n  - legacy\ntitle: Legacy Entity\ntype: entity\nupdated: 2026-01-01\n---\n\n# Legacy Entity\n\nOriginal adopted content.\n"
+	if err := os.WriteFile(filepath.Join(seedDir, "wiki", "entities", "legacy-entity.md"), []byte(pageContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(seedDir, "init", "-b", "main")
+	gitIn(seedDir, "add", "-A")
+	gitIn(seedDir, "commit", "-m", "seed existing lectern wiki")
+	gitIn(seedDir, "remote", "add", "origin", bareRemote)
+	gitIn(seedDir, "push", "origin", "main")
+	initialRemoteSHA := gitIn(bareRemote, "rev-parse", "main")
+
+	// 1. Run `lectern adopt` inside container against file:// remote + backup blobs mount.
+	adoptOut, adoptErr := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp",
+		"-v", dataDir+":/data",
+		"-v", bareRemote+":/remote.git",
+		"-v", blobsBackup+":/blobs:ro",
+		e2eImage, "adopt",
+		"--data-dir", "/data",
+		"--from", "file:///remote.git",
+		"--blobs-from", "/blobs",
+		"--json",
+	)
+	var adoptRep struct {
+		HeadSHA string `json:"head_sha"`
+		Blobs   struct {
+			Referenced int `json:"referenced"`
+			Present    int `json:"present"`
+			Imported   int `json:"imported"`
+		} `json:"blobs"`
+		Index struct {
+			Finalized    bool `json:"finalized"`
+			IndexedPages int  `json:"indexed_pages"`
+			RawFiles     int  `json:"raw_files"`
+		} `json:"index"`
+		State struct {
+			Finalized            bool   `json:"finalized"`
+			LastOriginSHA        string `json:"last_origin_sha"`
+			LastConsolidationSHA string `json:"last_consolidation_sha"`
+		} `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(adoptOut), &adoptRep); err != nil {
+		t.Fatalf("parse adopt JSON failed: %v\nstdout:\n%s\nstderr:\n%s", err, adoptOut, adoptErr)
+	}
+	if adoptRep.HeadSHA != initialRemoteSHA ||
+		adoptRep.Blobs.Referenced != 1 || adoptRep.Blobs.Present != 1 || adoptRep.Blobs.Imported != 1 ||
+		!adoptRep.Index.Finalized || adoptRep.Index.IndexedPages != 1 || adoptRep.Index.RawFiles != 1 ||
+		!adoptRep.State.Finalized || adoptRep.State.LastOriginSHA != initialRemoteSHA || adoptRep.State.LastConsolidationSHA != initialRemoteSHA {
+		t.Fatalf("unexpected adopt JSON report: %+v", adoptRep)
+	}
+
+	// 2. Mint an owner PAT and start `lectern serve --has-remote` with bareRemote mounted at /remote.git.
+	patOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--user", hostUG, "-e", "HOME=/tmp", "-v", dataDir+":/data", e2eImage,
+		"token", "create", "--state-db", "/data/db/state.db", "--label", "adopt-owner",
+		"--scopes", "wiki:read,wiki:propose,wiki:ingest,wiki:admin", "--trust", "owner_trusted", "--json",
+	)
+	var patDoc struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(patOut), &patDoc); err != nil || patDoc.Token == "" {
+		t.Fatalf("parse PAT failed: %v (%s)", err, patOut)
+	}
+
+	srvName := fmt.Sprintf("lectern-e2e-adopt-%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", srvName).Run() })
+	pubPort := reserveHostPort(t)
+	runCmd(t, "docker", "run", "-d",
+		"--name", srvName,
+		"--user", hostUG,
+		"-e", "HOME=/tmp",
+		"-p", "127.0.0.1:"+pubPort+":8080",
+		"-v", dataDir+":/data",
+		"-v", bareRemote+":/remote.git",
+		e2eImage, "serve",
+		"--data-dir", "/data",
+		"--public-addr", "0.0.0.0:8080",
+		"--worker-addr", "0.0.0.0:8081",
+		"--public-url", "http://127.0.0.1:"+pubPort,
+		"--worker-secret", "e2e-adopt-worker-secret",
+		"--has-remote",
+		"--tls-self-signed",
+	)
+	srvURL := "http://127.0.0.1:" + pubPort
+	deadline := time.Now().Add(15 * time.Second)
+	healthy := false
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(srvURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				healthy = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !healthy {
+		logs, _ := exec.Command("docker", "logs", srvName).CombinedOutput()
+		t.Fatalf("adopted server failed health check:\n%s", logs)
+	}
+
+	// 3. Verify adopted page is searchable and readable immediately via MCP.
+	cl := mcp.NewClient(&mcp.Implementation{Name: "e2e-adopt", Version: "1.0"}, nil)
+	sess, err := cl.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             srvURL + "/mcp",
+		HTTPClient:           &http.Client{Timeout: 10 * time.Second, Transport: auth.NewBearerTransport(nil, patDoc.Token)},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP connect failed: %v", err)
+	}
+	defer sess.Close()
+
+	sRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_search", Arguments: map[string]any{"query": "Legacy Entity"}})
+	if err != nil || sRes.IsError {
+		t.Fatalf("wiki_search failed: err=%v res=%+v", err, sRes)
+	}
+	sJSON, _ := json.Marshal(sRes.StructuredContent)
+	if !strings.Contains(string(sJSON), "wiki/entities/legacy-entity.md") {
+		t.Fatalf("expected legacy-entity.md in search results, got %s", sJSON)
+	}
+
+	rRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "wiki_get_page", Arguments: map[string]any{"path_or_alias": "wiki/entities/legacy-entity.md"}})
+	if err != nil || rRes.IsError {
+		t.Fatalf("wiki_get_page failed: err=%v res=%+v", err, rRes)
+	}
+	rJSON, _ := json.Marshal(rRes.StructuredContent)
+	if !strings.Contains(string(rJSON), "Original adopted content.") {
+		t.Fatalf("unexpected get_page result: %s", rJSON)
+	}
+	var gotPage struct {
+		FileSHA256 string `json:"file_sha256"`
+		HeadCommit string `json:"head_commit"`
+	}
+	if err := json.Unmarshal(rJSON, &gotPage); err != nil || gotPage.FileSHA256 == "" || gotPage.HeadCommit == "" {
+		t.Fatalf("missing file_sha256/head_commit in get_page response: %s", rJSON)
+	}
+
+	// 4. Submit an owner_trusted fast-path patch and confirm it commits and pushes to the adopted remote.
+	updatedPage := strings.Replace(pageContent, "Original adopted content.", "Updated after adoption.", 1)
+	pRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "wiki_propose_patch",
+		Arguments: map[string]any{
+			"path":             "wiki/entities/legacy-entity.md",
+			"base_commit":      gotPage.HeadCommit,
+			"base_file_sha256": gotPage.FileSHA256,
+			"updated_markdown": updatedPage,
+			"reason":           "verify adopted push",
+		},
+	})
+	if err != nil || pRes.IsError {
+		t.Fatalf("wiki_propose_patch failed: err=%v res=%+v", err, pRes)
+	}
+	newRemoteSHA := gitIn(bareRemote, "rev-parse", "main")
+	if newRemoteSHA == initialRemoteSHA {
+		t.Fatalf("expected adopted patch pushed to remote; remote HEAD stayed at %s", initialRemoteSHA)
+	}
+	remoteBlob := gitIn(bareRemote, "show", newRemoteSHA+":wiki/entities/legacy-entity.md")
+	if !strings.Contains(remoteBlob, "Updated after adoption.") {
+		t.Fatalf("expected updated text on remote, got:\n%s", remoteBlob)
+	}
+}

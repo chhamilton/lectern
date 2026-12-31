@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -638,5 +643,206 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 	restoredIdx := filepath.Join(t.TempDir(), "index.db")
 	if code, out, errOut := execRun(t, "reindex", "--repo", localRepo, "--db", restoredIdx, "--full"); code != 0 || !strings.Contains(out, "rebuilt full index") {
 		t.Fatalf("restore drill reindex failed: %d %s %s", code, out, errOut)
+	}
+}
+
+func TestAdoptCLI(t *testing.T) {
+	// Missing flags -> exit 1.
+	if code, _, _ := execRun(t, "adopt", "--data-dir", t.TempDir()); code == 0 {
+		t.Fatal("expected error when neither --from nor --in-place is supplied")
+	}
+
+	// Seed a valid Lectern repo missing schema/SCHEMA.md + stale index and referencing a missing blob.
+	srcRepo := t.TempDir()
+	if code, out, errOut := execRun(t, "init", "--repo", srcRepo); code != 0 {
+		t.Fatalf("init failed: %d %s %s", code, out, errOut)
+	}
+	rawPath := filepath.Join(srcRepo, "raw", "2026", "01", "doc.md")
+	_ = os.MkdirAll(filepath.Dir(rawPath), 0o755)
+	blobData := []byte("cli adopt archival payload")
+	sum := sha256.Sum256(blobData)
+	blobHex := hex.EncodeToString(sum[:])
+	rawContent := "---\ntitle: Doc\nsubmitted_by: pat:owner\ntrust_level: owner_trusted\ningested_at: 2026-01-01T00:00:00Z\nblob_sha256: " + blobHex + "\nblob_mime: text/plain\n---\n\nRaw.\n"
+	_ = os.WriteFile(rawPath, []byte(rawContent), 0o644)
+	pageContent := "---\naliases: []\ncreated: 2026-01-01\nsources:\n  - ../../raw/2026/01/doc.md\nstatus: active\nsummary: Alpha entity.\ntags:\n  - alpha\ntitle: Alpha\ntype: entity\nupdated: 2026-01-01\n---\n\n# Alpha\n\nBody.\n"
+	_ = os.WriteFile(filepath.Join(srcRepo, "wiki", "entities", "alpha.md"), []byte(pageContent), 0o644)
+	_ = os.Remove(filepath.Join(srcRepo, "schema", "SCHEMA.md"))
+	_ = os.WriteFile(filepath.Join(srcRepo, "wiki", "index.md"), []byte("# stale\n"), 0o644)
+
+	gitExec := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = srcRepo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@local",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@local",
+		)
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, b)
+		}
+	}
+	gitExec("add", "-A")
+	gitExec("commit", "-m", "seed alpha")
+
+	blobsDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(blobsDir, blobHex), blobData, 0o644)
+
+	// Without --blobs-from, adopt fails with exit code 1 AND still prints full diagnostic report (text & JSON).
+	dataDir := t.TempDir()
+	code, out, errOut := execRun(t, "adopt", "--data-dir", dataDir, "--from", srcRepo)
+	if code != 1 || !strings.Contains(out, "T1-RAW-BLOB") || !strings.Contains(errOut, "adoption halted") {
+		t.Fatalf("expected exit 1 with T1-RAW-BLOB report, got code=%d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+	code, out, errOut = execRun(t, "adopt", "--data-dir", dataDir, "--in-place", "--json")
+	if code != 1 || !strings.Contains(out, `"T1-RAW-BLOB"`) || !strings.Contains(errOut, "adoption halted") {
+		t.Fatalf("expected JSON exit 1 with T1-RAW-BLOB, got code=%d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+
+	// Re-run --in-place with --blobs-from and --scaffold-missing + --remote-url + non-main label check -> exit 0.
+	code, out, errOut = execRun(t, "adopt", "--data-dir", dataDir, "--in-place", "--blobs-from", blobsDir, "--scaffold-missing", "--remote-url", "https://github.com/acme/wiki.git")
+	if code != 0 {
+		t.Fatalf("expected adopt --in-place success, got %d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+	for _, want := range []string{"adopted lectern repository", "remote:", "scaffold commit:", "imported=1", "pages=1", "last_origin_sha=", "--has-remote"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected output to contain %q:\n%s", want, out)
+		}
+	}
+
+	// JSON output on clean idempotent re-run.
+	code, out, errOut = execRun(t, "adopt", "--data-dir", dataDir, "--in-place", "--blobs-from", blobsDir, "--json")
+	if code != 0 || !strings.Contains(out, `"already_present": 1`) || !strings.Contains(out, `"finalized": true`) {
+		t.Fatalf("expected clean JSON adopt output, got %d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+}
+
+func TestV9Audit_P02_LocalReviewAutoDetectsBranchAndGuardsMismatch(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+	if _, err := index.BootstrapRepoWithBranch(ctx, repoDir, "trunk", true); err != nil {
+		t.Fatal(err)
+	}
+	gitExec := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=t@local", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=t@local")
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	baseSHA := gitExec(repoDir, "rev-parse", "HEAD")
+
+	stDB, err := state.Open(ctx, filepath.Join(dataDir, "db", "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat:owner", AuthMethod: "pat",
+		TrustLevel: "owner_trusted", Summary: "Trunk CLI Review", PayloadJSON: `{}`, BaseCommit: baseSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revBranch := "review/" + job.ID
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitExec(repoDir, "worktree", "add", "-b", revBranch, wt, baseSHA)
+	if err := os.MkdirAll(filepath.Join(wt, "wiki", "concepts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "wiki", "concepts", "trunk-cli.md"), []byte("# Trunk CLI\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(wt, "add", "-A")
+	gitExec(wt, "commit", "-m", "review change")
+	gitExec(repoDir, "worktree", "remove", "--force", wt)
+
+	_, _ = stDB.ClaimNextJob(ctx, state.ClaimOpts{WorkerID: "w1", Roles: []string{"compile"}, LeaseDuration: 30 * time.Second})
+	if err := stDB.MarkJobAwaitingHuman(ctx, job.ID, "w1", revBranch, "", 0, "tier c"); err != nil {
+		t.Fatal(err)
+	}
+	_ = stDB.Close()
+
+	t.Setenv("LECTERN_GIT_BRANCH", "")
+	// Without --git-branch, must auto-detect "trunk" and succeed.
+	if code, out, errOut := execRun(t, "review", "diff", "--data-dir", dataDir, job.ID); code != 0 || !strings.Contains(out, "Trunk CLI") {
+		t.Fatalf("ADOPT-P0-2: expected local review diff to auto-detect trunk, code=%d\nout:\n%s\nerr:\n%s", code, out, errOut)
+	}
+	// Explicit wrong --git-branch must fail fast with mismatch error.
+	if code, _, errOut := execRun(t, "review", "diff", "--data-dir", dataDir, "--git-branch", "main", job.ID); code == 0 || !strings.Contains(errOut, "trunk") {
+		t.Fatalf("ADOPT-P0-2: expected branch mismatch error, code=%d err=%s", code, errOut)
+	}
+}
+
+func TestV9Audit_P21_P22_AdoptGitTokenEnvInitBranchAndMissingLocalFrom(t *testing.T) {
+	// 1. lectern init --branch trunk
+	initDir := t.TempDir()
+	if code, out, errOut := execRun(t, "init", "--repo", initDir, "--branch", "trunk"); code != 0 {
+		t.Fatalf("ADOPT-P2-2: expected init --branch trunk to succeed, code=%d out=%s err=%s", code, out, errOut)
+	}
+	brOut, err := exec.Command("git", "-C", initDir, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(brOut)) != "trunk" {
+		t.Fatalf("ADOPT-P2-2: expected branch trunk, got %q (%v)", string(brOut), err)
+	}
+
+	// 2. Mistyped local --from fails fast without invoking remote git clone.
+	missingLocal := filepath.Join(t.TempDir(), "does-not-exist-wiki")
+	if code, _, errOut := execRun(t, "adopt", "--data-dir", t.TempDir(), "--from", missingLocal); code == 0 || !strings.Contains(errOut, "does not exist") {
+		t.Fatalf("ADOPT-P2-2: expected fast local missing-dir error, code=%d err=%s", code, errOut)
+	}
+
+	// 3. LECTERN_GIT_TOKEN (with LECTERN_GITHUB_TOKEN unset) authenticates lectern adopt.
+	execPathOut, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendPath := filepath.Join(strings.TrimSpace(string(execPathOut)), "git-http-backend")
+	if _, err := os.Stat(backendPath); err != nil {
+		t.Skip("git-http-backend unavailable")
+	}
+	bareRoot := t.TempDir()
+	bareRepo := filepath.Join(bareRoot, "wiki.git")
+	gitExec := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=t@local", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=t@local")
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, b)
+		}
+	}
+	gitExec(bareRoot, "init", "--bare", "-b", "main", bareRepo)
+	seed := t.TempDir()
+	if _, err := index.BootstrapRepo(context.Background(), seed, true); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(seed, "remote", "add", "origin", bareRepo)
+	gitExec(seed, "push", "origin", "main")
+
+	const tok = "lectern_env_git_token_only_555"
+	cgiHandler := &cgi.Handler{
+		Path: backendPath,
+		Dir:  bareRoot,
+		Env:  []string{"GIT_PROJECT_ROOT=" + bareRoot, "GIT_HTTP_EXPORT_ALL=1", "REMOTE_USER=lectern"},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		cgiHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("LECTERN_GITHUB_TOKEN", "")
+	t.Setenv("LECTERN_GIT_TOKEN", tok)
+	if code, out, errOut := execRun(t, "adopt", "--data-dir", t.TempDir(), "--from", srv.URL+"/wiki.git"); code != 0 {
+		t.Fatalf("ADOPT-P2-1: expected LECTERN_GIT_TOKEN to authenticate adopt, code=%d\nout:\n%s\nerr:\n%s", code, out, errOut)
 	}
 }

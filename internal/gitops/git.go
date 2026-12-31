@@ -3,8 +3,10 @@ package gitops
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,14 @@ import (
 // DefaultRemoteTimeout bounds git fetch/push network operations.
 const DefaultRemoteTimeout = 15 * time.Second
 
-var hexCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+// ErrDetachedHEAD is returned by CurrentBranch when HEAD resolves to a commit without an attached branch.
+var ErrDetachedHEAD = errors.New("HEAD is detached")
+
+var (
+	hexCommitRe      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+	remoteHelperRe   = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*::`)
+	scpRemoteStyleRe = regexp.MustCompile(`^[^/@:\s]+@[^:/\s]+:.+$`)
+)
 
 // IsHexCommitSHA reports whether s is a syntactic 7–64 character hexadecimal Git commit SHA.
 func IsHexCommitSHA(s string) bool {
@@ -34,6 +43,7 @@ type Repo struct {
 	Path          string
 	Remote        string
 	Branch        string
+	AuthToken     string
 	RemoteTimeout time.Duration
 	AuthorName    string
 	AuthorEmail   string
@@ -51,19 +61,301 @@ func NewRepo(path string) *Repo {
 	}
 }
 
-func (r *Repo) run(ctx context.Context, dir string, args ...string) (string, string, error) {
+// IsRemoteURLSyntax reports whether raw looks like an explicit Git remote URL (scheme://...)
+// or SCP-style remote (user@host:path) rather than a local filesystem path.
+func IsRemoteURLSyntax(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.Contains(s, "://") || scpRemoteStyleRe.MatchString(s)
+}
+
+func protocolRestrictionArgs() []string {
+	return []string{
+		"-c", "protocol.allow=never",
+		"-c", "protocol.https.allow=always",
+		"-c", "protocol.http.allow=always",
+		"-c", "protocol.ssh.allow=always",
+		"-c", "protocol.file.allow=always",
+	}
+}
+
+// AuditGitDirSafety inspects <repoRoot>/.git purely via filesystem checks before invoking git,
+// rejecting symlinked/.git-file redirects, executable non-sample hooks, and command-executing config keys.
+func AuditGitDirSafety(repoRoot string) error {
+	gitDir := filepath.Join(repoRoot, ".git")
+	fi, err := os.Lstat(gitDir)
+	if err != nil {
+		return fmt.Errorf("stat .git directory: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("T1-PATH: %s must be a regular non-symlink directory", gitDir)
+	}
+	return AuditGitConfigAndHooksDir(gitDir)
+}
+
+// AuditGitConfigAndHooksDir audits a Git directory's config and hooks/ purely in Go without executing git.
+func AuditGitConfigAndHooksDir(gitDir string) error {
+	cfgPath := filepath.Join(gitDir, "config")
+	if fi, err := os.Lstat(cfgPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("T1-PATH: git config %s must be a regular non-symlink file", cfgPath)
+		}
+		data, rerr := os.ReadFile(cfgPath)
+		if rerr != nil {
+			return fmt.Errorf("read git config %s: %w", cfgPath, rerr)
+		}
+		if err := auditGitConfigBytes(data); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	hooksDir := filepath.Join(gitDir, "hooks")
+	if fi, err := os.Lstat(hooksDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("T1-PATH: git hooks path %s must be a regular non-symlink directory", hooksDir)
+		}
+		entries, rerr := os.ReadDir(hooksDir)
+		if rerr != nil {
+			return fmt.Errorf("read git hooks dir %s: %w", hooksDir, rerr)
+		}
+		for _, ent := range entries {
+			if ent.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("T1-PATH: symlink forbidden in git hooks: %s", ent.Name())
+			}
+			if ent.IsDir() || strings.HasSuffix(ent.Name(), ".sample") {
+				continue
+			}
+			info, ierr := ent.Info()
+			if ierr != nil {
+				return ierr
+			}
+			if info.Mode()&0o111 != 0 {
+				return fmt.Errorf("unsafe executable git hook detected: .git/hooks/%s", ent.Name())
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func auditGitConfigBytes(data []byte) error {
+	section := ""
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inner := strings.TrimSpace(line[1 : len(line)-1])
+			secName, _, _ := strings.Cut(inner, " ")
+			section = strings.ToLower(strings.TrimSpace(secName))
+			continue
+		}
+		key, _, hasEq := strings.Cut(line, "=")
+		if !hasEq {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(key))
+		switch section {
+		case "core":
+			switch k {
+			case "fsmonitor", "sshcommand", "gitproxy", "hookspath", "askpass", "pager", "editor":
+				return fmt.Errorf("unsafe git config directive rejected: core.%s", k)
+			}
+		case "credential":
+			if k == "helper" {
+				return errors.New("unsafe git config directive rejected: credential.helper")
+			}
+		case "filter":
+			if k == "clean" || k == "smudge" || k == "process" {
+				return fmt.Errorf("unsafe git config directive rejected: filter.*.%s", k)
+			}
+		case "diff":
+			if k == "textconv" || k == "command" || k == "external" {
+				return fmt.Errorf("unsafe git config directive rejected: diff.%s", k)
+			}
+		case "merge":
+			if k == "driver" {
+				return errors.New("unsafe git config directive rejected: merge.*.driver")
+			}
+		case "alias":
+			return fmt.Errorf("unsafe git config directive rejected: alias.%s", k)
+		}
+	}
+	return nil
+}
+
+// AuditTrackedIndexEntries inspects `git ls-files -s` and rejects tracked symbolic links (120000)
+// and gitlinks/submodules (160000).
+func (r *Repo) AuditTrackedIndexEntries(ctx context.Context) error {
+	out, stderr, err := r.run(ctx, r.Path, "ls-files", "-s")
+	if err != nil {
+		return fmt.Errorf("git ls-files -s: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		meta, filePath, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "120000":
+			return fmt.Errorf("T1-PATH: tracked symbolic link forbidden in repository: %s", filePath)
+		case "160000":
+			return fmt.Errorf("T1-PATH: tracked gitlink/submodule forbidden in repository: %s", filePath)
+		}
+	}
+	return nil
+}
+
+// DiffNameStatusIn returns added, modified, and deleted paths between fromRef and toRef inside dir.
+func (r *Repo) DiffNameStatusIn(ctx context.Context, dir, fromRef, toRef string) ([]DiffEntry, error) {
+	f := strings.TrimSpace(fromRef)
+	t := strings.TrimSpace(toRef)
+	if f == "" || t == "" || strings.HasPrefix(f, "-") || strings.HasPrefix(t, "-") {
+		return nil, fmt.Errorf("invalid diff refs %q..%q", fromRef, toRef)
+	}
+	out, stderr, err := r.run(ctx, dir, "diff", "--name-status", "--no-renames", "--end-of-options", f+".."+t)
+	if err != nil {
+		return nil, fmt.Errorf("git diff --name-status: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return parseNameStatusLines(out), nil
+}
+
+// ValidateRemoteURL rejects empty strings, leading flags, control characters, Git remote helper
+// schemes (e.g. ext::, fd::), and embedded userinfo passwords so secrets cannot persist in .git/config.
+func ValidateRemoteURL(raw string) error {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("remote URL contains control characters")
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("remote URL must not be empty")
+	}
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("remote URL must not start with '-': %q", s)
+	}
+	if remoteHelperRe.MatchString(s) {
+		return fmt.Errorf("remote helper URL scheme is forbidden: %q", s)
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return fmt.Errorf("invalid remote URL: %w", err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "http", "https":
+			if strings.TrimSpace(u.Host) == "" {
+				return fmt.Errorf("remote %s URL requires a host", scheme)
+			}
+			if u.User != nil {
+				return errors.New("remote URL must not embed credentials; pass --git-token / LECTERN_GITHUB_TOKEN instead")
+			}
+		case "ssh":
+			if strings.TrimSpace(u.Host) == "" {
+				return errors.New("remote ssh URL requires a host")
+			}
+			if u.User != nil {
+				if _, hasPass := u.User.Password(); hasPass {
+					return errors.New("remote ssh URL must not embed a password")
+				}
+			}
+		case "file":
+			return nil
+		default:
+			return fmt.Errorf("unsupported remote URL scheme %q", scheme)
+		}
+		return nil
+	}
+	if scpRemoteStyleRe.MatchString(s) {
+		return nil
+	}
+	// Reject user:pass@host:path SCP-style credentials.
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		if colon := strings.IndexByte(s[:at], ':'); colon >= 0 && !strings.ContainsRune(s[:at], '/') {
+			return errors.New("remote URL must not embed a password")
+		}
+	}
+	return nil
+}
+
+// SanitizeRemoteURL strips any userinfo component from HTTP(S)/SSH URLs before display or logging.
+func SanitizeRemoteURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.User == nil {
+		return s
+	}
+	u.User = nil
+	return u.String()
+}
+
+func httpAuthOriginPrefix(rawURL string) (string, bool) {
+	s := strings.TrimSpace(rawURL)
+	if !strings.Contains(s, "://") {
+		return "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return "", false
+	}
+	return scheme + "://" + strings.ToLower(u.Host) + "/", true
+}
+
+func redactToken(s, token string) string {
+	if token == "" || s == "" {
+		return s
+	}
+	out := strings.ReplaceAll(s, token, "[REDACTED]")
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return strings.ReplaceAll(out, basic, "[REDACTED]")
+}
+
+func (r *Repo) runWithEnv(ctx context.Context, dir string, extraEnv []string, stripGitConfigEnv bool, args ...string) (string, string, error) {
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-c", "safe.directory=*")
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	baseEnv := os.Environ()
+	env := make([]string, 0, len(baseEnv)+len(extraEnv)+5)
+	for _, entry := range baseEnv {
+		if stripGitConfigEnv {
+			if strings.HasPrefix(entry, "GIT_CONFIG_COUNT=") ||
+				strings.HasPrefix(entry, "GIT_CONFIG_KEY_") ||
+				strings.HasPrefix(entry, "GIT_CONFIG_VALUE_") {
+				continue
+			}
+		}
+		env = append(env, entry)
+	}
+	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME="+r.AuthorName,
 		"GIT_AUTHOR_EMAIL="+r.AuthorEmail,
 		"GIT_COMMITTER_NAME="+r.AuthorName,
 		"GIT_COMMITTER_EMAIL="+r.AuthorEmail,
 	)
+	env = append(env, extraEnv...)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -71,14 +363,135 @@ func (r *Repo) run(ctx context.Context, dir string, args ...string) (string, str
 	return stdout.String(), stderr.String(), err
 }
 
-func (r *Repo) runRemote(ctx context.Context, dir string, args ...string) (string, string, error) {
+func (r *Repo) run(ctx context.Context, dir string, args ...string) (string, string, error) {
+	return r.runWithEnv(ctx, dir, nil, false, args...)
+}
+
+func (r *Repo) runRemoteWithURL(ctx context.Context, dir, targetURL string, args ...string) (string, string, error) {
+	if strings.ContainsAny(r.AuthToken, "\r\n\x00") {
+		return "", "", errors.New("git auth token contains invalid control characters")
+	}
 	timeout := r.RemoteTimeout
 	if timeout <= 0 {
 		timeout = DefaultRemoteTimeout
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return r.run(rctx, dir, args...)
+
+	var extraEnv []string
+	stripGitConfig := false
+	if r.AuthToken != "" {
+		if origin, ok := httpAuthOriginPrefix(targetURL); ok {
+			stripGitConfig = true
+			basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + r.AuthToken))
+			extraEnv = []string{
+				"GIT_CONFIG_COUNT=1",
+				"GIT_CONFIG_KEY_0=http." + origin + ".extraHeader",
+				"GIT_CONFIG_VALUE_0=Authorization: Basic " + basic,
+			}
+		}
+	}
+	fullArgs := append(protocolRestrictionArgs(), args...)
+	stdout, stderr, err := r.runWithEnv(rctx, dir, extraEnv, stripGitConfig, fullArgs...)
+	redactedStderr := redactToken(stderr, r.AuthToken)
+	if err != nil && r.AuthToken != "" {
+		err = errors.New(redactToken(err.Error(), r.AuthToken))
+	}
+	return stdout, redactedStderr, err
+}
+
+func (r *Repo) runRemote(ctx context.Context, dir string, args ...string) (string, string, error) {
+	targetURL, _ := r.RemoteURL(ctx)
+	return r.runRemoteWithURL(ctx, dir, targetURL, args...)
+}
+
+// Clone clones sourceURL (or a local repository path when isLocalPath is true) into destDir
+// with full history on r.Branch. HTTPS AuthToken is injected solely via child-process GIT_CONFIG_*
+// environment variables scoped to the target origin and never written to .git/config.
+func (r *Repo) Clone(ctx context.Context, sourceURL, destDir string, isLocalPath bool) error {
+	if err := ValidateRemoteURL(sourceURL); err != nil {
+		return err
+	}
+	branch := strings.TrimSpace(r.Branch)
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return fmt.Errorf("invalid branch name %q", r.Branch)
+	}
+	if err := os.MkdirAll(filepath.Dir(destDir), 0o755); err != nil {
+		return err
+	}
+	if isLocalPath {
+		absSrc, err := filepath.Abs(sourceURL)
+		if err != nil {
+			return err
+		}
+		args := append(protocolRestrictionArgs(), "-c", "core.symlinks=false", "clone", "--no-local", "--branch", branch, "--", absSrc, destDir)
+		if _, stderr, err := r.run(ctx, filepath.Dir(destDir), args...); err != nil {
+			return fmt.Errorf("git clone %s (branch %s): %w (%s)", absSrc, branch, err, strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	if _, stderr, err := r.runRemoteWithURL(ctx, filepath.Dir(destDir), sourceURL, "-c", "core.symlinks=false", "clone", "--branch", branch, "--", sourceURL, destDir); err != nil {
+		return fmt.Errorf("git clone %s (branch %s): %w (%s)", SanitizeRemoteURL(sourceURL), branch, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// CurrentBranch returns the short name of the branch attached to HEAD.
+// It returns ErrDetachedHEAD if HEAD points directly to a commit, or an error if the repo has no commits yet.
+func (r *Repo) CurrentBranch(ctx context.Context) (string, error) {
+	out, _, err := r.run(ctx, r.Path, "symbolic-ref", "--short", "-q", "HEAD")
+	if err == nil {
+		return strings.TrimSpace(out), nil
+	}
+	if _, herr := r.HeadSHA(ctx); herr != nil {
+		return "", herr
+	}
+	return "", ErrDetachedHEAD
+}
+
+// RemoteURL returns the configured URL for r.Remote, or "" if the remote is not configured.
+func (r *Repo) RemoteURL(ctx context.Context) (string, error) {
+	rem := strings.TrimSpace(r.Remote)
+	if rem == "" || strings.HasPrefix(rem, "-") {
+		return "", nil
+	}
+	out, _, err := r.run(ctx, r.Path, "remote", "get-url", rem)
+	if err != nil {
+		return "", nil
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// SetRemoteURL sets or adds r.Remote pointing to rawURL after validating it.
+func (r *Repo) SetRemoteURL(ctx context.Context, rawURL string) error {
+	if err := ValidateRemoteURL(rawURL); err != nil {
+		return err
+	}
+	rem := strings.TrimSpace(r.Remote)
+	if rem == "" || strings.HasPrefix(rem, "-") {
+		return fmt.Errorf("invalid remote name %q", r.Remote)
+	}
+	clean := strings.TrimSpace(rawURL)
+	action := "add"
+	if r.HasRemoteConfigured(ctx) {
+		action = "set-url"
+	}
+	if _, stderr, err := r.run(ctx, r.Path, "remote", action, rem, "--", clean); err != nil {
+		return fmt.Errorf("git remote %s %s: %w (%s)", action, rem, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveRemote deletes r.Remote if it is configured.
+func (r *Repo) RemoveRemote(ctx context.Context) error {
+	if !r.HasRemoteConfigured(ctx) {
+		return nil
+	}
+	rem := strings.TrimSpace(r.Remote)
+	if _, stderr, err := r.run(ctx, r.Path, "remote", "remove", rem); err != nil {
+		return fmt.Errorf("git remote remove %s: %w (%s)", rem, err, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // InitRepo initializes a git repository with branch main if .git does not already exist.

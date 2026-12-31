@@ -20,6 +20,7 @@ const (
 	JobTypeConsolidateRedlinks       = "consolidate_redlinks"
 	JobTypeConsolidateOrphans        = "consolidate_orphans"
 
+	SyncKeyLastOriginSHA        = "last_origin_sha"
 	SyncKeyLastConsolidationSHA = "last_consolidation_sha"
 )
 

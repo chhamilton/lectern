@@ -85,11 +85,12 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 	if err != nil {
 		return nil, err
 	}
-	diffText, err := c.Repo.DiffBranches(ctx, "main", branch)
+	baseBranch := c.targetBranch()
+	diffText, err := c.Repo.DiffBranches(ctx, baseBranch, branch)
 	if err != nil {
 		return nil, err
 	}
-	baseSHA, _ := c.Repo.MergeBase(ctx, "main", branch)
+	baseSHA, _ := c.Repo.MergeBase(ctx, baseBranch, branch)
 	if baseSHA == "" {
 		baseSHA = job.BaseCommit
 	}
@@ -157,7 +158,7 @@ func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string)
 
 	// Squash multi-commit review/<id> branches onto merge-base(main, revSHA) before rebase so
 	// rebasing onto main replays only the single net tree change and leaves zero intermediate draft commits.
-	if mb, merr := c.Repo.MergeBase(ctx, "main", revSHA); merr == nil && mb != "" {
+	if mb, merr := c.Repo.MergeBase(ctx, c.targetBranch(), revSHA); merr == nil && mb != "" {
 		if ahead, aerr := c.Repo.RevListCount(ctx, approveWT, mb+"..HEAD"); aerr == nil && ahead > 1 {
 			if serr := c.Repo.SquashOntoInWorktree(ctx, approveWT, mb, commitMsg); serr != nil && !errors.Is(serr, gitops.ErrNoChanges) {
 				return nil, serr

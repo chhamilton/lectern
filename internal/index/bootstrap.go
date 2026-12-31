@@ -18,9 +18,25 @@ const (
 )
 
 // BootstrapRepo ensures the canonical Lectern directory skeleton, default schema files,
-// and Git repository exist at repoRoot. When commitIfEmpty is true and HEAD has no commits yet,
-// it generates initial indices and creates the root commit.
+// and Git repository exist at repoRoot on branch "main". On an existing repository that already
+// has commits, it is strictly non-mutating so custom schema/policy.yaml layouts and clean working
+// trees are preserved untouched.
 func BootstrapRepo(ctx context.Context, repoRoot string, commitIfEmpty bool) (*gitops.Repo, error) {
+	return BootstrapRepoWithBranch(ctx, repoRoot, "main", commitIfEmpty)
+}
+
+// BootstrapRepoWithBranch is identical to BootstrapRepo using the specified initial Git branch.
+func BootstrapRepoWithBranch(ctx context.Context, repoRoot, branch string, commitIfEmpty bool) (*gitops.Repo, error) {
+	repo := gitops.NewRepo(repoRoot)
+	if branch != "" {
+		repo.Branch = branch
+	}
+	if _, serr := os.Stat(filepath.Join(repoRoot, ".git")); serr == nil {
+		if head, herr := repo.HeadSHA(ctx); herr == nil && head != "" {
+			return repo, nil
+		}
+	}
+
 	pol := schema.DefaultPolicy()
 	dirs := []string{
 		"schema",
@@ -51,7 +67,6 @@ func BootstrapRepo(ctx context.Context, repoRoot string, commitIfEmpty bool) (*g
 		return nil, err
 	}
 
-	repo := gitops.NewRepo(repoRoot)
 	if err := repo.InitRepo(ctx); err != nil {
 		return nil, err
 	}

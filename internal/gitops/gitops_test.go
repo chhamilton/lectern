@@ -2,7 +2,11 @@ package gitops
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"net/http"
+	"net/http/cgi"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -854,5 +858,421 @@ func TestDiffNameStatusExcluding(t *testing.T) {
 	}
 	if HasCommitTrailer("wiki: note\n\nSubmitted-By: pat:ext\n", "", "x") {
 		t.Fatal("empty key must return false")
+	}
+}
+
+func TestValidateRemoteURLAndSanitize(t *testing.T) {
+	valid := []string{
+		"https://github.com/acme/wiki.git",
+		"http://127.0.0.1:8080/wiki.git",
+		"ssh://git@github.com/acme/wiki.git",
+		"git@github.com:acme/wiki.git",
+		"file:///tmp/wiki.git",
+		"/tmp/local/wiki",
+	}
+	for _, u := range valid {
+		if err := ValidateRemoteURL(u); err != nil {
+			t.Errorf("ValidateRemoteURL(%q) unexpected error: %v", u, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"-uext::evil",
+		"ext::sh -c whoami",
+		"fd::0",
+		"ftp://example.com/wiki.git",
+		"https://x-access-token@github.com/acme/wiki.git",
+		"https://user:secret@github.com/acme/wiki.git",
+		"https://:secret@github.com/acme/wiki.git",
+		"ssh://user:secret@github.com/acme/wiki.git",
+		"user:secret@github.com:acme/wiki.git",
+		"https:///missing-host",
+		"ssh:///missing-host",
+		"https://github.com/acme/wiki.git\nInjected",
+	}
+	for _, u := range invalid {
+		if err := ValidateRemoteURL(u); err == nil {
+			t.Errorf("ValidateRemoteURL(%q) expected error, got nil", u)
+		}
+	}
+
+	if got := SanitizeRemoteURL("https://user:secret@github.com/acme/wiki.git"); got != "https://github.com/acme/wiki.git" {
+		t.Fatalf("SanitizeRemoteURL = %q", got)
+	}
+	if got := SanitizeRemoteURL("/local/path"); got != "/local/path" {
+		t.Fatalf("SanitizeRemoteURL(local) = %q", got)
+	}
+	if got := SanitizeRemoteURL("https://github.com/acme/wiki.git"); got != "https://github.com/acme/wiki.git" {
+		t.Fatalf("SanitizeRemoteURL(clean) = %q", got)
+	}
+	if origin, ok := httpAuthOriginPrefix("HTTPS://Example.COM:8443/org/repo.git"); !ok || origin != "https://example.com:8443/" {
+		t.Fatalf("httpAuthOriginPrefix = (%q, %v)", origin, ok)
+	}
+	if _, ok := httpAuthOriginPrefix("file:///tmp/repo.git"); ok {
+		t.Fatal("expected file:// not to match httpAuthOriginPrefix")
+	}
+	if got := redactToken("err tok-abc and "+base64.StdEncoding.EncodeToString([]byte("x-access-token:tok-abc")), "tok-abc"); strings.Contains(got, "tok-abc") || strings.Contains(got, base64.StdEncoding.EncodeToString([]byte("x-access-token:tok-abc"))) {
+		t.Fatalf("redactToken leaked secret: %q", got)
+	}
+}
+
+func TestCloneCurrentBranchAndRemoteManagement(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	runGit(t, src, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(src, "a.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, src, "add", "-A")
+	runGit(t, src, "commit", "-m", "initial")
+
+	// Local unborn repo branch check (symbolic-ref succeeds with "main", HeadSHA fails).
+	unborn := t.TempDir()
+	runGit(t, unborn, "init", "-b", "main")
+	if br, err := NewRepo(unborn).CurrentBranch(ctx); err != nil || br != "main" {
+		t.Fatalf("expected unborn CurrentBranch = (main, nil), got (%q, %v)", br, err)
+	}
+	if _, err := NewRepo(unborn).HeadSHA(ctx); err == nil {
+		t.Fatal("expected unborn HeadSHA error")
+	}
+	if err := NewRepo(filepath.Join(t.TempDir(), "from-unborn")).Clone(ctx, unborn, filepath.Join(t.TempDir(), "dst-unborn"), true); err == nil {
+		t.Fatal("expected clone of unborn repo to fail")
+	}
+
+	// Clone local repo with --no-local on main.
+	dst := filepath.Join(t.TempDir(), "cloned")
+	r := NewRepo(dst)
+	if err := r.Clone(ctx, src, dst, true); err != nil {
+		t.Fatalf("Clone local failed: %v", err)
+	}
+	br, err := r.CurrentBranch(ctx)
+	if err != nil || br != "main" {
+		t.Fatalf("CurrentBranch = (%q, %v), want (main, nil)", br, err)
+	}
+	if urlStr, err := r.RemoteURL(ctx); err != nil || urlStr != src {
+		t.Fatalf("RemoteURL = (%q, %v), want %q", urlStr, err, src)
+	}
+	if err := r.SetRemoteURL(ctx, "https://github.com/acme/wiki.git"); err != nil {
+		t.Fatalf("SetRemoteURL update failed: %v", err)
+	}
+	if urlStr, _ := r.RemoteURL(ctx); urlStr != "https://github.com/acme/wiki.git" {
+		t.Fatalf("RemoteURL after set-url = %q", urlStr)
+	}
+	if err := r.RemoveRemote(ctx); err != nil {
+		t.Fatalf("RemoveRemote failed: %v", err)
+	}
+	if urlStr, _ := r.RemoteURL(ctx); urlStr != "" {
+		t.Fatalf("expected empty RemoteURL after RemoveRemote, got %q", urlStr)
+	}
+	if err := r.RemoveRemote(ctx); err != nil {
+		t.Fatalf("idempotent RemoveRemote failed: %v", err)
+	}
+	if err := r.SetRemoteURL(ctx, "https://github.com/acme/wiki2.git"); err != nil {
+		t.Fatalf("SetRemoteURL add failed: %v", err)
+	}
+	if err := r.SetRemoteURL(ctx, "ext::bad"); err == nil {
+		t.Fatal("expected invalid remote URL rejected")
+	}
+
+	// Detached HEAD detection.
+	headSHA, err := r.HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dst, "checkout", "--detach", headSHA)
+	if _, err := r.CurrentBranch(ctx); !errors.Is(err, ErrDetachedHEAD) {
+		t.Fatalf("expected ErrDetachedHEAD, got %v", err)
+	}
+	// Invalid branch rejected on Clone.
+	badBranch := NewRepo(filepath.Join(t.TempDir(), "x"))
+	badBranch.Branch = "-bad"
+	if err := badBranch.Clone(ctx, src, badBranch.Path, true); err == nil {
+		t.Fatal("expected invalid branch clone error")
+	}
+}
+
+func TestHTTPSGitAuthRedactionAndRedirectIsolation(t *testing.T) {
+	execPathOut, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		t.Fatalf("git --exec-path: %v", err)
+	}
+	backendPath := filepath.Join(strings.TrimSpace(string(execPathOut)), "git-http-backend")
+	if _, err := os.Stat(backendPath); err != nil {
+		t.Skipf("git-http-backend unavailable: %v", err)
+	}
+
+	ctx := context.Background()
+	bareRoot := t.TempDir()
+	bareRepo := filepath.Join(bareRoot, "wiki.git")
+	runGit(t, bareRoot, "init", "--bare", "-b", "main", bareRepo)
+	runGit(t, bareRepo, "config", "http.receivepack", "true")
+
+	seedDir := t.TempDir()
+	runGit(t, seedDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seedDir, "seed.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seedDir, "add", "-A")
+	runGit(t, seedDir, "commit", "-m", "seed")
+	runGit(t, seedDir, "remote", "add", "origin", bareRepo)
+	runGit(t, seedDir, "push", "origin", "main")
+
+	const token = "lectern_test_secret_value_98765"
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
+
+	var mu sync.Mutex
+	var redirectHit bool
+	var redirectSawAuth string
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		redirectHit = true
+		redirectSawAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		http.Error(w, "stopped on cross-origin host", http.StatusNotFound)
+	}))
+	defer redirectSrv.Close()
+
+	cgiHandler := &cgi.Handler{
+		Path: backendPath,
+		Dir:  bareRoot,
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + bareRoot,
+			"GIT_HTTP_EXPORT_ALL=1",
+			"REMOTE_USER=lectern",
+		},
+	}
+
+	var sawAuthHeader string
+	var forceFail bool
+	var forceRedirect bool
+	gitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fr := forceRedirect
+		ff := forceFail
+		mu.Unlock()
+		if fr {
+			http.Redirect(w, r, redirectSrv.URL+r.URL.RequestURI(), http.StatusFound)
+			return
+		}
+		mu.Lock()
+		sawAuthHeader = r.Header.Get("Authorization")
+		got := sawAuthHeader
+		mu.Unlock()
+		if ff {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized for token " + token))
+			return
+		}
+		if got != wantAuth {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "auth required", http.StatusUnauthorized)
+			return
+		}
+		cgiHandler.ServeHTTP(w, r)
+	}))
+	defer gitSrv.Close()
+
+	getAuth := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return sawAuthHeader
+	}
+	clearAuth := func() {
+		mu.Lock()
+		sawAuthHeader = ""
+		redirectSawAuth = ""
+		mu.Unlock()
+	}
+
+	remoteURL := gitSrv.URL + "/wiki.git"
+	cloneDir := filepath.Join(t.TempDir(), "repo")
+	r := NewRepo(cloneDir)
+	r.AuthToken = token
+
+	// Clone sends origin-scoped Basic auth header and never persists token in .git/config.
+	if err := r.Clone(ctx, remoteURL, cloneDir, false); err != nil {
+		t.Fatalf("HTTP Clone failed: %v", err)
+	}
+	if got := getAuth(); got != wantAuth {
+		t.Fatalf("expected Authorization header %q, got %q", wantAuth, got)
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(cloneDir, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), token) || strings.Contains(string(cfgBytes), base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))) {
+		t.Fatalf("token leaked into .git/config:\n%s", string(cfgBytes))
+	}
+
+	// PushBranch and FetchBranch also authenticate via child GIT_CONFIG_* env vars.
+	if err := os.WriteFile(filepath.Join(cloneDir, "second.md"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CommitAll(ctx, cloneDir, "second"); err != nil {
+		t.Fatal(err)
+	}
+	clearAuth()
+	if err := r.PushBranch(ctx, "main", false); err != nil {
+		t.Fatalf("HTTP PushBranch failed: %v", err)
+	}
+	if got := getAuth(); got != wantAuth {
+		t.Fatalf("PushBranch missing auth header, got %q", got)
+	}
+	clearAuth()
+	if err := r.FetchBranch(ctx, "main", "fetched-main"); err != nil {
+		t.Fatalf("HTTP FetchBranch failed: %v", err)
+	}
+	if got := getAuth(); got != wantAuth {
+		t.Fatalf("FetchBranch missing auth header, got %q", got)
+	}
+
+	// Error redacts token.
+	mu.Lock()
+	forceFail = true
+	mu.Unlock()
+	if err := r.FetchBranch(ctx, "main", "fetched-main"); err == nil || strings.Contains(err.Error(), token) {
+		t.Fatalf("expected redacted error, got %v", err)
+	}
+	if err := r.Clone(ctx, remoteURL, filepath.Join(t.TempDir(), "fail-clone"), false); err == nil || strings.Contains(err.Error(), token) {
+		t.Fatalf("expected redacted clone error, got %v", err)
+	}
+	mu.Lock()
+	forceFail = false
+	forceRedirect = true
+	redirectHit = false
+	redirectSawAuth = ""
+	mu.Unlock()
+
+	// Cross-origin redirect (different port) must be followed AND must NOT receive Authorization header.
+	_ = r.FetchBranch(ctx, "main", "fetched-main")
+	mu.Lock()
+	gotRedirectHit := redirectHit
+	redirAuth := redirectSawAuth
+	forceRedirect = false
+	mu.Unlock()
+	if !gotRedirectHit {
+		t.Fatal("expected git fetch to follow 302 redirect to cross-origin server")
+	}
+	if redirAuth != "" {
+		t.Fatalf("SECURITY: Authorization header leaked across origin redirect: %q", redirAuth)
+	}
+
+	// Reject control characters in AuthToken.
+	r.AuthToken = "bad\ntoken"
+	if err := r.FetchBranch(ctx, "main", "fetched-main"); err == nil {
+		t.Fatal("expected control-char AuthToken error")
+	}
+}
+
+func TestV9Audit_GitSafetyAuditsAndDiffNameStatusIn(t *testing.T) {
+	ctx := context.Background()
+
+	if !IsRemoteURLSyntax("https://github.com/a/b.git") || !IsRemoteURLSyntax("git@github.com:a/b.git") {
+		t.Fatal("expected remote URL syntax detected")
+	}
+	if IsRemoteURLSyntax("/local/wiki") || IsRemoteURLSyntax("./wiki") {
+		t.Fatal("expected local path not classified as remote URL syntax")
+	}
+
+	// Hostile config directives rejected.
+	hostileConfigs := []string{
+		"[core]\n\tfsmonitor = evil\n",
+		"[core]\n\tsshCommand = evil\n",
+		"[core]\n\thooksPath = /tmp/evil\n",
+		"[credential]\n\thelper = !evil\n",
+		"[credential \"https://example.com\"]\n\thelper = !evil\n",
+		"[filter \"lfs\"]\n\tclean = evil\n",
+		"[filter \"lfs\"]\n\tsmudge = evil\n",
+		"[filter \"lfs\"]\n\tprocess = evil\n",
+		"[diff \"pdf\"]\n\ttextconv = evil\n",
+		"[diff]\n\texternal = evil\n",
+		"[merge \"custom\"]\n\tdriver = evil\n",
+		"[alias]\n\tco = !evil\n",
+	}
+	for _, cfg := range hostileConfigs {
+		if err := auditGitConfigBytes([]byte(cfg)); err == nil {
+			t.Errorf("expected hostile git config rejected:\n%s", cfg)
+		}
+	}
+	if err := auditGitConfigBytes([]byte("# comment\n; semi\n[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/a/b.git\n")); err != nil {
+		t.Fatalf("expected benign git config accepted: %v", err)
+	}
+
+	// Clean repo passes AuditGitDirSafety and AuditTrackedIndexEntries; DiffNameStatusIn works.
+	repoDir := t.TempDir()
+	runGit(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.md"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "-A")
+	runGit(t, repoDir, "commit", "-m", "c1")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.md"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "-A")
+	runGit(t, repoDir, "commit", "-m", "c2")
+
+	r := NewRepo(repoDir)
+	if err := AuditGitDirSafety(repoDir); err != nil {
+		t.Fatalf("expected clean AuditGitDirSafety, got %v", err)
+	}
+	if err := r.AuditTrackedIndexEntries(ctx); err != nil {
+		t.Fatalf("expected clean AuditTrackedIndexEntries, got %v", err)
+	}
+	entries, err := r.DiffNameStatusIn(ctx, repoDir, "HEAD~1", "HEAD")
+	if err != nil || len(entries) != 1 || entries[0].Path != "a.md" || entries[0].Status != "M" {
+		t.Fatalf("DiffNameStatusIn = %+v, %v", entries, err)
+	}
+	if _, err := r.DiffNameStatusIn(ctx, repoDir, "-bad", "HEAD"); err == nil {
+		t.Fatal("expected invalid ref error")
+	}
+
+	// Reject executable hook, symlinked hook, symlinked .git/config, and .git file redirect.
+	hookPath := filepath.Join(repoDir, ".git", "hooks", "pre-commit")
+	_ = os.MkdirAll(filepath.Dir(hookPath), 0o755)
+	_ = os.WriteFile(hookPath, []byte("#!/bin/sh\n"), 0o755)
+	if err := AuditGitDirSafety(repoDir); err == nil {
+		t.Fatal("expected executable hook rejected")
+	}
+	_ = os.Remove(hookPath)
+	_ = os.WriteFile(filepath.Join(repoDir, ".git", "hooks", "pre-commit.sample"), []byte("#!/bin/sh\n"), 0o755)
+	if err := AuditGitDirSafety(repoDir); err != nil {
+		t.Fatalf("expected .sample hook allowed, got %v", err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(repoDir, ".git", "hooks", "sym")); err == nil {
+		if err := AuditGitDirSafety(repoDir); err == nil {
+			t.Fatal("expected symlink in hooks rejected")
+		}
+		_ = os.Remove(filepath.Join(repoDir, ".git", "hooks", "sym"))
+	}
+	// Tracked symlink rejected by AuditTrackedIndexEntries.
+	symHash := runGit(t, repoDir, "hash-object", "-w", "--stdin")
+	_ = symHash
+	cmd := exec.Command("git", "hash-object", "-w", "--stdin")
+	cmd.Dir = repoDir
+	cmd.Stdin = strings.NewReader("/etc/hosts")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "update-index", "--add", "--cacheinfo", "120000,"+strings.TrimSpace(string(out))+",link.md")
+	if err := r.AuditTrackedIndexEntries(ctx); err == nil {
+		t.Fatal("expected tracked symlink rejected")
+	}
+	// Non-directory .git file redirect rejected.
+	redir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(redir, ".git"), []byte("gitdir: /tmp/other\n"), 0o644)
+	if err := AuditGitDirSafety(redir); err == nil {
+		t.Fatal("expected .git file redirect rejected")
+	}
+	// Symlinked .git/config rejected.
+	cfgSymDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(cfgSymDir, ".git"), 0o755)
+	if err := os.Symlink("/etc/hosts", filepath.Join(cfgSymDir, ".git", "config")); err == nil {
+		if err := AuditGitDirSafety(cfgSymDir); err == nil {
+			t.Fatal("expected symlinked .git/config rejected")
+		}
 	}
 }

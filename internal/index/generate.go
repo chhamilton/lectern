@@ -2,6 +2,7 @@ package index
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/chhamilton/lectern/internal/markdown"
+	"github.com/chhamilton/lectern/internal/schema"
 )
 
 // LogEntry represents one structured monthly log entry appended to wiki/logs/YYYY-MM.md.
@@ -34,58 +36,172 @@ var indexCategories = []struct {
 	{"sources", "Sources", "source"},
 }
 
-// GenerateIndices deterministically generates wiki/index.md and wiki/indices/*.md
-// from the current wiki files under repoRoot, returning canonical paths that changed on disk.
-func GenerateIndices(repoRoot string) ([]string, error) {
-	diagsByType := make(map[string][]*markdown.ParsedPage, len(indexCategories))
+type indexCategory struct {
+	Dir   string
+	Title string
+}
+
+var standardIndexCategoryMeta = map[string]indexCategory{
+	"hubs":      {Dir: "hubs", Title: "Topic Hubs"},
+	"entities":  {Dir: "entities", Title: "Entities"},
+	"concepts":  {Dir: "concepts", Title: "Concepts"},
+	"syntheses": {Dir: "syntheses", Title: "Syntheses"},
+	"sources":   {Dir: "sources", Title: "Sources"},
+}
+
+func categoriesForPolicy(pol *schema.Policy) []indexCategory {
+	if pol == nil {
+		pol = schema.DefaultPolicy()
+	}
+	approved := make(map[string]struct{}, len(pol.ApprovedWikiDirs))
+	for _, d := range pol.ApprovedWikiDirs {
+		approved[d] = struct{}{}
+	}
+	var cats []indexCategory
+	seen := make(map[string]struct{}, len(pol.ApprovedWikiDirs))
+	for _, cat := range indexCategories {
+		if _, ok := approved[cat.Dir]; ok {
+			cats = append(cats, indexCategory{Dir: cat.Dir, Title: cat.Title})
+			seen[cat.Dir] = struct{}{}
+		}
+	}
+	for _, d := range pol.ApprovedWikiDirs {
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		if meta, ok := standardIndexCategoryMeta[d]; ok {
+			cats = append(cats, meta)
+		} else {
+			cats = append(cats, indexCategory{Dir: d, Title: humanizeDirTitle(d)})
+		}
+	}
+	return cats
+}
+
+func humanizeDirTitle(dir string) string {
+	parts := strings.Split(dir, "-")
+	for i, p := range parts {
+		if p != "" {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func listOrphanIndexFiles(repoRoot string, expected map[string][]byte) ([]string, error) {
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	// Verify wiki/ and wiki/indices/ explicitly as regular non-symlink directories.
+	if wfi, serr := root.Lstat("wiki"); serr == nil {
+		if wfi.Mode()&os.ModeSymlink != 0 || !wfi.IsDir() {
+			return nil, fmt.Errorf("T1-PATH: wiki must be a regular non-symlink directory")
+		}
+	} else if os.IsNotExist(serr) {
+		return nil, nil
+	} else {
+		return nil, serr
+	}
+	ifi, serr := root.Lstat("wiki/indices")
+	if os.IsNotExist(serr) {
+		return nil, nil
+	}
+	if serr != nil {
+		return nil, serr
+	}
+	if ifi.Mode()&os.ModeSymlink != 0 || !ifi.IsDir() {
+		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/indices")
+	}
+	entries, err := os.ReadDir(filepath.Join(repoRoot, "wiki", "indices"))
+	if err != nil {
+		return nil, err
+	}
+	var orphans []string
+	for _, ent := range entries {
+		if ent.Type()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/indices/%s", ent.Name())
+		}
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		rel := "wiki/indices/" + ent.Name()
+		if _, ok := expected[rel]; !ok {
+			orphans = append(orphans, rel)
+		}
+	}
+	slices.Sort(orphans)
+	return orphans, nil
+}
+
+// ComputeIndices deterministically computes expected bytes for wiki/index.md and
+// wiki/indices/*.md from policy.ApprovedWikiDirs and current wiki files under repoRoot
+// strictly via os.OpenRoot without writing to disk.
+func ComputeIndices(repoRoot string) (map[string][]byte, error) {
+	pol, err := schema.LoadRepoPolicy(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	cats := categoriesForPolicy(pol)
+	diagsByType := make(map[string][]*markdown.ParsedPage, len(cats))
 	allExisting := make(map[string]struct{})
 	var allPages []*markdown.ParsedPage
 
-	wikiRoot := filepath.Join(repoRoot, "wiki")
-	if fi, serr := os.Lstat(wikiRoot); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki")
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = root.Close() }()
 
-	for _, cat := range indexCategories {
-		dir := filepath.Join(wikiRoot, cat.Dir)
-		dfi, serr := os.Lstat(dir)
-		if os.IsNotExist(serr) {
-			continue
+	if wfi, serr := root.Lstat("wiki"); serr == nil {
+		if wfi.Mode()&os.ModeSymlink != 0 || !wfi.IsDir() {
+			return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki")
 		}
-		if serr != nil {
-			return nil, serr
-		}
-		if dfi.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/%s", cat.Dir)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return nil, err
-		}
-		for _, ent := range entries {
-			if ent.Type()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: wiki/%s/%s", cat.Dir, ent.Name())
-			}
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+		for _, cat := range cats {
+			relDir := "wiki/" + cat.Dir
+			dfi, dserr := root.Lstat(relDir)
+			if os.IsNotExist(dserr) {
 				continue
 			}
-			rel := "wiki/" + cat.Dir + "/" + ent.Name()
-			allExisting[rel] = struct{}{}
-			data, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if dserr != nil {
+				return nil, dserr
+			}
+			if dfi.Mode()&os.ModeSymlink != 0 || !dfi.IsDir() {
+				return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", relDir)
+			}
+			entries, rerr := os.ReadDir(filepath.Join(repoRoot, "wiki", cat.Dir))
 			if rerr != nil {
 				return nil, rerr
 			}
-			pg, perr := markdown.ParseWikiPage(rel, data)
-			if perr != nil {
-				// Skip malformed files already on main so external GitHub merges cannot wedge index generation.
-				continue
+			for _, ent := range entries {
+				relFile := relDir + "/" + ent.Name()
+				if ent.Type()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", relFile)
+				}
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+					continue
+				}
+				allExisting[relFile] = struct{}{}
+				data, ferr := markdown.ReadRegularFileUnder(repoRoot, relFile)
+				if ferr != nil {
+					return nil, ferr
+				}
+				pg, perr := markdown.ParseWikiPage(relFile, data)
+				if perr != nil {
+					// Skip malformed files already on main so external GitHub merges cannot wedge index generation.
+					continue
+				}
+				diagsByType[cat.Dir] = append(diagsByType[cat.Dir], pg)
+				allPages = append(allPages, pg)
 			}
-			diagsByType[cat.Dir] = append(diagsByType[cat.Dir], pg)
-			allPages = append(allPages, pg)
+			slices.SortFunc(diagsByType[cat.Dir], func(a, b *markdown.ParsedPage) int {
+				return strings.Compare(strings.ToLower(a.FM.Title), strings.ToLower(b.FM.Title))
+			})
 		}
-		slices.SortFunc(diagsByType[cat.Dir], func(a, b *markdown.ParsedPage) int {
-			return strings.Compare(strings.ToLower(a.FM.Title), strings.ToLower(b.FM.Title))
-		})
+	} else if !os.IsNotExist(serr) {
+		return nil, serr
 	}
 
 	redLinks := 0
@@ -99,9 +215,8 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 		}
 	}
 
-	var changed []string
-	// Per-category sub-indices under wiki/indices/<dir>.md
-	for _, cat := range indexCategories {
+	out := make(map[string][]byte, len(cats)+1)
+	for _, cat := range cats {
 		pages := diagsByType[cat.Dir]
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, "# %s\n\n", cat.Title)
@@ -117,17 +232,9 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 					escapeTableCell(pg.FM.Title), rel, pg.FM.Status, pg.FM.Updated, escapeTableCell(pg.FM.Summary))
 			}
 		}
-		relPath := "wiki/indices/" + cat.Dir + ".md"
-		wrote, err := writeIfChanged(filepath.Join(repoRoot, filepath.FromSlash(relPath)), buf.Bytes())
-		if err != nil {
-			return nil, err
-		}
-		if wrote {
-			changed = append(changed, relPath)
-		}
+		out["wiki/indices/"+cat.Dir+".md"] = buf.Bytes()
 	}
 
-	// Bounded top-level wiki/index.md
 	var top bytes.Buffer
 	top.WriteString("# Wiki Index\n\n")
 	top.WriteString("> Server-generated bounded directory. Do not edit manually.\n\n")
@@ -136,17 +243,89 @@ func GenerateIndices(repoRoot string) ([]string, error) {
 	top.WriteString("## Directories\n\n")
 	top.WriteString("| Section | Pages |\n")
 	top.WriteString("| :--- | ---: |\n")
-	for _, cat := range indexCategories {
+	for _, cat := range cats {
 		fmt.Fprintf(&top, "| [%s](indices/%s.md) | %d |\n", cat.Title, cat.Dir, len(diagsByType[cat.Dir]))
 	}
-	wrote, err := writeIfChanged(filepath.Join(repoRoot, "wiki", "index.md"), top.Bytes())
+	out["wiki/index.md"] = top.Bytes()
+	return out, nil
+}
+
+// CheckGeneratedIndices returns sorted canonical paths of generated index files that are
+// missing, differ from ComputeIndices output, or are orphaned under wiki/indices/*.md,
+// without modifying repoRoot. Symlinked directories or files fail closed.
+func CheckGeneratedIndices(repoRoot string) ([]string, error) {
+	expected, err := ComputeIndices(repoRoot)
 	if err != nil {
 		return nil, err
 	}
-	if wrote {
-		changed = append(changed, "wiki/index.md")
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = root.Close() }()
 
+	var stale []string
+	for relPath, want := range expected {
+		if err := markdown.CheckNoSymlinkComponentsRoot(root, relPath); err != nil {
+			return nil, err
+		}
+		got, rerr := root.ReadFile(relPath)
+		if os.IsNotExist(rerr) {
+			stale = append(stale, relPath)
+			continue
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		if !bytes.Equal(got, want) {
+			stale = append(stale, relPath)
+		}
+	}
+	orphans, err := listOrphanIndexFiles(repoRoot, expected)
+	if err != nil {
+		return nil, err
+	}
+	stale = append(stale, orphans...)
+	slices.Sort(stale)
+	return stale, nil
+}
+
+// GenerateIndices deterministically generates wiki/index.md and policy-approved wiki/indices/*.md,
+// and deletes orphaned wiki/indices/*.md files strictly beneath repoRoot via os.OpenRoot.
+func GenerateIndices(repoRoot string) ([]string, error) {
+	expected, err := ComputeIndices(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	orphans, err := listOrphanIndexFiles(repoRoot, expected)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	var changed []string
+	for relPath, data := range expected {
+		if err := markdown.CheckNoSymlinkComponentsRoot(root, relPath); err != nil {
+			return nil, err
+		}
+		if existing, rerr := root.ReadFile(relPath); rerr == nil && bytes.Equal(existing, data) {
+			continue
+		}
+		if err := markdown.WriteFileAtomicUnder(repoRoot, relPath, data); err != nil {
+			return nil, err
+		}
+		changed = append(changed, relPath)
+	}
+	for _, orphan := range orphans {
+		if err := markdown.RemoveRegularFileUnder(repoRoot, orphan); err != nil {
+			return nil, err
+		}
+		changed = append(changed, orphan)
+	}
 	slices.Sort(changed)
 	return changed, nil
 }
@@ -161,17 +340,13 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 	ts = ts.UTC()
 	month := ts.Format("2006-01")
 	relPath := "wiki/logs/" + month + ".md"
-	absPath := filepath.Join(repoRoot, filepath.FromSlash(relPath))
 
 	var existing []byte
-	if _, serr := os.Lstat(absPath); serr == nil {
-		data, err := markdown.ReadRegularFile(absPath, relPath)
-		if err != nil {
-			return "", err
-		}
+	data, rerr := markdown.ReadRegularFileUnder(repoRoot, relPath)
+	if rerr == nil {
 		existing = data
-	} else if !os.IsNotExist(serr) {
-		return "", serr
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "", rerr
 	}
 
 	changeID := sanitizeLogField(entry.ChangeID)
@@ -206,7 +381,7 @@ func AppendMonthlyLog(repoRoot string, entry LogEntry) (string, error) {
 	fmt.Fprintf(&buf, "- `%s` **Tier %s** · `%s` · by `%s`: %s%s\n",
 		ts.Format(time.RFC3339), reviewTier, changeID, submittedBy, summary, pathStr)
 
-	if err := markdown.WriteFileAtomic(absPath, buf.Bytes()); err != nil {
+	if err := markdown.WriteFileAtomicUnder(repoRoot, relPath, buf.Bytes()); err != nil {
 		return "", err
 	}
 	return relPath, nil
@@ -223,23 +398,6 @@ func sanitizeLogField(s string) string {
 		b.WriteRune(r)
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
-}
-
-func writeIfChanged(absPath string, next []byte) (bool, error) {
-	if fi, serr := os.Lstat(absPath); serr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", absPath)
-		}
-		if cur, err := os.ReadFile(absPath); err == nil && bytes.Equal(cur, next) {
-			return false, nil
-		}
-	} else if !os.IsNotExist(serr) {
-		return false, serr
-	}
-	if err := markdown.WriteFileAtomic(absPath, next); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func escapeTableCell(s string) string {

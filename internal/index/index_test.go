@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/markdown"
 )
 
@@ -568,5 +569,189 @@ func TestM3P03_MalformedMarkdownFaultToleranceInGenerateAndIndex(t *testing.T) {
 	hits, err := db.Search(ctx, SearchOpts{Query: "Searchable valid", Limit: 5})
 	if err != nil || len(hits) != 1 || hits[0].Path != "wiki/concepts/valid.md" {
 		t.Fatalf("expected valid.md indexed cleanly alongside broken.md, got %+v (%v)", hits, err)
+	}
+}
+
+func TestBootstrapRepoNonMutatingAndCheckIndicesAndRebuildStats(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	// Create an existing repo with custom policy.yaml (only entities + notes) and NO schema/SCHEMA.md.
+	if err := os.MkdirAll(filepath.Join(repoDir, "schema"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "wiki", "notes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "raw", "2026", "01"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customPolicy := "approved_wiki_dirs:\n  - entities\n  - notes\nmax_page_lines_warn: 350\nmax_page_lines_hard: 800\nsize_exempt_types:\n  - hub\ntier_a_max_pages_modified: 10\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "schema", "policy.yaml"), []byte(customPolicy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeMD(t, repoDir, "wiki/entities/item.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Item summary.", Tags: []string{"item"}, Title: "Item", Type: "entity", Updated: "2026-01-01",
+	}, "# Item\n\nBody.\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "wiki", "entities", "bad.md"), []byte("---\ntitle: [unclosed\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "raw", "2026", "01", "src.md"), []byte("---\ntitle: Src\nsubmitted_by: pat:owner\ntrust_level: owner_trusted\ningested_at: 2026-01-01T00:00:00Z\n---\n\nRaw body.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r := gitops.NewRepo(repoDir)
+	if err := r.InitRepo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := r.CommitAll(ctx, repoDir, "seed custom repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// BootstrapRepo must NOT create missing default schema/SCHEMA.md or default wiki/concepts dir.
+	bootRepo, err := BootstrapRepoWithBranch(ctx, repoDir, "main", true)
+	if err != nil {
+		t.Fatalf("BootstrapRepoWithBranch failed: %v", err)
+	}
+	if status, serr := bootRepo.StatusPorcelain(ctx, repoDir); serr != nil || status != "" {
+		t.Fatalf("expected clean working tree after BootstrapRepo on existing repo, got %q (err=%v)", status, serr)
+	}
+	if _, err := os.Lstat(filepath.Join(repoDir, "schema", "SCHEMA.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected schema/SCHEMA.md not created on existing repo, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(repoDir, "wiki", "concepts")); !os.IsNotExist(err) {
+		t.Fatalf("expected wiki/concepts not created on custom policy repo, err=%v", err)
+	}
+
+	// CheckGeneratedIndices detects missing indices without mutating disk (custom policy [entities, notes] -> 3 files).
+	stale, err := CheckGeneratedIndices(repoDir)
+	if err != nil || len(stale) != 3 {
+		t.Fatalf("CheckGeneratedIndices missing = %v, err=%v", stale, err)
+	}
+	if status, _ := bootRepo.StatusPorcelain(ctx, repoDir); status != "" {
+		t.Fatalf("CheckGeneratedIndices mutated disk: %q", status)
+	}
+	if _, err := GenerateIndices(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := CheckGeneratedIndices(repoDir); err != nil || len(stale) != 0 {
+		t.Fatalf("expected 0 stale after GenerateIndices, got %v (err=%v)", stale, err)
+	}
+	// Mutate wiki/index.md -> detected as stale.
+	if err := os.WriteFile(filepath.Join(repoDir, "wiki", "index.md"), []byte("# stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := CheckGeneratedIndices(repoDir); err != nil || len(stale) != 1 || stale[0] != "wiki/index.md" {
+		t.Fatalf("expected [wiki/index.md] stale, got %v (err=%v)", stale, err)
+	}
+
+	// RebuildFullWithStats counts indexed, raw, and skipped pages accurately.
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "stats.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stats, err := db.RebuildFullWithStats(ctx, repoDir, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.IndexedPages != 1 || stats.RawFiles != 1 || stats.SkippedPages != 1 {
+		t.Fatalf("unexpected RebuildStats: %+v", stats)
+	}
+}
+
+func TestV9Audit_P01_SymlinkDirsBlockedInGenerateCheckAndLog(t *testing.T) {
+	outside := t.TempDir()
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "wiki"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "wiki", "indices")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "wiki", "logs")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckGeneratedIndices(repo); err == nil {
+		t.Fatal("ADOPT-P0-1: expected CheckGeneratedIndices to reject symlinked wiki/indices dir")
+	}
+	if _, err := GenerateIndices(repo); err == nil {
+		t.Fatal("ADOPT-P0-1: expected GenerateIndices to reject symlinked wiki/indices dir")
+	}
+	if _, err := AppendMonthlyLog(repo, LogEntry{Timestamp: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC), ChangeID: "c1", SubmittedBy: "pat:o", ReviewTier: "A", Summary: "s"}); err == nil {
+		t.Fatal("ADOPT-P0-1: expected AppendMonthlyLog to reject symlinked wiki/logs dir")
+	}
+	entries, _ := os.ReadDir(outside)
+	if len(entries) != 0 {
+		t.Fatalf("ADOPT-P0-1: symlink escape wrote files into outside dir: %v", entries)
+	}
+}
+
+func TestV9Audit_P03_CustomApprovedWikiDirsIndicesAndOrphanCleanup(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "schema"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "wiki", "indices"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customPolicy := "approved_wiki_dirs:\n  - entities\n  - notes\nmax_page_lines_warn: 350\nmax_page_lines_hard: 800\nsize_exempt_types:\n  - hub\ntier_a_max_pages_modified: 10\ntier_a_max_deletion_ratio: 0.2\ntier_c_deletion_ratio: 0.3\n"
+	if err := os.WriteFile(filepath.Join(repo, "schema", "policy.yaml"), []byte(customPolicy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeMD(t, repo, "wiki/entities/a.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Entity A.", Tags: []string{"a"}, Title: "Entity A", Type: "entity", Updated: "2026-01-01",
+	}, "# Entity A\n\nSee [Note B](../notes/b.md).\n")
+	writeMD(t, repo, "wiki/notes/b.md", markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Note B.", Tags: []string{"b"}, Title: "Note B", Type: "concept", Updated: "2026-01-01",
+	}, "# Note B\n\nCustom dir page.\n")
+	if err := os.WriteFile(filepath.Join(repo, "wiki", "indices", "syntheses.md"), []byte("# orphan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	computed, err := ComputeIndices(repo)
+	if err != nil {
+		t.Fatalf("ComputeIndices failed: %v", err)
+	}
+	if len(computed) != 3 {
+		t.Fatalf("ADOPT-P0-3: expected exactly 3 index files (index, entities, notes), got %d", len(computed))
+	}
+	if _, ok := computed["wiki/indices/notes.md"]; !ok {
+		t.Fatal("ADOPT-P0-3: missing wiki/indices/notes.md")
+	}
+	if _, ok := computed["wiki/indices/syntheses.md"]; ok {
+		t.Fatal("ADOPT-P0-3: unexpected wiki/indices/syntheses.md for excluded dir")
+	}
+	top := string(computed["wiki/index.md"])
+	if !strings.Contains(top, "**Total pages:** 2") || !strings.Contains(top, "**Unresolved wiki red links:** 0") {
+		t.Fatalf("ADOPT-P0-3: unexpected wiki/index.md counts:\n%s", top)
+	}
+
+	stale, err := CheckGeneratedIndices(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOrphan := false
+	for _, s := range stale {
+		if s == "wiki/indices/syntheses.md" {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("ADOPT-P0-3: expected CheckGeneratedIndices to flag orphaned syntheses.md, got %v", stale)
+	}
+
+	if _, err := GenerateIndices(repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(repo, "wiki", "indices", "syntheses.md")); !os.IsNotExist(err) {
+		t.Fatalf("ADOPT-P0-3: expected GenerateIndices to remove orphaned syntheses.md, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(repo, "wiki", "indices", "notes.md")); err != nil {
+		t.Fatalf("ADOPT-P0-3: expected GenerateIndices to create notes.md, err=%v", err)
 	}
 }

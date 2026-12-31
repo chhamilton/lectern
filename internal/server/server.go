@@ -20,10 +20,13 @@ import (
 	"github.com/chhamilton/lectern/internal/blobs"
 	"github.com/chhamilton/lectern/internal/consolidate"
 	"github.com/chhamilton/lectern/internal/github"
+	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/index"
+	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
 	"github.com/chhamilton/lectern/internal/oauth"
+	"github.com/chhamilton/lectern/internal/schema"
 	"github.com/chhamilton/lectern/internal/state"
 	"github.com/chhamilton/lectern/internal/web"
 )
@@ -61,6 +64,8 @@ type Config struct {
 	AutoGenerateSelfTLS   bool
 	TLSSANHosts           []string
 	HasRemote             bool
+	GitBranch             string // defaults to "main"
+	GitToken              string // optional HTTPS Git token (falls back to GitHubToken)
 	GitHubRepo            string
 	GitHubToken           string
 	GitHubAPIURL          string
@@ -157,6 +162,9 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, errors.New("worker secret (LECTERN_WORKER_SECRET) is required")
 	}
 
+	if strings.TrimSpace(cfg.GitBranch) == "" {
+		cfg.GitBranch = "main"
+	}
 	if cfg.GitHubOwnerID < 0 {
 		return nil, fmt.Errorf("invalid negative GitHubOwnerID %d", cfg.GitHubOwnerID)
 	}
@@ -168,6 +176,7 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 			Repo:        cfg.GitHubRepo,
 			Token:       cfg.GitHubToken,
 			OwnerUserID: cfg.GitHubOwnerID,
+			BaseBranch:  cfg.GitBranch,
 		})
 		if ghErr != nil {
 			return nil, ghErr
@@ -203,9 +212,56 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		}
 	}
 
-	repo, err := index.BootstrapRepo(ctx, cfg.RepoRoot, true)
+	existingRepo := false
+	if _, serr := os.Lstat(filepath.Join(cfg.RepoRoot, ".git")); serr == nil {
+		if err := gitops.AuditGitDirSafety(cfg.RepoRoot); err != nil {
+			return nil, err
+		}
+		probe := gitops.NewRepo(cfg.RepoRoot)
+		if head, herr := probe.HeadSHA(ctx); herr == nil && head != "" {
+			existingRepo = true
+		}
+	}
+	repo, err := index.BootstrapRepoWithBranch(ctx, cfg.RepoRoot, cfg.GitBranch, true)
 	if err != nil {
 		return nil, err
+	}
+	repo.Branch = cfg.GitBranch
+	if gitTok := strings.TrimSpace(cfg.GitToken); gitTok != "" {
+		repo.AuthToken = gitTok
+	} else {
+		repo.AuthToken = strings.TrimSpace(cfg.GitHubToken)
+	}
+	if existingRepo {
+		if err := repo.AuditTrackedIndexEntries(ctx); err != nil {
+			return nil, err
+		}
+		status, serr := repo.StatusPorcelain(ctx, cfg.RepoRoot)
+		if serr != nil {
+			return nil, serr
+		}
+		if status != "" {
+			return nil, fmt.Errorf("repository working tree is dirty; commit or clean changes before starting server:\n%s", status)
+		}
+		curBranch, berr := repo.CurrentBranch(ctx)
+		if berr != nil {
+			if errors.Is(berr, gitops.ErrDetachedHEAD) {
+				return nil, fmt.Errorf("repository HEAD is detached; check out branch %q before starting server", cfg.GitBranch)
+			}
+			return nil, berr
+		}
+		if curBranch != cfg.GitBranch {
+			return nil, fmt.Errorf("repository is on branch %q, expected %q (pass --git-branch %s to serve it)", curBranch, cfg.GitBranch, curBranch)
+		}
+		if cfg.HasRemote && !repo.HasRemoteConfigured(ctx) {
+			log.Printf("WARNING: HasRemote is enabled for %s, but no 'origin' remote is configured; remote fetch/push will fail until origin is added", cfg.RepoRoot)
+		}
+		pol := schema.LoadRepoPolicyOrDefault(cfg.RepoRoot)
+		if diags, verr := markdown.ValidateRepo(cfg.RepoRoot, cfg.BlobsRoot, pol); verr == nil && markdown.HasErrors(diags) {
+			log.Printf("WARNING: repository %s has Tier 1 validation errors at startup (%s); future wiki commits will fail until resolved", cfg.RepoRoot, formatTier1Errors(diags))
+		}
+	} else if cfg.HasRemote {
+		log.Printf("WARNING: initialized brand-new empty local repository at %s with HasRemote=true; use `lectern adopt` if adopting an existing remote wiki", cfg.RepoRoot)
 	}
 	if err := os.MkdirAll(cfg.WorktreesRoot, 0o755); err != nil {
 		return nil, err
@@ -225,6 +281,13 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 		return nil, err
 	}
 	stateDB.Now = cfg.Now
+	if existingRepo {
+		if cur, gerr := stateDB.GetSyncState(ctx, state.SyncKeyLastOriginSHA); gerr == nil && cur == "" {
+			if headSHA, herr := repo.HeadSHA(ctx); herr == nil && headSHA != "" {
+				_ = stateDB.SetSyncState(ctx, state.SyncKeyLastOriginSHA, headSHA)
+			}
+		}
+	}
 
 	if _, _, _, err := indexDB.Reconcile(ctx, repo, cfg.RepoRoot, false); err != nil {
 		_ = stateDB.Close()

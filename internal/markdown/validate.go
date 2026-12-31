@@ -210,11 +210,54 @@ func ValidateWorktreeChanges(opts ValidateChangesOpts) ([]Diagnostic, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(opts.Modified) > 0 || len(opts.Deleted) > 0 {
+		touched := make(map[string]struct{}, len(opts.Modified)+len(opts.Deleted))
+		deleted := make(map[string]struct{}, len(opts.Deleted))
+		for _, p := range opts.Modified {
+			touched[CleanCanonicalPath(p)] = struct{}{}
+		}
+		for _, del := range opts.Deleted {
+			clean := CleanCanonicalPath(del.Path)
+			touched[clean] = struct{}{}
+			deleted[clean] = struct{}{}
+		}
+		filtered := make([]Diagnostic, 0, len(repoDiags))
+		for _, d := range repoDiags {
+			if keepWorktreeDiagnostic(d, touched, deleted) {
+				filtered = append(filtered, d)
+			}
+		}
+		repoDiags = filtered
+	}
 	if len(opts.Deleted) > 0 {
 		diags = append(diags, validateDeletes(parsedWiki, opts.Deleted)...)
 	}
 	diags = append(diags, repoDiags...)
 	return diags, nil
+}
+
+func keepWorktreeDiagnostic(d Diagnostic, touched, deleted map[string]struct{}) bool {
+	if d.RuleID == "T1-PATH" && strings.Contains(d.Message, "symbolic link") {
+		return true
+	}
+	if _, ok := touched[d.Path]; ok {
+		return true
+	}
+	if d.RuleID == "T1-ALIAS-UNIQ" {
+		if _, other, ok := strings.Cut(d.Message, " collides with "); ok {
+			if _, hit := touched[CleanCanonicalPath(other)]; hit {
+				return true
+			}
+		}
+	}
+	if d.RuleID == "T1-LINKS" && len(deleted) > 0 {
+		for delPath := range deleted {
+			if strings.Contains(d.Message, delPath) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CheckWorkerWritePath verifies whether a worker role is permitted to mutate cleanPath.

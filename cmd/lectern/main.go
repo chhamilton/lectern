@@ -34,6 +34,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "init":
 		err = cmdInit(rest, stdout)
+	case "adopt":
+		err = cmdAdopt(rest, stdout)
 	case "validate":
 		err = cmdValidate(rest, stdout)
 	case "reindex":
@@ -104,6 +106,7 @@ Commands:
   gc-blobs      Sweep unreferenced archival blobs older than grace period
   backup        Create a verified online SQLite snapshot of state.db
   init      Initialize a Lectern wiki repository layout and schema files
+  adopt     Adopt an existing Lectern Git repository into a data directory
   validate  Run Tier 1 deterministic validation against a wiki repository
   reindex   Rebuild or incrementally update the SQLite FTS5/graph index
   search    Query the wiki index with sanitized tiered BM25 search
@@ -115,13 +118,14 @@ Commands:
 func cmdInit(args []string, stdout io.Writer) error {
 	fs := newFlagSet("init")
 	repoPath := fs.String("repo", ".", "path to wiki repository")
+	branch := fs.String("branch", envOrDefault("LECTERN_GIT_BRANCH", "main"), "initial Git branch")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if _, err := index.BootstrapRepo(context.Background(), *repoPath, false); err != nil {
+	if _, err := index.BootstrapRepoWithBranch(context.Background(), *repoPath, *branch, false); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "initialized lectern repository at %s\n", *repoPath)
+	_, _ = fmt.Fprintf(stdout, "initialized lectern repository at %s (branch=%s)\n", *repoPath, *branch)
 	return nil
 }
 

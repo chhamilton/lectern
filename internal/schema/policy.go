@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 
@@ -71,14 +70,42 @@ func LoadPolicy(path string) (*Policy, error) {
 	return ParsePolicy(data)
 }
 
-// LoadRepoPolicy loads <repoRoot>/schema/policy.yaml, falling back to DefaultPolicy() only when
-// the policy file does not exist (returning an error if it exists and is malformed or a symlink).
+// LoadRepoPolicy loads <repoRoot>/schema/policy.yaml strictly beneath repoRoot via os.OpenRoot,
+// rejecting symlinked schema/ directories or policy.yaml files. It falls back to DefaultPolicy()
+// only when schema/ or schema/policy.yaml does not exist.
 func LoadRepoPolicy(repoRoot string) (*Policy, error) {
-	p := filepath.Join(repoRoot, "schema", "policy.yaml")
-	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root %s: %w", repoRoot, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	dirInfo, derr := root.Lstat("schema")
+	if errors.Is(derr, os.ErrNotExist) {
 		return DefaultPolicy(), nil
 	}
-	return LoadPolicy(p)
+	if derr != nil {
+		return nil, fmt.Errorf("stat schema directory: %w", derr)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, errors.New("T1-PATH: schema must be a regular non-symlink directory")
+	}
+
+	fi, ferr := root.Lstat("schema/policy.yaml")
+	if errors.Is(ferr, os.ErrNotExist) {
+		return DefaultPolicy(), nil
+	}
+	if ferr != nil {
+		return nil, fmt.Errorf("stat policy file schema/policy.yaml: %w", ferr)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errors.New("T1-PATH: policy file schema/policy.yaml must be a regular non-symlink file")
+	}
+	data, err := root.ReadFile("schema/policy.yaml")
+	if err != nil {
+		return nil, fmt.Errorf("read policy file schema/policy.yaml: %w", err)
+	}
+	return ParsePolicy(data)
 }
 
 // LoadRepoPolicyOrDefault loads <repoRoot>/schema/policy.yaml or falls back to DefaultPolicy() on any error.

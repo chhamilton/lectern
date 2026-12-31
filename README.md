@@ -39,6 +39,7 @@ See [docs/architecture.md](docs/architecture.md) for the full topology-independe
 | Command | Description |
 | :--- | :--- |
 | `lectern init` | Initialize a canonical Lectern Git repository (`schema/`, `raw/`, `wiki/`). |
+| `lectern adopt` | Adopt an existing Lectern Git repository (remote HTTPS/token or local), verify blobs and Tier 1, rebuild `index.db`, and seed `state.db` cursors. |
 | `lectern validate` | Run deterministic Tier 1 validation rules across the repository (`--json` supported). |
 | `lectern reindex` | Incrementally reconcile or fully rebuild (`--full`) `index.db` from Git. |
 | `lectern search` | Query the derived FTS5/BM25 index from the command line (`--type`, `--tag`, `--json`). |
@@ -110,6 +111,20 @@ make build
 ./bin/lectern consolidate --server http://127.0.0.1:8080 --token "$LECTERN_PAT"
 ./bin/lectern gc-blobs --server http://127.0.0.1:8080 --token "$LECTERN_PAT" --dry-run
 ./bin/lectern backup --state-db ./data/db/state.db --out ./backups/state.db
+```
+
+### Adopting an Existing Lectern Wiki
+
+```sh
+# Clone an existing private GitHub Lectern wiki using LECTERN_GITHUB_TOKEN (never written to .git/config),
+# import verified archival blobs, run full Tier 1 preflight, rebuild index.db, and seed state.db at HEAD.
+LECTERN_GITHUB_TOKEN="$GITHUB_TOKEN" ./bin/lectern adopt \
+  --data-dir ./data \
+  --from https://github.com/owner/wiki.git \
+  --blobs-from ./backup/blobs
+
+# Re-run idempotently against <data-dir>/repo (e.g. after resolving Tier 1 findings)
+./bin/lectern adopt --data-dir ./data --in-place
 ```
 
 ---

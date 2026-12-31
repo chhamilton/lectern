@@ -16,8 +16,6 @@ import (
 	"github.com/chhamilton/lectern/internal/workerapi"
 )
 
-const syncKeyLastOriginSHA = "last_origin_sha"
-
 type tierCTransitionOpts struct {
 	Reason        string
 	Diff          *worker.DiffMetrics
@@ -318,12 +316,12 @@ func (c *Coordinator) syncMergedRemoteMain(ctx context.Context, mergedJob *state
 	if rerr != nil {
 		return "", rerr
 	}
-	_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
+	_ = c.StateDB.SetSyncState(ctx, state.SyncKeyLastOriginSHA, newSHA)
 	return newSHA, nil
 }
 
 func (c *Coordinator) syncExternalOriginMain(ctx context.Context) (bool, error) {
-	lastSHA, _ := c.StateDB.GetSyncState(ctx, syncKeyLastOriginSHA)
+	lastSHA, _ := c.StateDB.GetSyncState(ctx, state.SyncKeyLastOriginSHA)
 	localHead, err := c.Repo.HeadSHA(ctx)
 	if err != nil {
 		return false, err
@@ -347,7 +345,7 @@ func (c *Coordinator) syncExternalOriginMain(ctx context.Context) (bool, error) 
 		return false, err
 	}
 	if newSHA != "" && newSHA != lastSHA {
-		_ = c.StateDB.SetSyncState(ctx, syncKeyLastOriginSHA, newSHA)
+		_ = c.StateDB.SetSyncState(ctx, state.SyncKeyLastOriginSHA, newSHA)
 	}
 	return changed || newSHA != localHead, nil
 }
@@ -357,11 +355,12 @@ func (c *Coordinator) computeReviewBranchDiffMetrics(ctx context.Context, review
 	if err != nil || revSHA == "" {
 		return nil
 	}
-	baseSHA, err := c.Repo.MergeBase(ctx, "main", revSHA)
+	branch := c.targetBranch()
+	baseSHA, err := c.Repo.MergeBase(ctx, branch, revSHA)
 	if err != nil || baseSHA == "" {
 		return nil
 	}
-	unified, _ := c.Repo.DiffBranches(ctx, "main", reviewBranch)
+	unified, _ := c.Repo.DiffBranches(ctx, branch, reviewBranch)
 	entries, _ := c.Repo.DiffNameStatus(ctx, baseSHA, revSHA)
 	dm := &worker.DiffMetrics{UnifiedDiff: unified}
 	for _, ent := range entries {
