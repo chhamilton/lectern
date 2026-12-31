@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -227,8 +228,22 @@ func cmdServe(args []string, stdout io.Writer) error {
 	selfTLS := fs.Bool("tls-self-signed", false, "auto-generate self-signed ECDSA TLS keypair for :8081 if absent")
 	sanHosts := fs.String("tls-san-hosts", envOrDefault("LECTERN_TLS_SAN_HOSTS", ""), "comma-separated extra SAN DNS/IPs when generating self-signed TLS")
 	hasRemote := fs.Bool("has-remote", false, "fetch and push origin/main during 4-step Git transactions")
+	ghRepo := fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> for Tier C PR sync")
+	ghToken := fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token for Tier C PR sync")
+	ghAPIURL := fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL override")
+	ghOwnerIDStr := fs.String("github-owner-id", envOrDefault("LECTERN_GITHUB_OWNER_ID", "0"), "immutable numeric GitHub user.id allowed to trigger PR revisions")
+	ghPollDur := fs.Duration("github-poll-interval", 60*time.Second, "outbound GitHub PR polling interval")
+	maxPRRevs := fs.Int("max-pr-revisions", server.DefaultMaxPRRevisions, "maximum automated PR revisions per Tier C PR")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	var ghOwnerID int64
+	if strings.TrimSpace(*ghOwnerIDStr) != "" {
+		parsedID, perr := strconv.ParseInt(strings.TrimSpace(*ghOwnerIDStr), 10, 64)
+		if perr != nil {
+			return fmt.Errorf("invalid --github-owner-id %q: %w", *ghOwnerIDStr, perr)
+		}
+		ghOwnerID = parsedID
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -247,6 +262,12 @@ func cmdServe(args []string, stdout io.Writer) error {
 		AutoGenerateSelfTLS: *selfTLS,
 		TLSSANHosts:         splitCSV(*sanHosts),
 		HasRemote:           *hasRemote,
+		GitHubRepo:          *ghRepo,
+		GitHubToken:         *ghToken,
+		GitHubAPIURL:        *ghAPIURL,
+		GitHubOwnerID:       ghOwnerID,
+		GitHubPollInterval:  *ghPollDur,
+		MaxPRRevisions:      *maxPRRevs,
 	})
 	if err != nil {
 		return err

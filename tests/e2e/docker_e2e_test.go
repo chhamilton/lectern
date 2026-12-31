@@ -299,7 +299,7 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 		"token", "create",
 		"--state-db", "/data/db/state.db",
 		"--label", "e2e-owner",
-		"--scopes", "wiki:read,wiki:propose,wiki:ingest",
+		"--scopes", "wiki:read,wiki:propose,wiki:ingest,wiki:admin",
 		"--trust", "owner_trusted",
 		"--json",
 	)
@@ -471,5 +471,93 @@ func TestDockerE2EM2MultiContainerServeIngestWorkerAndFastPath(t *testing.T) {
 	srchJSON, _ := json.Marshal(srchRes.StructuredContent)
 	if !strings.Contains(string(srchJSON), "wiki/sources/distributed-snapshots.md") {
 		t.Fatalf("expected fast-path patched page in FTS5 search results, got: %s", srchJSON)
+	}
+
+	// 6. Milestone 3 E2E: owner PAT submits EXTERNAL source (source_uri set -> effective_trust = external_untrusted) ->
+	// isolated worker compiles -> routes to Tier B review_queued -> read-only reviewer escalates to Tier C awaiting_human ->
+	// CLI `lectern review list|diff|approve` approves & merges onto main!
+	extSubRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "wiki_submit_source",
+		Arguments: public.SubmitSourceInput{
+			Title:           "Untrusted Claim",
+			ContentMarkdown: "External web claim requiring adversarial Tier B review.",
+			SourceURI:       "https://external.example.org/claim",
+			SelfAuthored:    false,
+			Notes:           "ESCALATE_TIER_C",
+		},
+	})
+	if err != nil || extSubRes.IsError {
+		t.Fatalf("wiki_submit_source external failed: err=%v res=%+v", err, extSubRes)
+	}
+	extJSON, _ := json.Marshal(extSubRes.StructuredContent)
+	var extEnq public.EnqueueOutput
+	if err := json.Unmarshal(extJSON, &extEnq); err != nil || extEnq.EffectiveTrust != "external_untrusted" {
+		t.Fatalf("expected external_untrusted effective_trust, got %s (%v)", extJSON, err)
+	}
+
+	runWorkerOnce := func() {
+		out, _ := runDockerExpectCode(t, 0, "run", "--rm",
+			"--user", hostUG,
+			"-e", "HOME=/tmp",
+			"--network", netName,
+			"-v", harnessBin+":/usr/local/bin/e2e-harness:ro",
+			"-v", tlsCertHost+":/certs/ca.crt:ro",
+			e2eImage, "worker",
+			"--server", "https://lectern-server:8081",
+			"--worker-secret", "e2e-worker-secret",
+			"--tls-ca", "/certs/ca.crt",
+			"--harness-cmd", "/usr/local/bin/e2e-harness",
+			"--worker-model", "e2e-harness/v1",
+			"--once",
+		)
+		if !strings.Contains(out, "handled=true") {
+			t.Fatalf("expected worker handled=true, got: %s", out)
+		}
+	}
+
+	// Worker turn 1: compile -> Tier B review_queued (never auto-commits external_untrusted!).
+	runWorkerOnce()
+	stTierB, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "wiki_get_change_status",
+		Arguments: map[string]any{"change_id": extEnq.ChangeID},
+	})
+	if err != nil || stTierB.IsError {
+		t.Fatalf("wiki_get_change_status Tier B failed: %v %+v", err, stTierB)
+	}
+	stTierBJSON, _ := json.Marshal(stTierB.StructuredContent)
+	if !strings.Contains(string(stTierBJSON), `"status":"review_queued"`) || !strings.Contains(string(stTierBJSON), `"review_tier":"B"`) {
+		t.Fatalf("expected status=review_queued review_tier=B, got: %s", stTierBJSON)
+	}
+
+	// Worker turn 2: read-only Tier B reviewer -> escalate_human -> Tier C awaiting_human on review/<id>!
+	runWorkerOnce()
+
+	revListOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--network", netName, e2eImage,
+		"review", "list", "--server", "http://lectern-server:8080", "--token", patDoc.Token,
+	)
+	if !strings.Contains(revListOut, extEnq.ChangeID) || !strings.Contains(revListOut, "awaiting_human") {
+		t.Fatalf("expected Tier C change in `lectern review list`, got: %s", revListOut)
+	}
+
+	revDiffOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--network", netName, e2eImage,
+		"review", "diff", "--server", "http://lectern-server:8080", "--token", patDoc.Token, extEnq.ChangeID,
+	)
+	if !strings.Contains(revDiffOut, "+# Untrusted Claim") {
+		t.Fatalf("expected unified diff in `lectern review diff`, got: %s", revDiffOut)
+	}
+
+	revAppOut, _ := runDockerExpectCode(t, 0, "run", "--rm", "--network", netName, e2eImage,
+		"review", "approve", "--server", "http://lectern-server:8080", "--token", patDoc.Token, extEnq.ChangeID,
+	)
+	if !strings.Contains(revAppOut, "approved and merged "+extEnq.ChangeID) {
+		t.Fatalf("expected `lectern review approve` success, got: %s", revAppOut)
+	}
+
+	mergedPgRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "wiki_get_page",
+		Arguments: map[string]any{"path_or_alias": "untrusted-e2e"},
+	})
+	if err != nil || mergedPgRes.IsError {
+		t.Fatalf("expected approved Tier C page on main via wiki_get_page, got err=%v res=%+v", err, mergedPgRes)
 	}
 }

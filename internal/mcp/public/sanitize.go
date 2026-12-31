@@ -81,7 +81,7 @@ func sanitizePublicError(raw string) string {
 
 func sanitizePublicActor(actor string) string {
 	switch {
-	case actor == "server" || actor == "lease-reaper" || actor == "startup-recovery":
+	case actor == "server" || actor == "lease-reaper" || actor == "startup-recovery" || actor == "github-poller":
 		return "system"
 	case strings.HasPrefix(actor, "pat:") || strings.HasPrefix(actor, "oauth:") || strings.HasPrefix(actor, "session:"):
 		return "submitter"
@@ -113,7 +113,7 @@ func sanitizePublicEvents(events []state.JobEvent) []state.JobEvent {
 			var obj map[string]any
 			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
 				safe := make(map[string]any, len(obj))
-				for _, k := range []string{"job_type", "review_tier", "result_commit", "new_base_commit", "reason"} {
+				for _, k := range []string{"job_type", "review_tier", "result_commit", "new_base_commit", "reason", "max_pr_revisions"} {
 					if v, ok := obj[k]; ok {
 						if vs, isStr := v.(string); isStr {
 							safe[k] = sanitizePublicError(vs)

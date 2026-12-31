@@ -11,16 +11,21 @@ import (
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/github"
 	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
 	"github.com/chhamilton/lectern/internal/schema"
 	"github.com/chhamilton/lectern/internal/state"
+	"github.com/chhamilton/lectern/internal/workerapi"
 )
 
 // DefaultMaxInlineSourceBytes caps inline Markdown/text submissions over JSON-RPC (2 MiB).
 const DefaultMaxInlineSourceBytes = 2 << 20
+
+// DefaultMaxPRRevisions bounds automated owner-requested PR revision turns per Tier C PR.
+const DefaultMaxPRRevisions = 3
 
 var nonSlugCharsRe = regexp.MustCompile(`[^a-z0-9]+`)
 
@@ -31,28 +36,33 @@ var commitTrailerOrder = []string{
 	"Trust-Level",
 	"Change-Id",
 	"Worker-Model",
+	"Approved-By",
 	"Review-Tier",
 }
 
 // StoredJobPayload is serialized into jobs.payload_json for server-side raw/ & 3-way merge staging.
 // Worker MCP tools never expose RawMarkdown or UpdatedMarkdown directly in worktree_get_job.
 type StoredJobPayload struct {
-	Title           string   `json:"title,omitempty"`
-	Summary         string   `json:"summary,omitempty"`
-	Reason          string   `json:"reason,omitempty"`
-	Path            string   `json:"path,omitempty"`
-	RawPath         string   `json:"raw_path,omitempty"`
-	RawMarkdown     string   `json:"raw_markdown,omitempty"`
-	RawSHA256       string   `json:"raw_sha256,omitempty"`
-	SourceURI       string   `json:"source_uri,omitempty"`
-	BlobSHA256      string   `json:"blob_sha256,omitempty"`
-	BlobMime        string   `json:"blob_mime,omitempty"`
-	SourceRefs      []string `json:"source_refs,omitempty"`
-	HintedPaths     []string `json:"hinted_paths,omitempty"`
-	OrigBaseCommit  string   `json:"orig_base_commit,omitempty"`
-	UpdatedMarkdown string   `json:"updated_markdown,omitempty"`
-	BaseFileSHA256  string   `json:"base_file_sha256,omitempty"`
-	Notes           string   `json:"notes,omitempty"`
+	Title            string                      `json:"title,omitempty"`
+	Summary          string                      `json:"summary,omitempty"`
+	Reason           string                      `json:"reason,omitempty"`
+	Path             string                      `json:"path,omitempty"`
+	RawPath          string                      `json:"raw_path,omitempty"`
+	RawMarkdown      string                      `json:"raw_markdown,omitempty"`
+	RawSHA256        string                      `json:"raw_sha256,omitempty"`
+	SourceURI        string                      `json:"source_uri,omitempty"`
+	BlobSHA256       string                      `json:"blob_sha256,omitempty"`
+	BlobMime         string                      `json:"blob_mime,omitempty"`
+	SourceRefs       []string                    `json:"source_refs,omitempty"`
+	HintedPaths      []string                    `json:"hinted_paths,omitempty"`
+	OrigBaseCommit   string                      `json:"orig_base_commit,omitempty"`
+	UpdatedMarkdown  string                      `json:"updated_markdown,omitempty"`
+	BaseFileSHA256   string                      `json:"base_file_sha256,omitempty"`
+	Notes            string                      `json:"notes,omitempty"`
+	PRComments       []github.FeedbackItem       `json:"pr_comments,omitempty"`
+	ReviewerSummary  string                      `json:"reviewer_summary,omitempty"`
+	ReviewerFindings []workerapi.ReviewerFinding `json:"reviewer_findings,omitempty"`
+	T1Diagnostics    []markdown.Diagnostic       `json:"t1_diagnostics,omitempty"`
 }
 
 // Coordinator manages repository mutations, server-side raw/ materialization,
@@ -63,6 +73,7 @@ type Coordinator struct {
 	HasRemote            bool
 	MaxInlineSourceBytes int
 	MaxT1Retries         int
+	MaxPRRevisions       int
 	LeaseDuration        time.Duration
 	JobHardTimeout       time.Duration
 	MaxToolCalls         int
@@ -77,6 +88,7 @@ type Coordinator struct {
 	BlobStore *blobs.Store
 	Sessions  *auth.JobSessionStore
 	Deletions *worker.DeletionTracker
+	GitHub    *github.Client
 
 	notifyMu sync.Mutex
 	notifyCh chan struct{}
@@ -92,6 +104,7 @@ type CoordinatorOpts struct {
 	HasRemote            bool
 	MaxInlineSourceBytes int
 	MaxT1Retries         int
+	MaxPRRevisions       int
 	LeaseDuration        time.Duration
 	JobHardTimeout       time.Duration
 	MaxToolCalls         int
@@ -105,6 +118,7 @@ type CoordinatorOpts struct {
 	BlobStore *blobs.Store
 	Sessions  *auth.JobSessionStore
 	Deletions *worker.DeletionTracker
+	GitHub    *github.Client
 }
 
 // NewCoordinator constructs a Coordinator with production-safe defaults.
@@ -119,6 +133,7 @@ func NewCoordinator(opts CoordinatorOpts) *Coordinator {
 		HasRemote:            opts.HasRemote,
 		MaxInlineSourceBytes: opts.MaxInlineSourceBytes,
 		MaxT1Retries:         opts.MaxT1Retries,
+		MaxPRRevisions:       opts.MaxPRRevisions,
 		LeaseDuration:        opts.LeaseDuration,
 		JobHardTimeout:       opts.JobHardTimeout,
 		MaxToolCalls:         opts.MaxToolCalls,
@@ -131,6 +146,7 @@ func NewCoordinator(opts CoordinatorOpts) *Coordinator {
 		BlobStore:            opts.BlobStore,
 		Sessions:             opts.Sessions,
 		Deletions:            opts.Deletions,
+		GitHub:               opts.GitHub,
 		notifyCh:             make(chan struct{}),
 		idemInFlight:         make(map[string]chan struct{}),
 	}
@@ -142,6 +158,9 @@ func NewCoordinator(opts CoordinatorOpts) *Coordinator {
 	}
 	if c.MaxT1Retries <= 0 {
 		c.MaxT1Retries = 2
+	}
+	if c.MaxPRRevisions <= 0 {
+		c.MaxPRRevisions = DefaultMaxPRRevisions
 	}
 	if c.LeaseDuration <= 0 {
 		c.LeaseDuration = 90 * time.Second
@@ -258,7 +277,6 @@ func (c *Coordinator) blobsRootPath() string {
 }
 
 func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, commitMsg, changeID, submittedBy, reviewTier, summary string, paths []string) (string, error) {
-	pol := c.loadPolicy()
 	blobsRoot := c.blobsRootPath()
 	return c.Repo.CommitWorktreeToMain(ctx, gitops.CommitWorktreeOpts{
 		Mutex:        &c.RepoMu,
@@ -267,6 +285,10 @@ func (c *Coordinator) commitWorktree(ctx context.Context, wtPath, branchName, co
 		Message:      commitMsg,
 		HasRemote:    c.HasRemote,
 		ValidateFn: func(_ context.Context, wt string) error {
+			pol, perr := schema.LoadRepoPolicy(wt)
+			if perr != nil {
+				return perr
+			}
 			diags, err := markdown.ValidateRepo(wt, blobsRoot, pol)
 			if err != nil {
 				return err

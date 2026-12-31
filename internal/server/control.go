@@ -121,7 +121,27 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 		if err != nil {
 			return nil, err
 		}
-		if err := c.Repo.CreateWorktree(ctx, wtPath, "job/"+job.ID, headSHA); err != nil {
+		startRef := headSHA
+		targetBase := headSHA
+		if job.JobType == state.JobTypePRRevision || job.PRBranch != "" {
+			revBranch := job.PRBranch
+			if revBranch == "" {
+				revBranch = "review/" + job.ID
+			}
+			revSHA, _ := c.Repo.RefSHA(ctx, revBranch)
+			if revSHA == "" && c.HasRemote {
+				if ferr := c.Repo.FetchBranch(ctx, revBranch, revBranch); ferr == nil {
+					revSHA, _ = c.Repo.RefSHA(ctx, revBranch)
+				}
+			}
+			if revSHA != "" {
+				startRef = revSHA
+				if mb, merr := c.Repo.MergeBase(ctx, headSHA, revSHA); merr == nil && mb != "" {
+					targetBase = mb
+				}
+			}
+		}
+		if err := c.Repo.CreateWorktree(ctx, wtPath, "job/"+job.ID, startRef); err != nil {
 			return nil, err
 		}
 
@@ -142,11 +162,11 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 				return nil, err
 			}
 		}
-		if headSHA != job.BaseCommit {
-			if err := c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, headSHA, job.PayloadJSON, job.TargetPaths); err != nil {
+		if targetBase != job.BaseCommit {
+			if err := c.StateDB.UpdateJobBaseAndPayload(ctx, job.ID, targetBase, job.PayloadJSON, job.TargetPaths); err != nil {
 				return nil, err
 			}
-			job.BaseCommit = headSHA
+			job.BaseCommit = targetBase
 		}
 	}
 
@@ -321,7 +341,11 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// T1 retries exhausted -> commit dirty worktree onto review/<job.ID> and escalate to Tier C awaiting_human.
-		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, "tier 1 validation retries exhausted"); err != nil {
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierCTransitionOpts{
+			Reason:        "tier 1 validation retries exhausted",
+			Diff:          diff,
+			T1Diagnostics: diags,
+		}); err != nil {
 			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -337,7 +361,10 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	tier, tierReason := classifyReviewTier(job, diff, deletes, pol)
 	switch tier {
 	case "C":
-		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierReason); err != nil {
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierCTransitionOpts{
+			Reason: tierReason,
+			Diff:   diff,
+		}); err != nil {
 			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -366,6 +393,10 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 
 func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request, job *state.JobRecord, wtPath string, req CompleteRequest) {
 	ctx := r.Context()
+	var payload StoredJobPayload
+	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
+	diff, derr := worker.ComputeWorktreeDiff(ctx, wtPath, job.BaseCommit, payload.RawPath)
+
 	var verdict ReviewerVerdict
 	if len(req.AgentOutputJSON) > 0 {
 		_ = json.Unmarshal(req.AgentOutputJSON, &verdict)
@@ -375,7 +406,11 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 		if reason == "" {
 			reason = "escalated by Tier B adversarial reviewer"
 		}
-		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, reason); err != nil {
+		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierCTransitionOpts{
+			Reason:  reason,
+			Diff:    diff,
+			Verdict: &verdict,
+		}); err != nil {
 			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -386,20 +421,11 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var payload StoredJobPayload
-	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
-	diff, err := worker.ComputeWorktreeDiff(ctx, wtPath, job.BaseCommit, payload.RawPath)
-	if err != nil {
-		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if derr != nil {
+		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": derr.Error()})
 		return
 	}
 	c.finalizeAndCommitJob(w, ctx, job, wtPath, "B", verdict.Summary, req.WorkerID, req.WorkerModel, req.Summary, diff, payload.RawPath)
-}
-
-func (c *Coordinator) transitionToAwaitingHuman(ctx context.Context, job *state.JobRecord, wtPath, actor, reason string) error {
-	c.commitReviewWorktreeIfPresent(ctx, job, wtPath)
-	c.Deletions.Clear(job.ID)
-	return c.StateDB.MarkJobAwaitingHuman(ctx, job.ID, actor, "review/"+job.ID, "", 0, reason)
 }
 
 // commitReviewWorktreeIfPresent switches wtPath onto branch review/<job.ID>, commits any dirty
@@ -528,6 +554,9 @@ func (c *Coordinator) handleFail(w http.ResponseWriter, r *http.Request) {
 }
 
 func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes []markdown.DeleteCheck, pol *schema.Policy) (tier, reason string) {
+	if job.JobType == state.JobTypePRRevision || job.ReviewTier == "C" || job.PRBranch != "" {
+		return "C", "updated Tier C human review branch"
+	}
 	maxPages := pol.TierAMaxPagesModified
 	tierADel := pol.TierAMaxDeletionRatio
 	tierCDel := pol.TierCDeletionRatio

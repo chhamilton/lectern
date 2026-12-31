@@ -320,6 +320,87 @@ func (r *Repo) DeleteBranch(ctx context.Context, branchName string) error {
 	return err
 }
 
+// PushBranch pushes local branchName to remote refs/heads/branchName (with optional --force for review/* updates).
+func (r *Repo) PushBranch(ctx context.Context, branchName string, force bool) error {
+	b := strings.TrimSpace(branchName)
+	if b == "" || strings.HasPrefix(b, "-") {
+		return fmt.Errorf("invalid branch name %q", branchName)
+	}
+	args := []string{"push"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, r.Remote, "refs/heads/"+b+":refs/heads/"+b)
+	if _, stderr, err := r.runRemote(ctx, r.Path, args...); err != nil {
+		return fmt.Errorf("git push %s: %w (%s)", b, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// FetchBranch fetches refs/heads/remoteBranch from origin into local refs/heads/localBranch.
+func (r *Repo) FetchBranch(ctx context.Context, remoteBranch, localBranch string) error {
+	rb := strings.TrimSpace(remoteBranch)
+	lb := strings.TrimSpace(localBranch)
+	if rb == "" || lb == "" || strings.HasPrefix(rb, "-") || strings.HasPrefix(lb, "-") {
+		return fmt.Errorf("invalid branch names %q -> %q", remoteBranch, localBranch)
+	}
+	if _, stderr, err := r.runRemote(ctx, r.Path, "fetch", "--force", r.Remote, "refs/heads/"+rb+":refs/heads/"+lb); err != nil {
+		return fmt.Errorf("git fetch %s: %w (%s)", rb, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// DeleteRemoteBranch deletes refs/heads/branchName on origin.
+func (r *Repo) DeleteRemoteBranch(ctx context.Context, branchName string) error {
+	b := strings.TrimSpace(branchName)
+	if b == "" || strings.HasPrefix(b, "-") {
+		return fmt.Errorf("invalid branch name %q", branchName)
+	}
+	if _, stderr, err := r.runRemote(ctx, r.Path, "push", r.Remote, "--delete", b); err != nil {
+		return fmt.Errorf("git push --delete %s: %w (%s)", b, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// MergeBase computes the common ancestor SHA between refA and refB.
+func (r *Repo) MergeBase(ctx context.Context, refA, refB string) (string, error) {
+	a, b := strings.TrimSpace(refA), strings.TrimSpace(refB)
+	if a == "" || b == "" || strings.HasPrefix(a, "-") || strings.HasPrefix(b, "-") {
+		return "", fmt.Errorf("invalid merge-base refs %q, %q", refA, refB)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "merge-base", "--end-of-options", a, b)
+	if err != nil {
+		return "", fmt.Errorf("git merge-base %s %s: %w (%s)", a, b, err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// DiffBranches returns the unified diff from the merge-base of baseRef and headRef (`baseRef...headRef`).
+func (r *Repo) DiffBranches(ctx context.Context, baseRef, headRef string) (string, error) {
+	base, head := strings.TrimSpace(baseRef), strings.TrimSpace(headRef)
+	if base == "" || head == "" || strings.HasPrefix(base, "-") || strings.HasPrefix(head, "-") {
+		return "", fmt.Errorf("invalid diff refs %q...%q", baseRef, headRef)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "diff", "--no-renames", "--end-of-options", base+"..."+head)
+	if err != nil {
+		return "", fmt.Errorf("git diff %s...%s: %w (%s)", base, head, err, strings.TrimSpace(stderr))
+	}
+	return out, nil
+}
+
+// CommitMessage returns the full commit message (subject + body + trailers) for rev.
+func (r *Repo) CommitMessage(ctx context.Context, rev string) (string, error) {
+	v := strings.TrimSpace(rev)
+	if v == "" || strings.HasPrefix(v, "-") {
+		return "", fmt.Errorf("invalid commit revision %q", rev)
+	}
+	out, stderr, err := r.run(ctx, r.Path, "log", "-1", "--format=%B", "--end-of-options", v)
+	if err != nil {
+		return "", fmt.Errorf("git log -1 %s: %w (%s)", v, err, strings.TrimSpace(stderr))
+	}
+	return out, nil
+}
+
 // StatusPorcelain returns `git status --porcelain` inside dir.
 func (r *Repo) StatusPorcelain(ctx context.Context, dir string) (string, error) {
 	out, stderr, err := r.run(ctx, dir, "status", "--porcelain")

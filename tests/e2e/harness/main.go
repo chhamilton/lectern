@@ -64,6 +64,18 @@ func runHarness() error {
 	}
 	defer func() { _ = sess.Close() }()
 
+	jobRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_get_job", Arguments: map[string]any{}})
+	if err != nil {
+		return err
+	}
+	rawJSON, _ := json.Marshal(jobRes.StructuredContent)
+	var jobInfo struct {
+		Payload map[string]any `json:"payload"`
+	}
+	_ = json.Unmarshal(rawJSON, &jobInfo)
+	notes, _ := jobInfo.Payload["notes"].(string)
+	title, _ := jobInfo.Payload["title"].(string)
+
 	if role == "reviewer" {
 		if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_diff", Arguments: map[string]any{}}); err != nil {
 			return err
@@ -76,24 +88,43 @@ func runHarness() error {
 		if merr == nil && (res == nil || !res.IsError) {
 			return fmt.Errorf("reviewer mutating tool was not rejected")
 		}
+		if strings.Contains(notes, "ESCALATE_TIER_C") {
+			return os.WriteFile(outFile, []byte(`{"verdict":"escalate_human","findings":[{"severity":"blocker","path":"wiki/sources/untrusted-claim.md","issue":"External claim requires owner sign-off"}],"summary":"Escalated external source to Tier C"}`), 0o600)
+		}
 		return os.WriteFile(outFile, []byte(`{"verdict":"approve","summary":"E2E Tier B review passed"}`), 0o600)
 	}
 
-	jobRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_get_job", Arguments: map[string]any{}})
-	if err != nil {
-		return err
-	}
-	rawJSON, _ := json.Marshal(jobRes.StructuredContent)
-	var jobInfo struct {
-		Payload map[string]any `json:"payload"`
-	}
-	_ = json.Unmarshal(rawJSON, &jobInfo)
 	rawPath, _ := jobInfo.Payload["raw_path"].(string)
 	if rawPath == "" {
 		return fmt.Errorf("missing raw_path in job payload: %s", rawJSON)
 	}
 	if _, leaked := jobInfo.Payload["raw_markdown"]; leaked {
 		return fmt.Errorf("M2-P0-1 violation: worktree_get_job leaked unframed raw_markdown")
+	}
+
+	if title == "Untrusted Claim" {
+		hdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+			Aliases: []string{"untrusted-e2e"},
+			Created: "2026-12-31",
+			Sources: []string{"../../" + rawPath},
+			Status:  "active",
+			Summary: "External untrusted claim compiled for Tier B/C review.",
+			Tags:    []string{"external"},
+			Title:   "Untrusted Claim",
+			Type:    "source",
+			Updated: "2026-12-31",
+		})
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "worktree_write_file",
+			Arguments: map[string]any{
+				"path":    "wiki/sources/untrusted-claim.md",
+				"content": string(hdr) + "# Untrusted Claim\n\nExternal source summary.\n",
+			},
+		})
+		if err != nil || res.IsError {
+			return fmt.Errorf("write untrusted-claim.md failed: err=%v res=%+v", err, res)
+		}
+		return os.WriteFile(outFile, []byte(`{"summary":"compile untrusted claim"}`), 0o600)
 	}
 
 	// Verify worktree_read_file rejects raw/** (M2-P0-1), read_raw_source frames raw/, and raw/** is 100% read-only.

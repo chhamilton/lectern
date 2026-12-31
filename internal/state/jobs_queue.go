@@ -43,37 +43,40 @@ const (
 
 // JobRecord represents one row in state.db's jobs table.
 type JobRecord struct {
-	ID              string   `json:"id"`
-	IdempotencyKey  string   `json:"idempotency_key,omitempty"`
-	BatchID         string   `json:"batch_id,omitempty"`
-	JobType         string   `json:"job_type"`
-	Phase           string   `json:"phase"`
-	Status          string   `json:"status"`
-	SubmittedBy     string   `json:"submitted_by"`
-	Provider        string   `json:"provider"`
-	AuthMethod      string   `json:"auth_method"`
-	TrustLevel      string   `json:"trust_level"`
-	Summary         string   `json:"summary,omitempty"`
-	PayloadJSON     string   `json:"payload_json"`
-	TargetPaths     []string `json:"target_paths"`
-	BaseCommit      string   `json:"base_commit,omitempty"`
-	ResultCommit    string   `json:"result_commit,omitempty"`
-	ReviewTier      string   `json:"review_tier,omitempty"`
-	EscalateTierB   bool     `json:"escalate_tier_b"`
-	ReviewNotes     string   `json:"review_notes,omitempty"`
-	PRNumber        int      `json:"pr_number,omitempty"`
-	PRBranch        string   `json:"pr_branch,omitempty"`
-	PRURL           string   `json:"pr_url,omitempty"`
-	PRRevisionCount int      `json:"pr_revision_count"`
-	T1Retries       int      `json:"t1_retries"`
-	ReviewAttempts  int      `json:"review_attempts"`
-	Attempts        int      `json:"attempts"`
-	MaxAttempts     int      `json:"max_attempts"`
-	LeaseOwner      string   `json:"lease_owner,omitempty"`
-	LeaseExpires    string   `json:"lease_expires,omitempty"`
-	LastError       string   `json:"last_error,omitempty"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	ID                    string   `json:"id"`
+	IdempotencyKey        string   `json:"idempotency_key,omitempty"`
+	BatchID               string   `json:"batch_id,omitempty"`
+	JobType               string   `json:"job_type"`
+	Phase                 string   `json:"phase"`
+	Status                string   `json:"status"`
+	SubmittedBy           string   `json:"submitted_by"`
+	Provider              string   `json:"provider"`
+	AuthMethod            string   `json:"auth_method"`
+	TrustLevel            string   `json:"trust_level"`
+	Summary               string   `json:"summary,omitempty"`
+	PayloadJSON           string   `json:"payload_json"`
+	TargetPaths           []string `json:"target_paths"`
+	BaseCommit            string   `json:"base_commit,omitempty"`
+	ResultCommit          string   `json:"result_commit,omitempty"`
+	ReviewTier            string   `json:"review_tier,omitempty"`
+	EscalateTierB         bool     `json:"escalate_tier_b"`
+	ReviewNotes           string   `json:"review_notes,omitempty"`
+	PRNumber              int      `json:"pr_number,omitempty"`
+	PRBranch              string   `json:"pr_branch,omitempty"`
+	PRURL                 string   `json:"pr_url,omitempty"`
+	PRRevisionCount       int      `json:"pr_revision_count"`
+	LastPRReviewID        int64    `json:"last_pr_review_id,omitempty"`
+	LastPRCommentID       int64    `json:"last_pr_comment_id,omitempty"`
+	LastPRReviewCommentID int64    `json:"last_pr_review_comment_id,omitempty"`
+	T1Retries             int      `json:"t1_retries"`
+	ReviewAttempts        int      `json:"review_attempts"`
+	Attempts              int      `json:"attempts"`
+	MaxAttempts           int      `json:"max_attempts"`
+	LeaseOwner            string   `json:"lease_owner,omitempty"`
+	LeaseExpires          string   `json:"lease_expires,omitempty"`
+	LastError             string   `json:"last_error,omitempty"`
+	CreatedAt             string   `json:"created_at"`
+	UpdatedAt             string   `json:"updated_at"`
 }
 
 // PendingJobSummary holds lightweight non-payload metadata for active pending jobs
@@ -135,6 +138,7 @@ const jobSelectCols = `
 	submitted_by, provider, auth_method, trust_level, summary, payload_json, target_paths,
 	base_commit, result_commit, review_tier, escalate_tier_b, review_notes,
 	pr_number, pr_branch, pr_url, pr_revision_count,
+	last_pr_review_id, last_pr_comment_id, last_pr_review_comment_id,
 	t1_retries, review_attempts, attempts, max_attempts,
 	lease_owner, lease_expires, last_error, created_at, updated_at
 `
@@ -157,6 +161,7 @@ func scanJobRow(s rowScanner) (*JobRecord, error) {
 		&j.SubmittedBy, &j.Provider, &j.AuthMethod, &j.TrustLevel, &j.Summary, &j.PayloadJSON, &targetPathsJSON,
 		&baseCommit, &resultCommit, &reviewTier, &escTierB, &reviewNotes,
 		&prNumber, &prBranch, &prURL, &j.PRRevisionCount,
+		&j.LastPRReviewID, &j.LastPRCommentID, &j.LastPRReviewCommentID,
 		&j.T1Retries, &j.ReviewAttempts, &j.Attempts, &j.MaxAttempts,
 		&leaseOwner, &leaseExpires, &lastEr, &j.CreatedAt, &j.UpdatedAt,
 	)

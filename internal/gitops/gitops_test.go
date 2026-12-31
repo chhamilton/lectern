@@ -387,15 +387,13 @@ func TestPushRetryHooksAndCallbackErrors(t *testing.T) {
 	}
 	_ = repo.RemoveWorktree(ctx, wt3, "job/push-err")
 
-	// 4. SyncGeneratedIndicesAfterPull push failure when pre-receive hook fails.
+	// 4. SyncGeneratedIndicesAfterPull push failure rolls back local main when pre-receive hook fails.
 	if _, synced, err := repo.SyncGeneratedIndicesAfterPull(ctx, &mu, true, func(ctx context.Context, p string) error {
 		return os.WriteFile(filepath.Join(p, "gen-fail.md"), []byte("x\n"), 0o644)
-	}); err == nil || !synced {
-		t.Fatalf("expected push error after local sync commit, got synced=%v err=%v", synced, err)
+	}); err == nil || synced {
+		t.Fatalf("expected push error with rollback (synced=false), got synced=%v err=%v", synced, err)
 	}
 	_ = os.Remove(hookPath)
-	// Push local commit so origin and local match again.
-	runGit(t, workDir, "push", "origin", "main")
 
 	// 5. GenerateFn and ReindexFn errors propagate cleanly.
 	cur, _ := repo.HeadSHA(ctx)
@@ -673,5 +671,85 @@ func TestResolveCommitSHABranchHelpersAndFlagGuards(t *testing.T) {
 	)
 	if err != nil || !conflict || !strings.Contains(string(mergedConflict), "<<<<<<<") {
 		t.Fatalf("expected conflict markers from MergeFile3Way, got conflict=%v err=%v merged=%q", conflict, err, mergedConflict)
+	}
+}
+
+func TestBranchPushFetchDiffMergeBaseAndSyncRollbackOnPushFailure(t *testing.T) {
+	ctx := context.Background()
+	repo, bareDir, _ := setupRepoWithRemote(t)
+	baseSHA, err := repo.HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Flag-injection guards on new branch/diff helpers.
+	if err := repo.PushBranch(ctx, "-bad", false); err == nil {
+		t.Fatal("expected PushBranch flag error")
+	}
+	if err := repo.FetchBranch(ctx, "-bad", "loc"); err == nil {
+		t.Fatal("expected FetchBranch flag error")
+	}
+	if err := repo.DeleteRemoteBranch(ctx, "-bad"); err == nil {
+		t.Fatal("expected DeleteRemoteBranch flag error")
+	}
+	if _, err := repo.MergeBase(ctx, "-bad", baseSHA); err == nil {
+		t.Fatal("expected MergeBase flag error")
+	}
+	if _, err := repo.DiffBranches(ctx, "-bad", baseSHA); err == nil {
+		t.Fatal("expected DiffBranches flag error")
+	}
+	if _, err := repo.CommitMessage(ctx, "-bad"); err == nil {
+		t.Fatal("expected CommitMessage flag error")
+	}
+
+	// Create review/pr1 branch in a worktree, commit, push to origin, diff, fetch into fresh branch, and delete remote branch.
+	wt := filepath.Join(t.TempDir(), "wt-pr1")
+	if err := repo.CreateWorktree(ctx, wt, "review/pr1", baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wt, "pr-change.md"), []byte("# Tier C Review\n\nAdded line.\n"), 0o644)
+	prSHA, err := repo.CommitAll(ctx, wt, "wiki(review): test pr\n\nReview-Tier: C\n")
+	if err != nil || prSHA == "" {
+		t.Fatalf("CommitAll = %q, %v", prSHA, err)
+	}
+	if err := repo.PushBranch(ctx, "review/pr1", true); err != nil {
+		t.Fatalf("PushBranch failed: %v", err)
+	}
+	mb, err := repo.MergeBase(ctx, "main", "review/pr1")
+	if err != nil || mb != baseSHA {
+		t.Fatalf("MergeBase = %q, %v (want %q)", mb, err, baseSHA)
+	}
+	diffOut, err := repo.DiffBranches(ctx, "main", "review/pr1")
+	if err != nil || !strings.Contains(diffOut, "+Added line.") {
+		t.Fatalf("DiffBranches = %q, %v", diffOut, err)
+	}
+	cmsg, err := repo.CommitMessage(ctx, "review/pr1")
+	if err != nil || !strings.Contains(cmsg, "Review-Tier: C") {
+		t.Fatalf("CommitMessage = %q, %v", cmsg, err)
+	}
+	_ = repo.RemoveWorktree(ctx, wt, "review/pr1")
+	if err := repo.FetchBranch(ctx, "review/pr1", "review/pr1-fetched"); err != nil {
+		t.Fatalf("FetchBranch failed: %v", err)
+	}
+	if got, _ := repo.RefSHA(ctx, "review/pr1-fetched"); got != prSHA {
+		t.Fatalf("fetched ref SHA = %q, want %q", got, prSHA)
+	}
+	if err := repo.DeleteRemoteBranch(ctx, "review/pr1"); err != nil {
+		t.Fatalf("DeleteRemoteBranch failed: %v", err)
+	}
+
+	// SyncGeneratedIndicesAfterPull rolls back local main if remote push fails so local main never diverges!
+	hookPath := filepath.Join(bareDir, "hooks", "pre-receive")
+	_ = os.WriteFile(hookPath, []byte("#!/bin/sh\necho 'push blocked' >&2\nexit 1\n"), 0o755)
+	var mu sync.Mutex
+	_, changed, err := repo.SyncGeneratedIndicesAfterPull(ctx, &mu, true, func(_ context.Context, rp string) error {
+		return os.WriteFile(filepath.Join(rp, "gen-index.md"), []byte("generated\n"), 0o644)
+	})
+	if err == nil || changed {
+		t.Fatalf("expected SyncGeneratedIndicesAfterPull push error with rollback, got changed=%v err=%v", changed, err)
+	}
+	afterHead, _ := repo.HeadSHA(ctx)
+	if afterHead != baseSHA {
+		t.Fatalf("expected local main rolled back to %s on failed push, got %s", baseSHA, afterHead)
 	}
 }

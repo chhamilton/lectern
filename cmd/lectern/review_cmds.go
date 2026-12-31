@@ -1,0 +1,344 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/github"
+	"github.com/chhamilton/lectern/internal/gitops"
+	"github.com/chhamilton/lectern/internal/index"
+	"github.com/chhamilton/lectern/internal/server"
+	"github.com/chhamilton/lectern/internal/state"
+)
+
+func cmdReview(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: lectern review <list|diff|approve|reject> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		return cmdReviewList(rest, stdout)
+	case "diff":
+		return cmdReviewDiff(rest, stdout)
+	case "approve":
+		return cmdReviewApprove(rest, stdout)
+	case "reject":
+		return cmdReviewReject(rest, stdout)
+	default:
+		return fmt.Errorf("unknown review subcommand %q (expected list, diff, approve, or reject)", sub)
+	}
+}
+
+type reviewTargetFlags struct {
+	dataDir    *string
+	serverURL  *string
+	token      *string
+	hasRemote  *bool
+	ghRepo     *string
+	ghToken    *string
+	ghAPIURL   *string
+	jsonOutput *bool
+}
+
+func bindReviewTargetFlags(fs *flag.FlagSet) reviewTargetFlags {
+	return reviewTargetFlags{
+		dataDir:    fs.String("data-dir", envOrDefault("LECTERN_DATA_DIR", "."), "Lectern data directory (used in local mode when --server is unset)"),
+		serverURL:  fs.String("server", envOrDefault("LECTERN_SERVER_URL", ""), "optional Lectern public server URL (requires --token with wiki:admin)"),
+		token:      fs.String("token", envOrDefault("LECTERN_TOKEN", ""), "wiki:admin bearer token when --server is set"),
+		hasRemote:  fs.Bool("has-remote", false, "fetch/push origin when operating directly on --data-dir"),
+		ghRepo:     fs.String("github-repo", envOrDefault("LECTERN_GITHUB_REPO", ""), "optional GitHub <owner>/<repo> in local mode"),
+		ghToken:    fs.String("github-token", envOrDefault("LECTERN_GITHUB_TOKEN", ""), "optional GitHub token in local mode"),
+		ghAPIURL:   fs.String("github-api-url", envOrDefault("LECTERN_GITHUB_API_URL", ""), "optional GitHub REST API base URL in local mode"),
+		jsonOutput: fs.Bool("json", false, "output as JSON"),
+	}
+}
+
+func cmdReviewList(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("review list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tf := bindReviewTargetFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx := context.Background()
+
+	var reviews []server.ReviewSummary
+	if strings.TrimSpace(*tf.serverURL) != "" {
+		var wrapper struct {
+			Reviews []server.ReviewSummary `json:"reviews"`
+		}
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews", nil, &wrapper); err != nil {
+			return err
+		}
+		reviews = wrapper.Reviews
+	} else {
+		coord, cleanup, err := openLocalReviewCoordinator(ctx, tf)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		reviews, err = coord.ListReviews(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	if *tf.jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(reviews)
+	}
+	if len(reviews) == 0 {
+		_, _ = fmt.Fprintln(stdout, "no Tier C changes awaiting human review")
+		return nil
+	}
+	for _, rv := range reviews {
+		prTag := rv.PRBranch
+		if rv.PRURL != "" {
+			prTag = rv.PRURL
+		}
+		_, _ = fmt.Fprintf(stdout, "%s  [%s]  trust=%s  revs=%d  %s  (%s)\n",
+			rv.ChangeID, rv.Status, rv.EffectiveTrust, rv.PRRevisionCount, rv.Summary, prTag)
+	}
+	return nil
+}
+
+func cmdReviewDiff(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("review diff", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tf := bindReviewTargetFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: lectern review diff [flags] <change-id>")
+	}
+	jobID := strings.TrimSpace(fs.Arg(0))
+	ctx := context.Background()
+
+	var diff *server.ReviewDiff
+	if strings.TrimSpace(*tf.serverURL) != "" {
+		var out server.ReviewDiff
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodGet, "/api/v1/reviews/"+jobID+"/diff", nil, &out); err != nil {
+			return err
+		}
+		diff = &out
+	} else {
+		coord, cleanup, err := openLocalReviewCoordinator(ctx, tf)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		diff, err = coord.GetReviewDiff(ctx, jobID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if *tf.jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(diff)
+	}
+	_, _ = fmt.Fprintf(stdout, "Change-Id: %s\nStatus:    %s\nTrust:     %s\nBranch:    %s (%s..%s)\nSummary:   %s\n",
+		diff.ChangeID, diff.Status, diff.EffectiveTrust, diff.PRBranch, diff.BaseCommit, diff.ReviewCommit, diff.Summary)
+	if diff.PRURL != "" {
+		_, _ = fmt.Fprintf(stdout, "PR:        %s\n", diff.PRURL)
+	}
+	if diff.ReviewNotes != "" {
+		_, _ = fmt.Fprintf(stdout, "Notes:     %s\n", diff.ReviewNotes)
+	}
+	_, _ = fmt.Fprintf(stdout, "\n%s", diff.UnifiedDiff)
+	return nil
+}
+
+func cmdReviewApprove(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("review approve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tf := bindReviewTargetFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: lectern review approve [flags] <change-id>")
+	}
+	jobID := strings.TrimSpace(fs.Arg(0))
+	ctx := context.Background()
+
+	var res *server.ReviewActionResult
+	if strings.TrimSpace(*tf.serverURL) != "" {
+		var out server.ReviewActionResult
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+jobID+"/approve", nil, &out); err != nil {
+			return err
+		}
+		res = &out
+	} else {
+		coord, cleanup, err := openLocalReviewCoordinator(ctx, tf)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		res, err = coord.ApproveReviewJob(ctx, jobID, "cli:owner")
+		if err != nil {
+			return err
+		}
+	}
+
+	if *tf.jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	_, _ = fmt.Fprintf(stdout, "approved and merged %s -> %s\n", res.ChangeID, res.ResultCommit)
+	return nil
+}
+
+func cmdReviewReject(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("review reject", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	tf := bindReviewTargetFlags(fs)
+	reason := fs.String("reason", "rejected via lectern review CLI", "rejection reason recorded in audit log")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: lectern review reject [flags] <change-id>")
+	}
+	jobID := strings.TrimSpace(fs.Arg(0))
+	ctx := context.Background()
+
+	var res *server.ReviewActionResult
+	if strings.TrimSpace(*tf.serverURL) != "" {
+		var out server.ReviewActionResult
+		if err := callAdminReviewJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+jobID+"/reject", server.RejectReviewRequest{Reason: *reason}, &out); err != nil {
+			return err
+		}
+		res = &out
+	} else {
+		coord, cleanup, err := openLocalReviewCoordinator(ctx, tf)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		res, err = coord.RejectReviewJob(ctx, jobID, "cli:owner", *reason)
+		if err != nil {
+			return err
+		}
+	}
+
+	if *tf.jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	_, _ = fmt.Fprintf(stdout, "rejected %s (%s)\n", res.ChangeID, res.Status)
+	return nil
+}
+
+func openLocalReviewCoordinator(ctx context.Context, tf reviewTargetFlags) (*server.Coordinator, func(), error) {
+	dataDir := *tf.dataDir
+	repoRoot := filepath.Join(dataDir, "repo")
+	blobsRoot := filepath.Join(dataDir, "blobs")
+	worktreesRoot := filepath.Join(dataDir, "worktrees")
+	indexDBPath := filepath.Join(dataDir, "db", "index.db")
+	stateDBPath := filepath.Join(dataDir, "db", "state.db")
+
+	blobStore, err := blobs.NewStore(blobs.Opts{Root: blobsRoot})
+	if err != nil {
+		return nil, nil, err
+	}
+	indexDB, err := index.Open(ctx, indexDBPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	stateDB, err := state.Open(ctx, stateDBPath)
+	if err != nil {
+		_ = indexDB.Close()
+		return nil, nil, err
+	}
+
+	var ghClient *github.Client
+	if strings.TrimSpace(*tf.ghRepo) != "" || strings.TrimSpace(*tf.ghToken) != "" {
+		ghClient, err = github.NewClient(github.Config{
+			BaseURL: *tf.ghAPIURL,
+			Repo:    *tf.ghRepo,
+			Token:   *tf.ghToken,
+		})
+		if err != nil {
+			_ = stateDB.Close()
+			_ = indexDB.Close()
+			return nil, nil, err
+		}
+	}
+
+	coord := server.NewCoordinator(server.CoordinatorOpts{
+		RepoRoot:      repoRoot,
+		WorktreesRoot: worktreesRoot,
+		HasRemote:     *tf.hasRemote,
+		Repo:          gitops.NewRepo(repoRoot),
+		IndexDB:       indexDB,
+		StateDB:       stateDB,
+		BlobStore:     blobStore,
+		GitHub:        ghClient,
+	})
+	cleanup := func() {
+		_ = stateDB.Close()
+		_ = indexDB.Close()
+	}
+	return coord, cleanup, nil
+}
+
+func callAdminReviewJSON(ctx context.Context, serverURL, token, method, path string, reqBody any, respDst any) error {
+	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return errors.New("--token (wiki:admin) is required when --server is set")
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	hc := &http.Client{Timeout: 30 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if rerr != nil {
+		return rerr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("review API %s %s failed (%d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if respDst != nil && len(data) > 0 {
+		return json.Unmarshal(data, respDst)
+	}
+	return nil
+}

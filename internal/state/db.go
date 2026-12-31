@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     pr_revision_count  INTEGER NOT NULL DEFAULT 0,
     last_pr_review_id  INTEGER NOT NULL DEFAULT 0,
     last_pr_comment_id INTEGER NOT NULL DEFAULT 0,
+    last_pr_review_comment_id INTEGER NOT NULL DEFAULT 0,
     t1_retries         INTEGER NOT NULL DEFAULT 0,
     review_attempts    INTEGER NOT NULL DEFAULT 0,
     attempts           INTEGER NOT NULL DEFAULT 0,
@@ -180,7 +181,7 @@ func Open(ctx context.Context, dbPath string) (*DB, error) {
 		ReaderMaxIdle: 2,
 		SchemaDDL:     stateSchemaDDL,
 		SchemaVersion: "1",
-		PostMigrate:   ensureJobsSummaryColumn,
+		PostMigrate:   ensureJobsColumns,
 	})
 	if err != nil {
 		return nil, err
@@ -193,12 +194,12 @@ func Open(ctx context.Context, dbPath string) (*DB, error) {
 	}, nil
 }
 
-func ensureJobsSummaryColumn(ctx context.Context, writer *sql.DB) error {
+func ensureJobsColumns(ctx context.Context, writer *sql.DB) error {
 	rows, err := writer.QueryContext(ctx, `PRAGMA table_info('jobs')`)
 	if err != nil {
 		return err
 	}
-	hasSummary := false
+	have := make(map[string]bool)
 	for rows.Next() {
 		var (
 			cid        int
@@ -211,16 +212,23 @@ func ensureJobsSummaryColumn(ctx context.Context, writer *sql.DB) error {
 			_ = rows.Close()
 			return err
 		}
-		if strings.EqualFold(name, "summary") {
-			hasSummary = true
-		}
+		have[strings.ToLower(name)] = true
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if !hasSummary {
-		_, err := writer.ExecContext(ctx, `ALTER TABLE jobs ADD COLUMN summary TEXT NOT NULL DEFAULT ''`)
-		return err
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"summary", `ALTER TABLE jobs ADD COLUMN summary TEXT NOT NULL DEFAULT ''`},
+		{"last_pr_review_comment_id", `ALTER TABLE jobs ADD COLUMN last_pr_review_comment_id INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !have[col.name] {
+			if _, err := writer.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

@@ -354,6 +354,8 @@ func (db *DB) FailOrRequeueLease(ctx context.Context, jobID, actor, errMsg strin
 	} else {
 		if retryable && rec.Attempts < rec.MaxAttempts {
 			newStatus = StatusQueued
+		} else if rec.JobType == JobTypePRRevision || rec.PRNumber > 0 {
+			newStatus = StatusRevisionNeeded
 		} else {
 			newStatus = StatusFailed
 		}

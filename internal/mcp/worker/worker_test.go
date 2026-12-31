@@ -394,4 +394,15 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if hubFiles := mustCall(consSess, "worktree_list_files", map[string]any{"prefix": "wiki/hubs"}); !strings.Contains(hubFiles, "wiki/hubs/wal.md") {
 		t.Fatalf("expected prefix-filtered worktree_list_files to include wal.md, got %s", hubFiles)
 	}
+
+	// 10. PR revision job surfaces pr_comments and PR revision instructions while still stripping raw_markdown!
+	_ = stDB.MarkJobAwaitingHuman(ctx, jobRec.ID, "server", "review/"+jobRec.ID, "https://github.com/acme/wiki/pull/9", 9, "escalated")
+	_ = stDB.SchedulePRRevision(ctx, jobRec.ID, `{"title":"Src","raw_path":"raw/2026/12/src--11111111.md","raw_markdown":"STILL_STRIPPED","pr_comments":[{"kind":"review_comment","id":55,"path":"wiki/entities/postgres.md","line":3,"body":"Clarify WAL durability"}]}`, 0, 0, 55)
+	prTok, _, _ := sessions.Mint(jobRec.ID, "w-pr", auth.RoleCompiler, wtPath, time.Now().Add(time.Minute), 20)
+	prSess := connectWithToken(prTok)
+	defer prSess.Close()
+	prJobOut := mustCall(prSess, "worktree_get_job", map[string]any{})
+	if strings.Contains(prJobOut, "STILL_STRIPPED") || !strings.Contains(prJobOut, "Clarify WAL durability") || !strings.Contains(prJobOut, "PR revision compiler role") {
+		t.Fatalf("unexpected pr_revision worktree_get_job output: %s", prJobOut)
+	}
 }

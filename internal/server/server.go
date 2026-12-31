@@ -16,6 +16,7 @@ import (
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
+	"github.com/chhamilton/lectern/internal/github"
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/mcp/public"
 	"github.com/chhamilton/lectern/internal/mcp/worker"
@@ -41,6 +42,12 @@ type Config struct {
 	AutoGenerateSelfTLS bool
 	TLSSANHosts         []string
 	HasRemote           bool
+	GitHubRepo          string
+	GitHubToken         string
+	GitHubAPIURL        string
+	GitHubOwnerID       int64
+	GitHubPollInterval  time.Duration
+	MaxPRRevisions      int
 	MaxMutators         int
 	MaxReviewers        int
 	MaxT1Retries        int
@@ -91,11 +98,28 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	if cfg.MaintenanceInterval <= 0 {
 		cfg.MaintenanceInterval = 15 * time.Second
 	}
+	if cfg.GitHubPollInterval <= 0 {
+		cfg.GitHubPollInterval = 60 * time.Second
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	if strings.TrimSpace(cfg.WorkerSecret) == "" {
 		return nil, errors.New("worker secret (LECTERN_WORKER_SECRET) is required")
+	}
+
+	var ghClient *github.Client
+	if strings.TrimSpace(cfg.GitHubRepo) != "" || strings.TrimSpace(cfg.GitHubToken) != "" {
+		var ghErr error
+		ghClient, ghErr = github.NewClient(github.Config{
+			BaseURL:     cfg.GitHubAPIURL,
+			Repo:        cfg.GitHubRepo,
+			Token:       cfg.GitHubToken,
+			OwnerUserID: cfg.GitHubOwnerID,
+		})
+		if ghErr != nil {
+			return nil, ghErr
+		}
 	}
 
 	prefixes, err := auth.ParseAllowlistPrefixes(cfg.WorkerAllowIPs)
@@ -158,18 +182,20 @@ func New(ctx context.Context, cfg Config) (*Instance, error) {
 	}
 
 	coord := NewCoordinator(CoordinatorOpts{
-		RepoRoot:      cfg.RepoRoot,
-		WorktreesRoot: cfg.WorktreesRoot,
-		HasRemote:     cfg.HasRemote,
-		MaxT1Retries:  cfg.MaxT1Retries,
-		LeaseDuration: cfg.LeaseDuration,
-		MaxMutators:   cfg.MaxMutators,
-		MaxReviewers:  cfg.MaxReviewers,
-		Now:           cfg.Now,
-		Repo:          repo,
-		IndexDB:       indexDB,
-		StateDB:       stateDB,
-		BlobStore:     blobStore,
+		RepoRoot:       cfg.RepoRoot,
+		WorktreesRoot:  cfg.WorktreesRoot,
+		HasRemote:      cfg.HasRemote,
+		MaxT1Retries:   cfg.MaxT1Retries,
+		MaxPRRevisions: cfg.MaxPRRevisions,
+		LeaseDuration:  cfg.LeaseDuration,
+		MaxMutators:    cfg.MaxMutators,
+		MaxReviewers:   cfg.MaxReviewers,
+		Now:            cfg.Now,
+		Repo:           repo,
+		IndexDB:        indexDB,
+		StateDB:        stateDB,
+		BlobStore:      blobStore,
+		GitHub:         ghClient,
 	})
 
 	if err := coord.RecoverStartupState(ctx); err != nil {
@@ -268,6 +294,9 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 	ticker := time.NewTicker(inst.Config.MaintenanceInterval)
 	defer ticker.Stop()
 
+	ghTicker := time.NewTicker(inst.Config.GitHubPollInterval)
+	defer ghTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -285,6 +314,10 @@ func (inst *Instance) ServeListeners(ctx context.Context, pubLn, rawWrkLn net.Li
 		case <-ticker.C:
 			_, _ = inst.Coordinator.ReapExpiredLeases(ctx, inst.Coordinator.nowUTC())
 			_, _ = inst.Coordinator.RetryCommitReadyJobs(ctx)
+		case <-ghTicker.C:
+			if inst.Coordinator.GitHub != nil || inst.Coordinator.HasRemote {
+				_, _ = inst.Coordinator.SyncGitHubPRs(ctx)
+			}
 		}
 	}
 }
@@ -306,6 +339,11 @@ func buildPublicMux(cfg Config, indexDB *index.DB, stateDB *state.DB, blobStore 
 	blobHandler := auth.OriginGuard(cfg.AllowedOrigins,
 		auth.BearerHTTPGuard(stateDB, metaURL, auth.ScopeIngest, blobs.NewUploadHandler(blobStore)))
 	mux.Handle("/api/v1/blobs", blobHandler)
+
+	adminReviewHandler := auth.OriginGuard(cfg.AllowedOrigins,
+		auth.BearerHTTPGuard(stateDB, metaURL, auth.ScopeAdmin, coord.NewAdminReviewHandler()))
+	mux.Handle("/api/v1/reviews", adminReviewHandler)
+	mux.Handle("/api/v1/reviews/", adminReviewHandler)
 
 	mcpHandler := public.NewHandler(public.Config{
 		RepoRoot:       cfg.RepoRoot,

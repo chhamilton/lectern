@@ -503,3 +503,81 @@ func TestStateDBSummaryColumnMigrationAndParallelClaimConcurrency(t *testing.T) 
 		t.Fatalf("expected strictly 1 mutator claim winner under parallel race, got %d", got)
 	}
 }
+
+func TestTierCReviewPRCursorTransitionsAndSyncState(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// sync_state empty vs upsert.
+	if val, err := db.GetSyncState(ctx, "last_origin_sha"); err != nil || val != "" {
+		t.Fatalf("expected empty sync_state, got %q %v", val, err)
+	}
+	if err := db.SetSyncState(ctx, "last_origin_sha", "sha-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSyncState(ctx, "last_origin_sha", "sha-2"); err != nil {
+		t.Fatal(err)
+	}
+	if val, err := db.GetSyncState(ctx, "last_origin_sha"); err != nil || val != "sha-2" {
+		t.Fatalf("GetSyncState = %q, %v", val, err)
+	}
+
+	jA, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeIngestSource, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustExternalUntrusted, Summary: "PR Job A", PayloadJSON: `{"title":"A"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jB, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeIngestSource, SubmittedBy: "pat:o", Provider: "pat:o", AuthMethod: "pat",
+		TrustLevel: auth.TrustExternalUntrusted, Summary: "PR Job B", PayloadJSON: `{"title":"B"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.MarkJobAwaitingHuman(ctx, jA.ID, "server", "review/"+jA.ID, "", 0, "escalated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateJobPRMetadata(ctx, jA.ID, "review/"+jA.ID, "https://github.com/acme/wiki/pull/7", 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AdvanceJobPRCursors(ctx, jA.ID, 10, 20, 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SchedulePRRevision(ctx, jA.ID, `{"title":"A","pr_comments":[{"id":11}]}`, 11, 20, 30); err != nil {
+		t.Fatal(err)
+	}
+	revA, _, err := db.GetJob(ctx, jA.ID)
+	if err != nil || revA.JobType != JobTypePRRevision || revA.Status != StatusQueued || revA.PRRevisionCount != 1 || revA.LastPRReviewID != 11 {
+		t.Fatalf("SchedulePRRevision = %+v (%v)", revA, err)
+	}
+	// Cap reached -> StatusRevisionNeeded, still returned by ListHumanReviewJobs until merged or rejected!
+	if err := db.MarkJobRevisionCapReached(ctx, jA.ID, 15, 25, 35, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkJobAwaitingHuman(ctx, jB.ID, "server", "review/"+jB.ID, "https://github.com/acme/wiki/pull/8", 8, "escalated"); err != nil {
+		t.Fatal(err)
+	}
+
+	reviews, err := db.ListHumanReviewJobs(ctx)
+	if err != nil || len(reviews) != 2 {
+		t.Fatalf("expected 2 human review jobs (revision_needed + awaiting_human), got %+v (%v)", reviews, err)
+	}
+
+	if err := db.MarkJobMerged(ctx, jA.ID, "owner", "sha-merged"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkJobRejected(ctx, jB.ID, "owner", "out of scope"); err != nil {
+		t.Fatal(err)
+	}
+	afterReviews, err := db.ListHumanReviewJobs(ctx)
+	if err != nil || len(afterReviews) != 0 {
+		t.Fatalf("expected 0 open human review jobs after merge/reject, got %+v (%v)", afterReviews, err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/server"
+	"github.com/chhamilton/lectern/internal/state"
 )
 
 func execRun(t *testing.T, args ...string) (int, string, string) {
@@ -313,5 +315,133 @@ func TestM2CLITokenIngestAndWorkerOnce(t *testing.T) {
 		"--once",
 	); code != 0 || !strings.Contains(out, "handled=true") {
 		t.Fatalf("cli worker --once failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
+	ctx := context.Background()
+
+	// Usage / validation errors on `lectern review`.
+	for _, badArgs := range [][]string{
+		{"review"},
+		{"review", "bogus"},
+		{"review", "diff"},
+		{"review", "approve"},
+		{"review", "reject"},
+		{"review", "list", "--server", "http://127.0.0.1:9"},
+	} {
+		if code, _, _ := execRun(t, badArgs...); code == 0 {
+			t.Fatalf("expected error for %v", badArgs)
+		}
+	}
+
+	pubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = pubLn.Close()
+		t.Fatal(err)
+	}
+	pubAddr := pubLn.Addr().String()
+	wrkAddr := wrkLn.Addr().String()
+
+	dataDir := t.TempDir()
+	inst, err := server.New(ctx, server.Config{
+		DataDir:             dataDir,
+		PublicAddr:          pubAddr,
+		WorkerAddr:          wrkAddr,
+		PublicBaseURL:       "http://" + pubAddr,
+		WorkerSecret:        "rev-cli-sec",
+		AutoGenerateSelfTLS: true,
+	})
+	if err != nil {
+		_ = pubLn.Close()
+		_ = wrkLn.Close()
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	srvCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- inst.ServeListeners(srvCtx, pubLn, wrkLn) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Empty review list in local --data-dir mode.
+	if code, out, errOut := execRun(t, "review", "list", "--data-dir", dataDir); code != 0 || !strings.Contains(out, "no Tier C changes") {
+		t.Fatalf("empty review list failed: %d %q %q", code, out, errOut)
+	}
+
+	// Mint wiki:admin PAT for remote --server mode.
+	adminTok, _, err := inst.StateDB.CreatePAT(ctx, state.CreatePATOpts{
+		Label: "cli-admin", Scopes: []string{"wiki:admin"}, TrustLevel: "owner_trusted",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed two Tier C review branches & awaiting_human jobs (one approved via --server, one rejected via --data-dir).
+	headSHA, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	seedTierC := func(slug, title string) string {
+		job, _, err := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+			JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat:owner", AuthMethod: "pat",
+			TrustLevel: "owner_trusted", Summary: title, TargetPaths: []string{"wiki/concepts/" + slug + ".md"},
+			PayloadJSON: fmt.Sprintf(`{"summary":%q}`, title), BaseCommit: headSHA,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wt := filepath.Join(inst.Config.WorktreesRoot, job.ID)
+		if err := inst.Coordinator.Repo.CreateWorktree(ctx, wt, "review/"+job.ID, headSHA); err != nil {
+			t.Fatal(err)
+		}
+		hdr, _ := markdown.CanonicalizeWikiFrontmatter(&markdown.WikiFrontmatter{
+			Aliases: []string{}, Created: "2026-12-31", Sources: []string{},
+			Status: "stub", Summary: title + " summary.", Tags: []string{"cli"}, Title: title, Type: "concept", Updated: "2026-12-31",
+		})
+		_ = markdown.WriteFileAtomic(filepath.Join(wt, "wiki/concepts/"+slug+".md"), append(hdr, []byte("# "+title+"\n\nTier C body.\n")...))
+		if _, err := inst.Coordinator.Repo.CommitAll(ctx, wt, "wiki(review): "+title+"\n\nReview-Tier: C\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := inst.StateDB.MarkJobAwaitingHuman(ctx, job.ID, "server", "review/"+job.ID, "", 0, "tier c test"); err != nil {
+			t.Fatal(err)
+		}
+		return job.ID
+	}
+
+	idApprove := seedTierC("cli-approve", "CLI Approve Topic")
+	idReject := seedTierC("cli-reject", "CLI Reject Topic")
+
+	// 1. Remote `--server` + `--token` mode: list (--json & text), diff, and approve!
+	srvURL := "http://" + pubAddr
+	if code, out, errOut := execRun(t, "review", "list", "--server", srvURL, "--token", adminTok); code != 0 || !strings.Contains(out, idApprove) {
+		t.Fatalf("remote review list text failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "list", "--server", srvURL, "--token", adminTok, "--json"); code != 0 || !strings.Contains(out, idReject) {
+		t.Fatalf("remote review list json failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "diff", "--server", srvURL, "--token", adminTok, idApprove); code != 0 || !strings.Contains(out, "+Tier C body.") {
+		t.Fatalf("remote review diff failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "approve", "--server", srvURL, "--token", adminTok, "--json", idApprove); code != 0 || !strings.Contains(out, `"status": "merged"`) {
+		t.Fatalf("remote review approve failed: %d %s %s", code, out, errOut)
+	}
+
+	// 2. Direct `--data-dir` local mode: diff (--json), approve/reject!
+	if code, out, errOut := execRun(t, "review", "diff", "--data-dir", dataDir, "--json", idReject); code != 0 || !strings.Contains(out, "CLI Reject Topic") {
+		t.Fatalf("local review diff json failed: %d %s %s", code, out, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "reject", "--data-dir", dataDir, "--reason", "not needed", idReject); code != 0 || !strings.Contains(out, "rejected "+idReject) {
+		t.Fatalf("local review reject failed: %d %s %s", code, out, errOut)
+	}
+
+	// Also test local `--data-dir` approve path directly.
+	idLocalApp := seedTierC("cli-local-app", "CLI Local Approve")
+	if code, out, errOut := execRun(t, "review", "approve", "--data-dir", dataDir, idLocalApp); code != 0 || !strings.Contains(out, "approved and merged "+idLocalApp) {
+		t.Fatalf("local review approve failed: %d %s %s", code, out, errOut)
 	}
 }
