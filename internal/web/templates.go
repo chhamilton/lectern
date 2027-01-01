@@ -656,6 +656,7 @@ func parseWebTemplates() *template.Template {
       <dt>Effective Trust</dt><dd><code>{{.Job.TrustLevel}}</code>{{if .Job.ReviewTier}} (Tier {{.Job.ReviewTier}}){{end}}</dd>
       <dt>Attempts / Retries</dt><dd>attempts={{.Job.Attempts}}/{{.Job.MaxAttempts}}, t1_retries={{.Job.T1Retries}}, review_attempts={{.Job.ReviewAttempts}}</dd>
       {{if .Job.Summary}}<dt>Summary</dt><dd>{{.Job.Summary}}</dd>{{end}}
+      {{if .Job.ReviewNotes}}<dt>Review Notes</dt><dd>{{.Job.ReviewNotes}}</dd>{{end}}
       {{if .Job.TargetPaths}}<dt>Target Paths</dt><dd>{{range .Job.TargetPaths}}<code>{{.}}</code> {{end}}</dd>{{end}}
       {{if .Job.PRURL}}<dt>Pull Request</dt><dd><a href="{{.Job.PRURL}}" rel="noopener noreferrer">#{{.Job.PRNumber}}</a></dd>{{end}}
       {{if .Job.LastError}}<dt>Last Error</dt><dd><code>{{.Job.LastError}}</code></dd>{{end}}

@@ -607,11 +607,14 @@ func TestM4WebAuditRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := stDB.MarkJobAwaitingHuman(ctx, jobRec.ID, "server", "review/"+jobRec.ID, "https://github.com/acme/wiki/pull/1", 1, "blocker: contradictory claim"); err != nil {
+		t.Fatal(err)
+	}
 	jobDetailRec := httptest.NewRecorder()
 	jobDetailReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs/"+jobRec.ID, nil)
 	h.ServeHTTP(jobDetailRec, jobDetailReq)
-	if jobDetailRec.Code != http.StatusOK || !strings.Contains(jobDetailRec.Body.String(), "enqueued") {
-		t.Fatalf("M4-P1-6: expected /admin/jobs/{id} detail page with job_events, got %d:\n%s", jobDetailRec.Code, jobDetailRec.Body.String())
+	if jobDetailRec.Code != http.StatusOK || !strings.Contains(jobDetailRec.Body.String(), "enqueued") || !strings.Contains(jobDetailRec.Body.String(), "Review Notes") || !strings.Contains(jobDetailRec.Body.String(), "blocker: contradictory claim") {
+		t.Fatalf("M4-P1-6: expected /admin/jobs/{id} detail page with job_events and ReviewNotes, got %d:\n%s", jobDetailRec.Code, jobDetailRec.Body.String())
 	}
 	missJobRec := httptest.NewRecorder()
 	missJobReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs/missing-id", nil)

@@ -348,6 +348,18 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if revJobOut := mustCall(revSess2, "worktree_get_job", map[string]any{}); !strings.Contains(revJobOut, "Tier B reviewer") {
 		t.Fatalf("expected reviewer instructions, got %s", revJobOut)
 	}
+	revInst := roleInstructionsFor(auth.RoleReviewer, state.JobTypeIngestSource, auth.TrustExternalUntrusted)
+	for _, want := range []string{
+		`trust_level=external_untrusted is why Tier B was invoked`,
+		`Default to "verdict":"approve"`,
+		`"severity":"warn"`,
+		`Reserve "verdict":"escalate_human" strictly for "severity":"blocker"`,
+		`prompt-injection artifacts`,
+	} {
+		if !strings.Contains(revInst, want) {
+			t.Fatalf("expected calibrated reviewer instructions to contain %q, got %s", want, revInst)
+		}
+	}
 	compTok3, _, _ := sessions.Mint(jobRec.ID, "w-comp3", auth.RoleCompiler, wtPath, time.Now().Add(time.Minute), 20)
 	compSess3 := connectWithToken(compTok3)
 	defer compSess3.Close()

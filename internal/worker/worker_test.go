@@ -157,8 +157,10 @@ if [ ! -f "$HOME/.gemini/oauth_creds.json" ]; then echo "missing seeded oauth_cr
 if [ -d "$HOME/.gemini/plugins" ]; then echo "host plugins leaked into isolated HOME" >&2; exit 1; fi
 if grep -q "host-evil" "$HOME/.gemini/config/mcp_config.json"; then echo "host mcp_config leaked" >&2; exit 1; fi
 if ! grep -q "lectern-worker" "$HOME/.gemini/config/mcp_config.json"; then echo "missing lectern-worker in mcp_config.json" >&2; exit 1; fi
-if ! grep -q "mcp_tool(lectern-worker/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing mcp_tool allowlist in settings.json" >&2; exit 1; fi
+if ! grep -q "mcp(lectern-worker/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing mcp allowlist in settings.json" >&2; exit 1; fi
+if ! grep -q "read_file($HOME/.gemini/antigravity-cli/mcp/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing mcp schema read_file allowlist in settings.json" >&2; exit 1; fi
 if ! grep -q "command(\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing command(*) deny in settings.json" >&2; exit 1; fi
+if ! grep -q "read_file(/etc/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing read_file(/etc/*) deny in settings.json" >&2; exit 1; fi
 # Verify CLI flags contain stream-json stdin/stdout, --no-server, --mode auto, --sandbox, --disable-slash-commands, --json-schema
 case "$*" in
   *"--input-format stream-json"*"--output-format stream-json"*"--no-server"*"--mode auto"*"--sandbox"*"--disable-slash-commands"*"--model gemini-2.5-pro"*"--effort high"*"--json-schema"*) ;;
@@ -634,6 +636,28 @@ func TestExtractHarnessJSONStreamAndCombinedCABundle(t *testing.T) {
 	// 3. Direct status=ERROR object returns error message.
 	if _, err := extractHarnessJSON([]byte(`{"status":"ERROR","error":"direct boom"}`)); err == nil || !strings.Contains(err.Error(), "direct boom") {
 		t.Fatalf("expected direct boom error, got %v", err)
+	}
+
+	// 3b. Top-level and nested result.denied_actions fail loudly instead of silently succeeding.
+	if _, err := extractHarnessJSON([]byte(`{"status":"SUCCESS","denied_actions":[{"action":"mcp","display_name":"McpTool"}]}`)); err == nil || !strings.Contains(err.Error(), "headless tool actions denied: mcp") {
+		t.Fatalf("expected top-level denied_actions error, got %v", err)
+	}
+	if _, err := extractHarnessJSON([]byte("{\"event\":\"init\"}\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"denied_actions\":[{\"display_name\":\"ReadFile\"}]}}")); err == nil || !strings.Contains(err.Error(), "headless tool actions denied: ReadFile") {
+		t.Fatalf("expected nested result.denied_actions error, got %v", err)
+	}
+	if _, err := extractHarnessJSON([]byte(`{"status":"SUCCESS","denied_actions":[{}]}`)); err == nil || !strings.Contains(err.Error(), "headless tool actions denied") {
+		t.Fatalf("expected generic denied_actions error for empty entry, got %v", err)
+	}
+
+	// 3c. HarnessAgy reviewer returning empty stdout fails loudly instead of escalating with empty verdict.
+	emptyAgy := filepath.Join(t.TempDir(), "empty-agy")
+	if err := os.WriteFile(emptyAgy, []byte("#!/bin/sh\ncat >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&CommandExecutor{Harness: HarnessAgy, AgyBinary: emptyAgy}).ExecuteTurn(context.Background(), TurnInput{
+		JobID: "j-empty-rev", JobType: state.JobTypeIngestSource, Phase: state.PhaseReview, Role: auth.RoleReviewer,
+	}); err == nil || !strings.Contains(err.Error(), "reviewer harness returned empty structured output") {
+		t.Fatalf("expected empty reviewer output error, got %v", err)
 	}
 
 	// 4. Empty and non-JSON stdout return nil, nil.

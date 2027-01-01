@@ -239,19 +239,28 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 	}
 
 	// 3. Harness-native $HOME/.gemini/antigravity-cli/settings.json enforcing non-interactive
-	// tool approval exclusively for mcp_tool(lectern-worker/*) while denying local shell/file/URL tools.
+	// tool approval exclusively for mcp(lectern-worker/*) and reading agy's generated MCP tool
+	// schemas under antigravity-cli/mcp/* while denying shell, write/edit, URL, and host file reads.
 	agySettingsPath := filepath.Join(agyCLIDir, "settings.json")
 	agySettingsDoc := map[string]any{
 		"permissions": map[string]any{
 			"allow": []string{
-				"mcp_tool(lectern-worker/*)",
+				"mcp(lectern-worker/*)",
+				"read_file(" + filepath.Join(agyCLIDir, "mcp") + "/*)",
 			},
 			"deny": []string{
 				"command(*)",
-				"read_file(*)",
 				"write_file(*)",
 				"edit_file(*)",
 				"read_url(*)",
+				"read_file(/etc/*)",
+				"read_file(/var/*)",
+				"read_file(/home/*)",
+				"read_file(/root/*)",
+				"read_file(/proc/*)",
+				"read_file(/sys/*)",
+				"read_file(" + agyCfgDir + "/*)",
+				"read_file(" + filepath.Join(agyCLIDir, "antigravity-oauth-token*") + ")",
 			},
 		},
 	}
@@ -343,6 +352,9 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 			return nil, fmt.Errorf("harness failed: %w", xerr)
 		}
 		agentJSON = extracted
+	}
+	if harness == HarnessAgy && in.Role == "reviewer" && len(agentJSON) == 0 {
+		return nil, errors.New("reviewer harness returned empty structured output")
 	}
 
 	var parsed struct {
@@ -486,13 +498,40 @@ func extractHarnessJSON(raw []byte) (json.RawMessage, error) {
 	return unwrapHarnessJSON(selected), nil
 }
 
+type deniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
+}
+
+func formatDeniedActions(actions []deniedAction) string {
+	if len(actions) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(actions))
+	for _, a := range actions {
+		name := strings.TrimSpace(a.Action)
+		if name == "" {
+			name = strings.TrimSpace(a.DisplayName)
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return "headless tool actions denied"
+	}
+	return "headless tool actions denied: " + strings.Join(names, ", ")
+}
+
 func extractEnvelopeError(raw []byte) string {
 	var env struct {
-		Status string `json:"status"`
-		Error  string `json:"error"`
-		Result struct {
-			Status string `json:"status"`
-			Error  string `json:"error"`
+		Status        string         `json:"status"`
+		Error         string         `json:"error"`
+		DeniedActions []deniedAction `json:"denied_actions"`
+		Result        struct {
+			Status        string         `json:"status"`
+			Error         string         `json:"error"`
+			DeniedActions []deniedAction `json:"denied_actions"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -503,6 +542,12 @@ func extractEnvelopeError(raw []byte) string {
 	}
 	if strings.EqualFold(env.Result.Status, "ERROR") && strings.TrimSpace(env.Result.Error) != "" {
 		return strings.TrimSpace(env.Result.Error)
+	}
+	if msg := formatDeniedActions(env.DeniedActions); msg != "" {
+		return msg
+	}
+	if msg := formatDeniedActions(env.Result.DeniedActions); msg != "" {
+		return msg
 	}
 	return ""
 }
