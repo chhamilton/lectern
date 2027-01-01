@@ -760,4 +760,36 @@ func TestScheduleOwnerReviewRevisionAndSecretQuarantine(t *testing.T) {
 	if evQ[len(evQ)-1].EventType != "t1_secret_quarantined" {
 		t.Fatalf("expected t1_secret_quarantined event, got %+v", evQ[len(evQ)-1])
 	}
+
+	// RequeueFailedJob: missing -> ErrNotFound; failed -> queued/compile with cleared metadata + requeued event; non-failed -> ErrLeaseConflict.
+	if _, err := db.RequeueFailedJob(ctx, "nonexistent-job", "owner"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing RequeueFailedJob, got %v", err)
+	}
+	_, _ = db.Writer.ExecContext(ctx, `UPDATE jobs SET review_tier='C', review_notes='esc', pr_branch='review/x', pr_number=9, pr_url='https://example.com/9', result_commit='abc', attempts=3, t1_retries=2, review_attempts=1 WHERE id=?`, j1.ID)
+	rq, err := db.RequeueFailedJob(ctx, j1.ID, "oidc:owner@example.com")
+	if err != nil {
+		t.Fatalf("RequeueFailedJob failed: %v", err)
+	}
+	if rq.Status != StatusQueued || rq.Phase != PhaseCompile || rq.LastError != "" || rq.ReviewTier != "" || rq.ReviewNotes != "" || rq.PRBranch != "" || rq.PRNumber != 0 || rq.PRURL != "" || rq.ResultCommit != "" || rq.Attempts != 0 || rq.T1Retries != 0 || rq.ReviewAttempts != 0 {
+		t.Fatalf("expected clean queued/compile job after RequeueFailedJob, got %+v", rq)
+	}
+	_, evAfter, _ := db.GetJob(ctx, j1.ID)
+	if last := evAfter[len(evAfter)-1]; last.EventType != "requeued" || last.Actor != "oidc:owner@example.com" || !strings.Contains(last.Detail, "T1-SECRET") {
+		t.Fatalf("unexpected requeued audit event: %+v", last)
+	}
+	if _, err := db.RequeueFailedJob(ctx, j1.ID, "owner"); !errors.Is(err, ErrLeaseConflict) {
+		t.Fatalf("expected ErrLeaseConflict on non-failed RequeueFailedJob, got %v", err)
+	}
+	reClaimed, err := db.ClaimNextJob(ctx, ClaimOpts{WorkerID: "w-rq", Roles: []string{"compile"}, LeaseDuration: time.Minute})
+	if err != nil || reClaimed == nil || reClaimed.ID != j1.ID {
+		t.Fatalf("expected requeued job claimable, got %+v (%v)", reClaimed, err)
+	}
+	closedDB, err := Open(ctx, filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closedDB.Close()
+	if _, err := closedDB.RequeueFailedJob(ctx, j1.ID, "owner"); err == nil {
+		t.Fatal("expected error from RequeueFailedJob on closed DB")
+	}
 }

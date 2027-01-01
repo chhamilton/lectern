@@ -131,11 +131,22 @@ LECTERN_GITHUB_TOKEN="$GITHUB_TOKEN" ./bin/lectern adopt \
 
 ---
 
+## Agent Prompts & Skill
+
+Reusable, topology-independent agent instructions are shipped both in the repository and on the authenticated Web UI at `/agents` (with your server's `PublicBaseURL` automatically filled in):
+
+- [skills/lectern-wiki/SKILL.md](skills/lectern-wiki/SKILL.md) — full skill file covering MCP read/write tools, resources, `pending_changes`, provenance rules, and `T1-SECRET` guardrails (downloadable at `/agents/skill.md`).
+- [docs/prompts/agent-system-prompt.md](docs/prompts/agent-system-prompt.md) — drop-in system prompt / custom instructions for Gemini Gems, Claude Projects, ChatGPT Custom Instructions, or local agent rules.
+- [docs/prompts/chat-distillation-prompt.md](docs/prompts/chat-distillation-prompt.md) — copy-paste prompt to distill durable knowledge from an existing chat thread into the wiki.
+
+---
+
 ## Testing & Quality Gates
 
 ```sh
-make lint         # go vet ./...
-make test         # go test -race ./... + >=84% per-package isolated & >=85% module coverage gates
-make check-leaks  # secret, token, and private-network literal scan
-make test-e2e     # multi-container Docker E2E suite (M1-M5 lifecycle, worker TLS, OIDC + OAuth 2.1 + Web UI, consolidation, blob GC, backup/restore)
+make lint           # go vet ./...
+make test           # go test -race ./... + >=84% per-package isolated & >=85% module coverage gates
+make test-frontend  # node --test tests/frontend/prefs.test.mjs
+make check-leaks    # secret, token, and private-network literal scan
+make test-e2e       # multi-container Docker E2E suite (M1-M5 lifecycle, worker TLS, OIDC + OAuth 2.1 + Web UI, consolidation, blob GC, backup/restore)
 ```

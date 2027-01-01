@@ -1,4 +1,4 @@
-.PHONY: build lint test docker-build docker-push test-e2e check-leaks clean
+.PHONY: build lint test test-frontend docker-build docker-push test-e2e check-leaks clean
 
 BINARY      ?= bin/lectern
 IMAGE       ?= lectern:e2e-test
@@ -22,6 +22,9 @@ test:
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$$3); print $$3}'); \
 		echo "Full-module statement coverage: $${total}%"; \
 		awk -v t="$$total" 'BEGIN { if (t + 0 < 85.0) { printf "ERROR: Full-module coverage %.1f%% < 85.0%%\n", t; exit 1 } }'
+
+test-frontend:
+	node --test tests/frontend/prefs.test.mjs
 
 docker-build:
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .

@@ -2,124 +2,6 @@ package web
 
 import "html/template"
 
-const staticAppCSS = `:root {
-  --bg: #0f1419;
-  --panel: #161d24;
-  --border: #283340;
-  --text: #e6edf3;
-  --muted: #93a1b0;
-  --accent: #4da3ff;
-  --danger: #e5534b;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --code-bg: #1f2933;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.55;
-}
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-code, pre {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  background: var(--code-bg);
-  border-radius: 4px;
-}
-code { padding: 0.15rem 0.35rem; font-size: 0.9em; }
-pre { padding: 0.9rem; overflow-x: auto; border: 1px solid var(--border); }
-pre code { padding: 0; background: transparent; }
-.topbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.75rem 1.25rem;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-}
-.topbar-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
-.brand { font-weight: 700; font-size: 1.05rem; color: var(--text); }
-.search-inline { display: flex; gap: 0.4rem; }
-.container { max-width: 1120px; margin: 1.5rem auto; padding: 0 1.25rem; }
-.container.narrow { max-width: 640px; }
-.card {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 1.25rem;
-  margin-bottom: 1.25rem;
-}
-.stats-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.9rem; margin-bottom: 1.25rem; }
-.stat-box { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 0.9rem 1rem; }
-.stat-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.stat-val { font-size: 1.45rem; font-weight: 700; margin-top: 0.2rem; }
-.meta-grid { display: grid; grid-template-columns: 160px 1fr; gap: 0.45rem 0.9rem; margin: 0.75rem 0; }
-.meta-grid dt { color: var(--muted); font-weight: 600; }
-.meta-grid dd { margin: 0; word-break: break-all; }
-.badge {
-  display: inline-block;
-  padding: 0.12rem 0.5rem;
-  border-radius: 999px;
-  font-size: 0.78rem;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  margin-right: 0.3rem;
-}
-.badge.ok { border-color: var(--ok); color: var(--ok); }
-.badge.warn { border-color: var(--warn); color: var(--warn); }
-.badge.danger { border-color: var(--danger); color: var(--danger); }
-input[type="text"], input[type="search"], select {
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0.42rem 0.65rem;
-  font-size: 0.92rem;
-}
-.form-grid { display: grid; gap: 0.75rem; max-width: 620px; }
-.form-row { display: flex; flex-direction: column; gap: 0.25rem; }
-.form-row label { font-size: 0.85rem; color: var(--muted); font-weight: 600; }
-.actions-row { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin-top: 0.75rem; }
-.inline-form { display: inline; margin: 0; }
-.btn {
-  cursor: pointer;
-  background: var(--code-bg);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0.42rem 0.85rem;
-  font-size: 0.9rem;
-}
-.btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
-.btn.danger { background: #8b2621; border-color: var(--danger); color: #fff; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
-.data-table th, .data-table td { text-align: left; padding: 0.55rem 0.65rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-.data-table th { color: var(--muted); font-weight: 600; }
-.alert { padding: 0.85rem 1rem; border-radius: 6px; border: 1px solid var(--ok); background: rgba(63,185,80,0.1); margin-bottom: 1rem; }
-.alert.warn { border-color: var(--warn); background: rgba(210,153,34,0.1); }
-.prose table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
-.prose th, .prose td { border: 1px solid var(--border); padding: 0.45rem 0.65rem; }
-.muted { color: var(--muted); }
-`
-
-const staticAppJS = `(function () {
-  "use strict";
-  document.addEventListener("submit", function (ev) {
-    var form = ev.target;
-    if (form && form.dataset && form.dataset.confirm) {
-      if (!window.confirm(form.dataset.confirm)) {
-        ev.preventDefault();
-      }
-    }
-  });
-})();
-`
-
 func parseWebTemplates() *template.Template {
 	t := template.New("root")
 
@@ -132,12 +14,18 @@ func parseWebTemplates() *template.Template {
     <a href="/admin/jobs">Queue</a>
     <a href="/admin/tokens">Tokens</a>
     <a href="/admin/clients">OAuth Clients</a>
+    <a href="/agents">Agents</a>
   </nav>
   <div class="topbar-nav">
     <form method="get" action="/search" class="search-inline">
       <input type="search" name="q" placeholder="Search wiki..." value="{{.SearchQuery}}">
       <button type="submit" class="btn">Search</button>
     </form>
+    <select class="theme-select" data-theme-select aria-label="Color theme" title="Color theme">
+      <option value="system">Theme: System</option>
+      <option value="light">Theme: Light</option>
+      <option value="dark">Theme: Dark</option>
+    </select>
     {{if .CSRFToken}}
     <form method="post" action="/auth/logout" class="inline-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -154,6 +42,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign In — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 </head>
 <body>
 <main class="container narrow">
@@ -177,6 +66,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lectern Wiki</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -202,6 +92,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -250,6 +141,8 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Search: {{.Nav.SearchQuery}} — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
+<script src="/static/app.js" defer></script>
 </head>
 <body>
 {{template "nav" .Nav}}
@@ -285,6 +178,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tier C Human Reviews — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -323,6 +217,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Review {{.Diff.ChangeID}} — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -396,6 +291,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Personal Access Tokens — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -403,8 +299,11 @@ func parseWebTemplates() *template.Template {
 <main class="container">
   {{if .CreatedToken}}
   <div class="alert">
-    <strong>New PAT Created (copy now — shown only once):</strong><br>
-    <code>{{.CreatedToken}}</code>
+    <strong>New PAT Created (copy now — shown only once):</strong>
+    <div class="actions-row">
+      <code id="created-pat">{{.CreatedToken}}</code>
+      <button type="button" class="btn" data-copy-target="created-pat">Copy</button>
+    </div>
   </div>
   {{end}}
   <section class="card">
@@ -461,6 +360,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OAuth 2.1 Clients — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -468,8 +368,11 @@ func parseWebTemplates() *template.Template {
 <main class="container">
   {{if .CreatedSecret}}
   <div class="alert">
-    <strong>OAuth Client Secret Generated (copy now — shown only once):</strong><br>
-    <code>{{.CreatedSecret}}</code>
+    <strong>OAuth Client Secret Generated (copy now — shown only once):</strong>
+    <div class="actions-row">
+      <code id="created-client-secret">{{.CreatedSecret}}</code>
+      <button type="button" class="btn" data-copy-target="created-client-secret">Copy</button>
+    </div>
   </div>
   {{end}}
   <section class="card">
@@ -545,6 +448,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Worker Queue — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -615,16 +519,30 @@ func parseWebTemplates() *template.Template {
     <h1>Worker Queue &amp; Recent Jobs</h1>
     {{if .Jobs}}
       <table class="data-table">
-        <thead><tr><th>Change ID</th><th>Type</th><th>Phase</th><th>Status</th><th>Summary</th><th>Created</th></tr></thead>
+        <thead><tr><th>Change ID</th><th>Type</th><th>Phase</th><th>Status</th><th>Summary</th><th>Created</th><th>Action</th></tr></thead>
         <tbody>
         {{range .Jobs}}
           <tr>
             <td><a href="/admin/jobs/{{.ID}}"><code>{{.ID}}</code></a></td>
             <td><code>{{.JobType}}</code></td>
             <td><code>{{.Phase}}</code></td>
-            <td><span class="badge">{{.Status}}</span></td>
+            <td>
+              {{if or (eq .Status "failed") (eq .Status "rejected")}}<span class="badge danger">{{.Status}}</span>
+              {{else if or (eq .Status "committed") (eq .Status "merged")}}<span class="badge ok">{{.Status}}</span>
+              {{else if or (eq .Status "awaiting_human") (eq .Status "revision_needed")}}<span class="badge warn">{{.Status}}</span>
+              {{else}}<span class="badge">{{.Status}}</span>{{end}}
+            </td>
             <td>{{.Summary}}</td>
             <td class="muted">{{.CreatedAt}}</td>
+            <td>
+              {{if eq .Status "failed"}}
+              <form method="post" action="/admin/jobs/{{.ID}}/requeue" class="inline-form" data-confirm="Requeue failed job {{.ID}} back to compile?">
+                <input type="hidden" name="csrf_token" value="{{$.Nav.CSRFToken}}">
+                <input type="hidden" name="return_to" value="list">
+                <button type="submit" class="btn">Requeue</button>
+              </form>
+              {{else}}—{{end}}
+            </td>
           </tr>
         {{end}}
         </tbody>
@@ -644,6 +562,8 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Job {{.Job.ID}} — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
+<script src="/static/app.js" defer></script>
 </head>
 <body>
 {{template "nav" .Nav}}
@@ -651,7 +571,14 @@ func parseWebTemplates() *template.Template {
   <section class="card">
     <h1>Job <code>{{.Job.ID}}</code></h1>
     <dl class="meta-grid">
-      <dt>Type / Phase / Status</dt><dd><code>{{.Job.JobType}}</code> · <code>{{.Job.Phase}}</code> · <span class="badge">{{.Job.Status}}</span></dd>
+      <dt>Type / Phase / Status</dt>
+      <dd>
+        <code>{{.Job.JobType}}</code> · <code>{{.Job.Phase}}</code> ·
+        {{if or (eq .Job.Status "failed") (eq .Job.Status "rejected")}}<span class="badge danger">{{.Job.Status}}</span>
+        {{else if or (eq .Job.Status "committed") (eq .Job.Status "merged")}}<span class="badge ok">{{.Job.Status}}</span>
+        {{else if or (eq .Job.Status "awaiting_human") (eq .Job.Status "revision_needed")}}<span class="badge warn">{{.Job.Status}}</span>
+        {{else}}<span class="badge">{{.Job.Status}}</span>{{end}}
+      </dd>
       <dt>Submitted By</dt><dd><code>{{.Job.SubmittedBy}}</code> ({{.Job.Provider}} / {{.Job.AuthMethod}})</dd>
       <dt>Effective Trust</dt><dd><code>{{.Job.TrustLevel}}</code>{{if .Job.ReviewTier}} (Tier {{.Job.ReviewTier}}){{end}}</dd>
       <dt>Attempts / Retries</dt><dd>attempts={{.Job.Attempts}}/{{.Job.MaxAttempts}}, t1_retries={{.Job.T1Retries}}, review_attempts={{.Job.ReviewAttempts}}</dd>
@@ -661,6 +588,14 @@ func parseWebTemplates() *template.Template {
       {{if .Job.PRURL}}<dt>Pull Request</dt><dd><a href="{{.Job.PRURL}}" rel="noopener noreferrer">#{{.Job.PRNumber}}</a></dd>{{end}}
       {{if .Job.LastError}}<dt>Last Error</dt><dd><code>{{.Job.LastError}}</code></dd>{{end}}
     </dl>
+    {{if eq .Job.Status "failed"}}
+    <div class="actions-row">
+      <form method="post" action="/admin/jobs/{{.Job.ID}}/requeue" class="inline-form" data-confirm="Requeue this failed job back to compile?">
+        <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+        <button type="submit" class="btn primary">Requeue Failed Job</button>
+      </form>
+    </div>
+    {{end}}
   </section>
   <section class="card">
     <h2>Job Event Log</h2>
@@ -686,6 +621,58 @@ func parseWebTemplates() *template.Template {
 </body>
 </html>`))
 
+	template.Must(t.New("agents").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Prompts &amp; Skill — Lectern</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+{{template "nav" .Nav}}
+<main class="container">
+  <section class="card">
+    <h1>Agent Prompts &amp; Skill</h1>
+    <p class="muted">Ready-to-paste instructions for MCP endpoint <code>{{.MCPURL}}</code>. All files are also distributed in the Lectern repository under <code>skills/lectern-wiki/</code> and <code>docs/prompts/</code>.</p>
+  </section>
+  <section class="card">
+    <div class="guide-header">
+      <h2>Agent System Prompt</h2>
+      <div class="actions-row">
+        <button type="button" class="btn primary" data-copy-target="guide-system-prompt">Copy</button>
+      </div>
+    </div>
+    <p class="muted">Paste into custom instructions, project prompts, or local agent rules.</p>
+    <pre class="guide-pre"><code id="guide-system-prompt">{{.SystemPrompt}}</code></pre>
+  </section>
+  <section class="card">
+    <div class="guide-header">
+      <h2>Skill File (<code>SKILL.md</code>)</h2>
+      <div class="actions-row">
+        <button type="button" class="btn primary" data-copy-target="guide-skill-md">Copy</button>
+        <a class="btn" href="/agents/skill.md">Download SKILL.md</a>
+      </div>
+    </div>
+    <p class="muted">Save as <code>skills/lectern-wiki/SKILL.md</code> in your agent configuration directory.</p>
+    <pre class="guide-pre"><code id="guide-skill-md">{{.SkillMarkdown}}</code></pre>
+  </section>
+  <section class="card">
+    <div class="guide-header">
+      <h2>Chat Context Distillation Prompt</h2>
+      <div class="actions-row">
+        <button type="button" class="btn primary" data-copy-target="guide-distill-prompt">Copy</button>
+      </div>
+    </div>
+    <p class="muted">Run inside an existing chat thread to distill durable knowledge into the wiki.</p>
+    <pre class="guide-pre"><code id="guide-distill-prompt">{{.DistillPrompt}}</code></pre>
+  </section>
+</main>
+</body>
+</html>`))
+
 	template.Must(t.New("consent").Parse(`<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -693,6 +680,7 @@ func parseWebTemplates() *template.Template {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Authorize Access — Lectern</title>
 <link rel="stylesheet" href="/static/app.css">
+<script src="/static/prefs.js"></script>
 </head>
 <body>
 <main class="container narrow">

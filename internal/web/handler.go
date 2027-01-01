@@ -58,6 +58,14 @@ var ErrReviewInvalidInput = errors.New("invalid review input")
 // ErrReviewConflict indicates a review state conflict (mapped to HTTP 409).
 var ErrReviewConflict = errors.New("review state conflict")
 
+// ErrJobConflict indicates a job state conflict (mapped to HTTP 409).
+var ErrJobConflict = errors.New("job state conflict")
+
+// JobAdminBackend provides owner-initiated job queue actions to the Web UI.
+type JobAdminBackend interface {
+	RequeueFailedJob(ctx context.Context, jobID, actor string) error
+}
+
 // ReviewBackend provides Tier C review operations to the Web UI.
 type ReviewBackend interface {
 	ListReviews(ctx context.Context) ([]ReviewItem, error)
@@ -92,6 +100,7 @@ type Config struct {
 	OAuthServer    *oauth.Server
 	Reviews        ReviewBackend
 	Consolidation  ConsolidationBackend
+	JobAdmin       JobAdminBackend
 	Sessions       SessionAuthenticator
 }
 
@@ -130,12 +139,17 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /static/app.css", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=300")
-		_, _ = w.Write([]byte(staticAppCSS))
+		_, _ = w.Write(staticAppCSS)
+	})
+	h.mux.HandleFunc("GET /static/prefs.js", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write(staticPrefsJS)
 	})
 	h.mux.HandleFunc("GET /static/app.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=300")
-		_, _ = w.Write([]byte(staticAppJS))
+		_, _ = w.Write(staticAppJS)
 	})
 
 	h.mux.HandleFunc("GET /login", h.handleLoginView)
@@ -145,6 +159,8 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /schema/{path...}", h.requireOwnerGET(h.handleRepoDoc("schema")))
 	h.mux.HandleFunc("GET /blobs/sha256/{hash}", h.requireOwnerGET(h.handleBlobImage))
 	h.mux.HandleFunc("GET /search", h.requireOwnerGET(h.handleSearch))
+	h.mux.HandleFunc("GET /agents", h.requireOwnerGET(h.handleAgentsView))
+	h.mux.HandleFunc("GET /agents/skill.md", h.requireOwnerGET(h.handleAgentsSkillDownload))
 
 	h.mux.HandleFunc("GET /reviews", h.requireOwnerGET(h.handleReviewsList))
 	h.mux.HandleFunc("GET /reviews/{id}", h.requireOwnerGET(h.handleReviewDetail))
@@ -154,6 +170,7 @@ func (h *Handler) registerRoutes() {
 
 	h.mux.HandleFunc("GET /admin/jobs", h.requireOwnerGET(h.handleJobsList))
 	h.mux.HandleFunc("GET /admin/jobs/{id}", h.requireOwnerGET(h.handleJobDetail))
+	h.mux.HandleFunc("POST /admin/jobs/{id}/requeue", h.requireOwnerPOST(h.handleRequeueJob))
 	h.mux.HandleFunc("POST /admin/consolidate", h.requireOwnerPOST(h.handleRunConsolidation))
 	h.mux.HandleFunc("POST /admin/consolidate/unquarantine", h.requireOwnerPOST(h.handleUnquarantineConsolidation))
 	h.mux.HandleFunc("GET /admin/tokens", h.requireOwnerGET(h.handleTokensView("")))
@@ -584,6 +601,51 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 		"Job":    job,
 		"Events": events,
 	})
+}
+
+func (h *Handler) handleAgentsView(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
+	h.renderHTML(w, http.StatusOK, "agents", map[string]any{
+		"Nav":           h.buildNav(r.Context(), sv, ""),
+		"MCPURL":        resolvePublicMCPURL(h.cfg.PublicBaseURL),
+		"SystemPrompt":  renderGuide(embeddedAgentSystemPrompt, h.cfg.PublicBaseURL),
+		"SkillMarkdown": renderGuide(embeddedSkillMD, h.cfg.PublicBaseURL),
+		"DistillPrompt": renderGuide(embeddedChatDistillPrompt, h.cfg.PublicBaseURL),
+	})
+}
+
+func (h *Handler) handleAgentsSkillDownload(w http.ResponseWriter, _ *http.Request, _ *auth.SessionView, _ *auth.Principal) {
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="SKILL.md"`)
+	_, _ = io.WriteString(w, renderGuide(embeddedSkillMD, h.cfg.PublicBaseURL))
+}
+
+func (h *Handler) handleRequeueJob(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, p *auth.Principal) {
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	var err error
+	if h.cfg.JobAdmin != nil {
+		err = h.cfg.JobAdmin.RequeueFailedJob(r.Context(), jobID, p.ActorID)
+	} else if h.cfg.StateDB != nil {
+		_, err = h.cfg.StateDB.RequeueFailedJob(r.Context(), jobID, p.ActorID)
+	} else {
+		http.Error(w, "job queue unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, state.ErrNotFound):
+			http.NotFound(w, r)
+		case errors.Is(err, ErrJobConflict), errors.Is(err, state.ErrLeaseConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	if r.PostFormValue("return_to") == "list" {
+		http.Redirect(w, r, "/admin/jobs", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/admin/jobs/"+url.PathEscape(jobID), http.StatusSeeOther)
 }
 
 func (h *Handler) handleTokensView(createdRaw string) authedHandler {

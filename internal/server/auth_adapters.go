@@ -175,3 +175,15 @@ func (a *webConsolidationAdapter) UnquarantineTarget(ctx context.Context, target
 	_, err := a.db.ClearConsolidationQuarantine(ctx, targetKey)
 	return err
 }
+
+type webJobAdminAdapter struct {
+	coord *Coordinator
+}
+
+func (a *webJobAdminAdapter) RequeueFailedJob(ctx context.Context, jobID, actor string) error {
+	_, err := a.coord.RequeueFailedJob(ctx, jobID, actor)
+	if errors.Is(err, state.ErrLeaseConflict) {
+		return web.ErrJobConflict
+	}
+	return err
+}

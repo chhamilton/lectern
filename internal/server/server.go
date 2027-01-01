@@ -656,6 +656,7 @@ func buildPublicMux(
 		OAuthServer:    oauthServer,
 		Reviews:        &webReviewAdapter{coord: coord},
 		Consolidation:  &webConsolidationAdapter{planner: planner, db: stateDB, nowFn: cfg.Now},
+		JobAdmin:       &webJobAdminAdapter{coord: coord},
 		Sessions:       oidcHandler,
 	})
 	oauthServer.SetRenderConsent(webHandler.RenderConsent)

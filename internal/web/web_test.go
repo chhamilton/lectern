@@ -780,3 +780,213 @@ func TestWebUIConsolidationTriggerAndBatchTable(t *testing.T) {
 		t.Fatalf("expected 500 on unquarantine error, got %d", uqErr.Code)
 	}
 }
+
+type stubJobAdmin struct {
+	calls []string
+	err   error
+}
+
+func (s *stubJobAdmin) RequeueFailedJob(_ context.Context, jobID, actor string) error {
+	s.calls = append(s.calls, jobID+":"+actor)
+	return s.err
+}
+
+func TestWebUIPrefsAgentsGuidesParityAndRequeueFailedJob(t *testing.T) {
+	ctx := context.Background()
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+
+	// 1. Byte-for-byte parity between embedded guides and canonical repo docs/skill.
+	for embedded, repoRel := range map[string]string{
+		embeddedSkillMD:           "../../skills/lectern-wiki/SKILL.md",
+		embeddedAgentSystemPrompt: "../../docs/prompts/agent-system-prompt.md",
+		embeddedChatDistillPrompt: "../../docs/prompts/chat-distillation-prompt.md",
+	} {
+		disk, rerr := os.ReadFile(repoRel)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", repoRel, rerr)
+		}
+		if string(disk) != embedded {
+			t.Fatalf("embedded guide out of sync with %s", repoRel)
+		}
+	}
+	if got := renderGuide(guideHostPlaceholder+"/mcp", ""); got != guideHostPlaceholder+"/mcp" {
+		t.Fatalf("renderGuide empty base = %q", got)
+	}
+	if got := resolvePublicMCPURL(""); got != guideHostPlaceholder+"/mcp" {
+		t.Fatalf("resolvePublicMCPURL empty base = %q", got)
+	}
+
+	sess := &stubWebSession{
+		configured: true,
+		sess: &auth.SessionView{
+			Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-feat", ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}
+	h := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		Sessions:      sess,
+	})
+
+	// 2. /static/prefs.js served with strict CSP.
+	prefsRec := httptest.NewRecorder()
+	prefsReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/static/prefs.js", nil)
+	h.ServeHTTP(prefsRec, prefsReq)
+	if prefsRec.Code != http.StatusOK || prefsRec.Header().Get("Content-Security-Policy") != StrictCSPHeader || !strings.Contains(prefsRec.Body.String(), "LecternSettings") {
+		t.Fatalf("GET /static/prefs.js = %d csp=%q", prefsRec.Code, prefsRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 3. /agents and /agents/skill.md interpolate PublicBaseURL with strict CSP and no inline CSS/JS.
+	agentsRec := httptest.NewRecorder()
+	agentsReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/agents", nil)
+	h.ServeHTTP(agentsRec, agentsReq)
+	agentsHTML := agentsRec.Body.String()
+	for _, want := range []string{
+		"https://wiki.example.com/mcp",
+		`data-copy-target="guide-system-prompt"`,
+		`data-copy-target="guide-skill-md"`,
+		`data-copy-target="guide-distill-prompt"`,
+		`href="/agents/skill.md"`,
+		`data-theme-select`,
+		`<script src="/static/prefs.js"></script>`,
+	} {
+		if agentsRec.Code != http.StatusOK || !strings.Contains(agentsHTML, want) {
+			t.Fatalf("GET /agents missing %q (code=%d)", want, agentsRec.Code)
+		}
+	}
+	if strings.Contains(agentsHTML, "style=") || strings.Contains(agentsHTML, "<script>") {
+		t.Fatalf("GET /agents emitted inline style= or inline <script>")
+	}
+	if agentsRec.Header().Get("Content-Security-Policy") != StrictCSPHeader {
+		t.Fatalf("GET /agents missing StrictCSPHeader")
+	}
+
+	skillRec := httptest.NewRecorder()
+	skillReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/agents/skill.md", nil)
+	h.ServeHTTP(skillRec, skillReq)
+	if skillRec.Code != http.StatusOK ||
+		skillRec.Header().Get("Content-Disposition") != `attachment; filename="SKILL.md"` ||
+		!strings.Contains(skillRec.Body.String(), "https://wiki.example.com/mcp") {
+		t.Fatalf("GET /agents/skill.md = %d cd=%q", skillRec.Code, skillRec.Header().Get("Content-Disposition"))
+	}
+
+	// 4. Create one failed job (enqueued + claimed + quarantined) and one queued job to verify Requeue UI visibility & POST behavior.
+	jFailed, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "Boom job", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stDB.ClaimNextJob(ctx, state.ClaimOpts{WorkerID: "w-fail", Roles: []string{"compile"}, LeaseDuration: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stDB.MarkJobSecretQuarantined(ctx, jFailed.ID, "server", state.StatusFailed, "boom err", map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	jQueued, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "Still queued", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jobsRec := httptest.NewRecorder()
+	jobsReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs", nil)
+	h.ServeHTTP(jobsRec, jobsReq)
+	jobsHTML := jobsRec.Body.String()
+	if !strings.Contains(jobsHTML, "/admin/jobs/"+jFailed.ID+"/requeue") || strings.Contains(jobsHTML, "/admin/jobs/"+jQueued.ID+"/requeue") {
+		t.Fatalf("expected requeue form only for failed job on /admin/jobs:\n%s", jobsHTML)
+	}
+
+	failDetailRec := httptest.NewRecorder()
+	failDetailReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs/"+jFailed.ID, nil)
+	h.ServeHTTP(failDetailRec, failDetailReq)
+	if !strings.Contains(failDetailRec.Body.String(), "Requeue Failed Job") || !strings.Contains(failDetailRec.Body.String(), `<script src="/static/prefs.js"></script>`) {
+		t.Fatalf("expected Requeue Failed Job button & prefs.js on /admin/jobs/{id}")
+	}
+
+	// Verify prefs.js is included on /login, /, /search, and RenderConsent.
+	for _, p := range []string{"/", "/search?q=x"} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com"+p, nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `<script src="/static/prefs.js"></script>`) {
+			t.Fatalf("GET %s missing prefs.js script tag (code=%d)", p, rec.Code)
+		}
+	}
+	sess.sess = nil
+	loginRec := httptest.NewRecorder()
+	loginReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/login", nil)
+	h.ServeHTTP(loginRec, loginReq)
+	if !strings.Contains(loginRec.Body.String(), `<script src="/static/prefs.js"></script>`) {
+		t.Fatalf("/login missing prefs.js script tag")
+	}
+	consentRec := httptest.NewRecorder()
+	h.RenderConsent(consentRec, nil, oauth.ConsentData{ClientID: "c1", CSRFToken: "tok", ConsentToken: "ct"})
+	if !strings.Contains(consentRec.Body.String(), `<script src="/static/prefs.js"></script>`) {
+		t.Fatalf("RenderConsent missing prefs.js script tag")
+	}
+	sess.sess = &auth.SessionView{
+		Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-feat", ExpiresAt: time.Now().Add(time.Hour),
+	}
+
+	postRequeue := func(handler *Handler, id, csrf string, form url.Values) *httptest.ResponseRecorder {
+		form.Set("csrf_token", csrf)
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/jobs/"+id+"/requeue", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "https://wiki.example.com")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// CSRF, 404, 409, success (detail redirect), and success (list redirect via StateDB fallback).
+	if r := postRequeue(h, jFailed.ID, "bad", url.Values{}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 bad CSRF, got %d", r.Code)
+	}
+	if r := postRequeue(h, "missing-id", "csrf-feat", url.Values{}); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing job, got %d", r.Code)
+	}
+	if r := postRequeue(h, jQueued.ID, "csrf-feat", url.Values{}); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 non-failed job, got %d", r.Code)
+	}
+	if r := postRequeue(h, jFailed.ID, "csrf-feat", url.Values{}); r.Code != http.StatusSeeOther || r.Header().Get("Location") != "/admin/jobs/"+jFailed.ID {
+		t.Fatalf("expected 303 to detail page, got %d loc=%q", r.Code, r.Header().Get("Location"))
+	}
+	// Fail again directly in DB and verify return_to=list redirects to /admin/jobs.
+	if _, err := stDB.Writer.ExecContext(ctx, `UPDATE jobs SET status = ?, last_error = 'boom 2' WHERE id = ?`, state.StatusFailed, jFailed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r := postRequeue(h, jFailed.ID, "csrf-feat", url.Values{"return_to": {"list"}}); r.Code != http.StatusSeeOther || r.Header().Get("Location") != "/admin/jobs" {
+		t.Fatalf("expected 303 to /admin/jobs, got %d loc=%q", r.Code, r.Header().Get("Location"))
+	}
+
+	// 503 when neither JobAdmin nor StateDB is wired.
+	hNil := NewHandler(Config{RepoRoot: t.TempDir(), PublicBaseURL: "https://wiki.example.com", Sessions: sess})
+	if r := postRequeue(hNil, jFailed.ID, "csrf-feat", url.Values{}); r.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without queue backend, got %d", r.Code)
+	}
+
+	// Custom JobAdmin backend: conflict -> 409, unexpected error -> 500, ok -> 303.
+	ja := &stubJobAdmin{err: ErrJobConflict}
+	hJA := NewHandler(Config{RepoRoot: t.TempDir(), PublicBaseURL: "https://wiki.example.com", JobAdmin: ja, Sessions: sess})
+	if r := postRequeue(hJA, "j-1", "csrf-feat", url.Values{}); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on ErrJobConflict, got %d", r.Code)
+	}
+	ja.err = errors.New("db down")
+	if r := postRequeue(hJA, "j-1", "csrf-feat", url.Values{}); r.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on JobAdmin error, got %d", r.Code)
+	}
+	ja.err = nil
+	if r := postRequeue(hJA, "j-1", "csrf-feat", url.Values{}); r.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on JobAdmin success, got %d", r.Code)
+	}
+}

@@ -1620,3 +1620,43 @@ func TestPrepareClaimedJobInitialTurnContext(t *testing.T) {
 		t.Fatalf("expected oversized WorktreeDiffJSON omitted, got %d bytes", len(bigRevClaim.InitialContext.WorktreeDiffJSON))
 	}
 }
+
+func TestCoordinatorAndWebAdapterRequeueFailedJob(t *testing.T) {
+	ctx := context.Background()
+	inst, err := New(ctx, Config{DataDir: t.TempDir(), WorkerSecret: "sec", AutoGenerateSelfTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	j, _, err := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat:owner", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "Fail then requeue", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &webJobAdminAdapter{coord: inst.Coordinator}
+	if err := adapter.RequeueFailedJob(ctx, j.ID, "oidc:owner@example.com"); err == nil {
+		t.Fatal("expected conflict error when requeuing non-failed job")
+	}
+	if _, err := inst.StateDB.ClaimNextJob(ctx, state.ClaimOpts{WorkerID: "w-rq", Roles: []string{"compile"}, LeaseDuration: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.StateDB.MarkJobSecretQuarantined(ctx, j.ID, "server", state.StatusFailed, "boom", map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	sig := inst.Coordinator.waitJobSignal()
+	if err := adapter.RequeueFailedJob(ctx, j.ID, "oidc:owner@example.com"); err != nil {
+		t.Fatalf("webJobAdminAdapter.RequeueFailedJob failed: %v", err)
+	}
+	select {
+	case <-sig:
+	case <-time.After(time.Second):
+		t.Fatal("expected RequeueFailedJob to wake waiting workers")
+	}
+	got, _, err := inst.StateDB.GetJob(ctx, j.ID)
+	if err != nil || got.Status != state.StatusQueued || got.Phase != state.PhaseCompile {
+		t.Fatalf("expected requeued job queued/compile, got %+v (%v)", got, err)
+	}
+}

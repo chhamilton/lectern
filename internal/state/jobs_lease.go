@@ -453,6 +453,58 @@ func (db *DB) failOrRequeueLease(ctx context.Context, jobID, actor, expectedOwne
 	return newStatus, phase, nil
 }
 
+// RequeueFailedJob resets a terminal 'failed' job back to 'queued'/'compile', clearing prior
+// review/PR/error/attempt metadata and recording a 'requeued' audit event.
+// Returns ErrNotFound if missing or ErrLeaseConflict if the job is not currently 'failed'.
+func (db *DB) RequeueFailedJob(ctx context.Context, jobID, actor string) (*JobRecord, error) {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rec, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, jobID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if rec.Status != StatusFailed {
+		return nil, ErrLeaseConflict
+	}
+
+	now := FormatTimestamp(db.nowUTC())
+	res, err := tx.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = ?, phase = ?, review_tier = NULL, review_notes = NULL,
+		    pr_branch = NULL, pr_number = NULL, pr_url = NULL, result_commit = NULL,
+		    attempts = 0, t1_retries = 0, review_attempts = 0,
+		    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+		WHERE id = ? AND status = ?
+	`, StatusQueued, PhaseCompile, now, jobID, StatusFailed)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, ErrLeaseConflict
+	}
+	if err := insertEventTx(ctx, tx, jobID, "requeued", actor, marshalDetail(map[string]any{
+		"previous_status": StatusFailed,
+		"previous_error":  rec.LastError,
+	}), now); err != nil {
+		return nil, err
+	}
+	updated, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, jobID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 // ListInFlightLeases returns all currently active 'leased' and 'review_leased' jobs regardless of lease_expires
 // (used during server startup recovery when in-memory ephemeral tokens have been wiped).
 func (db *DB) ListInFlightLeases(ctx context.Context) ([]JobRecord, error) {

@@ -626,3 +626,13 @@ func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes 
 	}
 	return "A", ""
 }
+
+// RequeueFailedJob resets a failed job to queued/compile in state.db and wakes waiting workers.
+func (c *Coordinator) RequeueFailedJob(ctx context.Context, jobID, actor string) (*state.JobRecord, error) {
+	rec, err := c.StateDB.RequeueFailedJob(ctx, jobID, actor)
+	if err != nil {
+		return nil, err
+	}
+	c.notifyJobAvailable()
+	return rec, nil
+}

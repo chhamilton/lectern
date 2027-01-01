@@ -22,6 +22,8 @@ jobs:
         run: go vet ./...
       - name: Test with race detector and dual per-package + module coverage gates
         run: make test
+      - name: Frontend prefs tests
+        run: make test-frontend
       - name: Leakage check
         run: make check-leaks
 
