@@ -590,8 +590,8 @@ func TestM4WebAuditRegressions(t *testing.T) {
 		CSRFToken:    "csrf-reg",
 		ConsentToken: "sealed-tok-123",
 	})
-	if consentRec.Code != http.StatusOK || consentRec.Header().Get("Content-Security-Policy") != StrictCSPHeader || !strings.Contains(consentRec.Body.String(), "sealed-tok-123") {
-		t.Fatalf("RenderConsent = %d csp=%q body=%s", consentRec.Code, consentRec.Header().Get("Content-Security-Policy"), consentRec.Body.String())
+	if consentRec.Code != http.StatusOK || consentRec.Header().Get("Content-Security-Policy") != StrictCSPHeader || consentRec.Header().Get("Referrer-Policy") != "same-origin" || !strings.Contains(consentRec.Body.String(), "sealed-tok-123") {
+		t.Fatalf("RenderConsent = %d csp=%q rp=%q body=%s", consentRec.Code, consentRec.Header().Get("Content-Security-Policy"), consentRec.Header().Get("Referrer-Policy"), consentRec.Body.String())
 	}
 
 	// Enqueue job + check /admin/jobs/{id} renders job_events log (and missing job returns 404).

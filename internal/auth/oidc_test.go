@@ -744,3 +744,33 @@ func TestFailedAuthLimiterAndJobSessionTaint(t *testing.T) {
 		t.Fatal("statusRecorder.Unwrap must return underlying ResponseWriter")
 	}
 }
+
+func TestValidateBrowserMutationOriginNullWithSecFetchSite(t *testing.T) {
+	// Accept Origin: null ONLY when Sec-Fetch-Site: same-origin is set.
+	okReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+	okReq.Header.Set("Origin", "null")
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	if err := ValidateBrowserMutationOrigin(okReq, "https://wiki.example.com", nil); err != nil {
+		t.Fatalf("expected Origin: null with Sec-Fetch-Site: same-origin accepted, got %v", err)
+	}
+
+	// Reject Origin: null when Sec-Fetch-Site is missing, none, same-site, or cross-site.
+	for _, sfs := range []string{"", "none", "same-site", "cross-site"} {
+		req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+		req.Header.Set("Origin", "null")
+		if sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", sfs)
+		}
+		if err := ValidateBrowserMutationOrigin(req, "https://wiki.example.com", nil); err == nil {
+			t.Fatalf("expected Origin: null with Sec-Fetch-Site=%q rejected", sfs)
+		}
+	}
+
+	// Still reject malformed non-null Origin even when Sec-Fetch-Site: same-origin.
+	badReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+	badReq.Header.Set("Origin", "not-a-url")
+	badReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	if err := ValidateBrowserMutationOrigin(badReq, "https://wiki.example.com", nil); err == nil {
+		t.Fatal("expected malformed non-null Origin rejected even with Sec-Fetch-Site: same-origin")
+	}
+}

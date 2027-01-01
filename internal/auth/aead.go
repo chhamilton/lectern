@@ -150,10 +150,9 @@ func VerifyCSRF(expectedCSRF, providedCSRF string) bool {
 
 // ValidateBrowserMutationOrigin enforces Sec-Fetch-Site and Origin/Referer same-origin checks on state-changing browser POSTs.
 func ValidateBrowserMutationOrigin(r *http.Request, publicBaseURL string, allowedOrigins []string) error {
-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-		if sfs != "same-origin" {
-			return fmt.Errorf("cross-site browser request blocked (Sec-Fetch-Site=%s)", sfs)
-		}
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" {
+		return fmt.Errorf("cross-site browser request blocked (Sec-Fetch-Site=%s)", sfs)
 	}
 
 	allowed := make(map[string]struct{}, len(allowedOrigins)+1)
@@ -168,6 +167,9 @@ func ValidateBrowserMutationOrigin(r *http.Request, publicBaseURL string, allowe
 	}
 
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") && sfs == "same-origin" {
+			return nil
+		}
 		u, err := url.Parse(origin)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return errors.New("malformed Origin header")

@@ -24,7 +24,7 @@ func SetSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", StrictCSPHeader)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Referrer-Policy", "same-origin")
 }
 
 // MarkdownRenderer renders CommonMark/GFM Markdown into bluemonday-sanitized HTML without unsafe raw HTML

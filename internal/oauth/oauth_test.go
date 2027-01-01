@@ -450,10 +450,11 @@ func TestEmbeddedOAuth21EndToEndCIMDPKCERefreshReplayAndInstantRevocation(t *tes
 	as.HandleAuthorize(consentPageRec, bridgeReq)
 	if consentPageRec.Code != http.StatusOK ||
 		!strings.Contains(consentPageRec.Header().Get("Content-Security-Policy"), "img-src 'self'") ||
+		consentPageRec.Header().Get("Referrer-Policy") != "same-origin" ||
 		!strings.Contains(consentPageRec.Body.String(), "Claude AI") ||
 		!strings.Contains(consentPageRec.Body.String(), "claude.ai") {
-		t.Fatalf("unexpected consent HTML response: code=%d csp=%q body=%s",
-			consentPageRec.Code, consentPageRec.Header().Get("Content-Security-Policy"), consentPageRec.Body.String())
+		t.Fatalf("unexpected consent HTML response: code=%d csp=%q rp=%q body=%s",
+			consentPageRec.Code, consentPageRec.Header().Get("Content-Security-Policy"), consentPageRec.Header().Get("Referrer-Policy"), consentPageRec.Body.String())
 	}
 	consentTokMatch := regexp.MustCompile(`name="consent_token"\s+value="([^"]+)"`).FindStringSubmatch(consentPageRec.Body.String())
 	if len(consentTokMatch) != 2 {
