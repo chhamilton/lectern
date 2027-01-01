@@ -36,15 +36,34 @@ type ClaimRequest struct {
 	Roles    []string `json:"roles,omitempty"`
 }
 
+// TurnContext carries optional pre-loaded, sanitized context bundled on POST /internal/jobs/claim
+// to eliminate redundant initial MCP round-trips (worktree_get_job, worktree_read_file(SCHEMA.md),
+// worktree_list_files, and worktree_diff). Untrusted raw/ document bodies are NEVER placed here;
+// workers must still read raw/ sources via read_raw_source() for per-call nonce boundary framing
+// and session taint tracking.
+type TurnContext struct {
+	TrustLevel         string          `json:"trust_level,omitempty"`
+	BaseCommit         string          `json:"base_commit,omitempty"`
+	PRNumber           int             `json:"pr_number,omitempty"`
+	PRRevisionCount    int             `json:"pr_revision_count,omitempty"`
+	RoleInstructions   string          `json:"role_instructions,omitempty"`
+	JobMetadataJSON    json.RawMessage `json:"job_metadata_json,omitempty"`
+	SchemaMarkdown     string          `json:"schema_markdown,omitempty"`
+	WikiFiles          []string        `json:"wiki_files,omitempty"`
+	WikiFilesTruncated bool            `json:"wiki_files_truncated,omitempty"`
+	WorktreeDiffJSON   json.RawMessage `json:"worktree_diff_json,omitempty"`
+}
+
 // ClaimResponse is returned by POST /internal/jobs/claim when a job is leased (200 OK; 204 No Content when idle).
 type ClaimResponse struct {
-	JobID          string `json:"job_id"`
-	JobType        string `json:"job_type"`
-	Phase          string `json:"phase"`
-	Role           string `json:"role"`
-	EphemeralToken string `json:"ephemeral_token"`
-	LeaseExpires   string `json:"lease_expires"`
-	Deadline       string `json:"deadline"`
+	JobID          string       `json:"job_id"`
+	JobType        string       `json:"job_type"`
+	Phase          string       `json:"phase"`
+	Role           string       `json:"role"`
+	EphemeralToken string       `json:"ephemeral_token"`
+	LeaseExpires   string       `json:"lease_expires"`
+	Deadline       string       `json:"deadline"`
+	InitialContext *TurnContext `json:"initial_context,omitempty"`
 }
 
 // HeartbeatRequest is sent to POST /internal/jobs/{id}/heartbeat.

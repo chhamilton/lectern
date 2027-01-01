@@ -1453,3 +1453,170 @@ func TestV9Audit_P14_FastPathPatchSucceedsWithUntouchedLegacyError(t *testing.T)
 		t.Fatalf("ADOPT-P1-4: expected fast-path patch on valid page to succeed despite untouched legacy error, got out=%+v err=%v", out, err)
 	}
 }
+
+func TestPrepareClaimedJobInitialTurnContext(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(dataDir, "repo")
+	if _, err := index.BootstrapRepo(ctx, repoDir, false); err != nil {
+		t.Fatal(err)
+	}
+	goodBytes := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-01-01", Sources: []string{},
+		Status: "stub", Summary: "Initial entity.", Tags: []string{"ok"}, Title: "Initial Entity", Type: "entity", Updated: "2026-01-01",
+	}, "# Initial Entity\n\nBody.\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "wiki", "entities", "initial-entity.md"), goodBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "add", "-A")
+	runGitCmd(t, repoDir, "commit", "-m", "seed initial")
+
+	inst, err := New(ctx, Config{DataDir: dataDir, WorkerSecret: "sec", AutoGenerateSelfTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	headSHA, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+	rawRel := "raw/2026/12/src--deadbeef.md"
+	rawBody := "---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: pat:ext\ntitle: Src\ntrust_level: external_untrusted\n---\nSECRET_RAW_SENTINEL\n"
+	compPayload, _ := json.Marshal(StoredJobPayload{
+		Title:           "Src",
+		RawPath:         rawRel,
+		RawMarkdown:     rawBody,
+		RawSHA256:       markdown.SHA256Hex([]byte(rawBody)),
+		UpdatedMarkdown: "SECRET_UPDATED_SENTINEL",
+	})
+	compJob, _, err := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeIngestSource, SubmittedBy: "pat:ext", Provider: "pat:ext", AuthMethod: "pat",
+		TrustLevel: auth.TrustExternalUntrusted, Summary: "Src", PayloadJSON: string(compPayload), BaseCommit: headSHA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Compile turn includes RoleInstructions, sanitized metadata, SCHEMA.md, WikiFiles, and omits WorktreeDiffJSON.
+	compClaim, err := inst.Coordinator.prepareClaimedJob(ctx, compJob, "w-comp")
+	if err != nil {
+		t.Fatalf("prepareClaimedJob compile failed: %v", err)
+	}
+	if compClaim.InitialContext == nil {
+		t.Fatal("expected InitialContext on compile ClaimResponse")
+	}
+	ic := compClaim.InitialContext
+	compClaimBytes, _ := json.Marshal(compClaim)
+	if strings.Contains(string(compClaimBytes), "SECRET_RAW_SENTINEL") || strings.Contains(string(compClaimBytes), "SECRET_UPDATED_SENTINEL") {
+		t.Fatalf("ClaimResponse leaked raw_markdown or updated_markdown: %s", compClaimBytes)
+	}
+	if !strings.Contains(ic.RoleInstructions, "Compiler role") || ic.SchemaMarkdown == "" || !strings.Contains(string(ic.JobMetadataJSON), rawRel) || len(ic.WorktreeDiffJSON) != 0 {
+		t.Fatalf("unexpected compile InitialContext: %+v", ic)
+	}
+	foundInitial := false
+	for _, f := range ic.WikiFiles {
+		if f == "wiki/entities/initial-entity.md" {
+			foundInitial = true
+			break
+		}
+	}
+	if !foundInitial || ic.WikiFilesTruncated {
+		t.Fatalf("unexpected compile WikiFiles: %+v (truncated=%v)", ic.WikiFiles, ic.WikiFilesTruncated)
+	}
+
+	// 2. Review turn includes RoleInstructions, sanitized metadata, WorktreeDiffJSON, and omits SchemaMarkdown & WikiFiles.
+	wtPath := filepath.Join(inst.Config.WorktreesRoot, compJob.ID)
+	if err := markdown.WriteFileAtomic(filepath.Join(wtPath, "wiki/entities/initial-entity.md"), append(goodBytes, []byte("\nReview edit.\n")...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.StateDB.MarkJobReviewQueued(ctx, compJob.ID, "w-comp", "tier B"); err != nil {
+		t.Fatal(err)
+	}
+	revJob, _, err := inst.StateDB.GetJob(ctx, compJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revClaim, err := inst.Coordinator.prepareClaimedJob(ctx, revJob, "w-rev")
+	if err != nil {
+		t.Fatalf("prepareClaimedJob review failed: %v", err)
+	}
+	ric := revClaim.InitialContext
+	if ric == nil || !strings.Contains(ric.RoleInstructions, "Tier B reviewer") || ric.SchemaMarkdown != "" || len(ric.WikiFiles) != 0 || !strings.Contains(string(ric.WorktreeDiffJSON), "Review edit.") {
+		t.Fatalf("unexpected review InitialContext: %+v", ric)
+	}
+	revClaimBytes, _ := json.Marshal(revClaim)
+	if strings.Contains(string(revClaimBytes), "SECRET_RAW_SENTINEL") || strings.Contains(string(revClaimBytes), "SECRET_UPDATED_SENTINEL") {
+		t.Fatalf("review ClaimResponse leaked raw_markdown or updated_markdown: %s", revClaimBytes)
+	}
+
+	// 3. pr_revision compile turn includes WorktreeDiffJSON, and oversized schema/wiki/diff caps degrade cleanly.
+	bigSchema := strings.Repeat("S", maxInlineSchemaBytes+10)
+	if err := os.WriteFile(filepath.Join(repoDir, "schema", "SCHEMA.md"), []byte(bigSchema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxInlineWikiFiles+5; i++ {
+		name := fmt.Sprintf("page-%03d.md", i)
+		if err := os.WriteFile(filepath.Join(repoDir, "wiki", "concepts", name), []byte("# P\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitCmd(t, repoDir, "add", "-A")
+	runGitCmd(t, repoDir, "commit", "-m", "grow repo for cap checks")
+	capHead, _ := inst.Coordinator.Repo.HeadSHA(ctx)
+
+	prJob, _, err := inst.StateDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypePRRevision, SubmittedBy: "pat:owner", Provider: "pat:owner", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "PR rev", PayloadJSON: `{"pr_comments":[{"kind":"owner_review","id":1,"body":"fix"}]}`,
+		BaseCommit: capHead,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtSeed := t.TempDir()
+	if cerr := inst.Coordinator.Repo.CreateWorktree(ctx, wtSeed, "review/"+prJob.ID, capHead); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err := os.WriteFile(filepath.Join(wtSeed, "wiki/entities/initial-entity.md"), append(goodBytes, []byte("\nPR rev line.\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inst.Coordinator.Repo.CommitAll(ctx, wtSeed, "seed review branch"); err != nil {
+		t.Fatal(err)
+	}
+	_ = inst.Coordinator.Repo.RemoveWorktree(ctx, wtSeed, "")
+	prClaim, err := inst.Coordinator.prepareClaimedJob(ctx, prJob, "w-pr")
+	if err != nil {
+		t.Fatalf("prepareClaimedJob pr_revision failed: %v", err)
+	}
+	pic := prClaim.InitialContext
+	if pic == nil {
+		t.Fatal("expected InitialContext on pr_revision")
+	}
+	if pic.SchemaMarkdown != "" {
+		t.Fatalf("expected oversized SCHEMA.md omitted, got %d bytes", len(pic.SchemaMarkdown))
+	}
+	if !pic.WikiFilesTruncated || len(pic.WikiFiles) != maxInlineWikiFiles {
+		t.Fatalf("expected WikiFiles truncated to %d, got len=%d truncated=%v", maxInlineWikiFiles, len(pic.WikiFiles), pic.WikiFilesTruncated)
+	}
+	if !strings.Contains(string(pic.WorktreeDiffJSON), "PR rev line.") {
+		t.Fatalf("expected pr_revision WorktreeDiffJSON to include diff line, got %s", pic.WorktreeDiffJSON)
+	}
+
+	// Oversized diff (>maxInlineDiffBytes) omitted cleanly on reviewer claim.
+	bigWT := filepath.Join(inst.Config.WorktreesRoot, prJob.ID)
+	bigContent := append(goodBytes, []byte("\n"+strings.Repeat("D", maxInlineDiffBytes+100)+"\n")...)
+	if err := markdown.WriteFileAtomic(filepath.Join(bigWT, "wiki/entities/initial-entity.md"), bigContent); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.StateDB.MarkJobReviewQueued(ctx, prJob.ID, "w-pr", "big diff"); err != nil {
+		t.Fatal(err)
+	}
+	bigRevJob, _, err := inst.StateDB.GetJob(ctx, prJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigRevClaim, err := inst.Coordinator.prepareClaimedJob(ctx, bigRevJob, "w-rev-big")
+	if err != nil {
+		t.Fatalf("prepareClaimedJob oversized review diff failed: %v", err)
+	}
+	if bigRevClaim.InitialContext == nil || len(bigRevClaim.InitialContext.WorktreeDiffJSON) != 0 {
+		t.Fatalf("expected oversized WorktreeDiffJSON omitted, got %d bytes", len(bigRevClaim.InitialContext.WorktreeDiffJSON))
+	}
+}

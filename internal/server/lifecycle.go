@@ -109,7 +109,57 @@ func (c *Coordinator) prepareClaimedJob(ctx context.Context, job *state.JobRecor
 		EphemeralToken: tok,
 		LeaseExpires:   job.LeaseExpires,
 		Deadline:       state.FormatTimestamp(hardDeadline),
+		InitialContext: c.buildInitialTurnContext(ctx, job, role, wtPath),
 	}, nil
+}
+
+const (
+	maxInlineSchemaBytes = 32 << 10
+	maxInlineWikiFiles   = 200
+	maxInlineDiffBytes   = 64 << 10
+)
+
+func (c *Coordinator) buildInitialTurnContext(ctx context.Context, job *state.JobRecord, role, wtPath string) *workerapi.TurnContext {
+	metaBytes, _ := json.Marshal(worker.SanitizeJobPayload(job.PayloadJSON))
+	tc := &workerapi.TurnContext{
+		TrustLevel:       job.TrustLevel,
+		BaseCommit:       job.BaseCommit,
+		PRNumber:         job.PRNumber,
+		PRRevisionCount:  job.PRRevisionCount,
+		RoleInstructions: worker.RoleInstructionsFor(role, job.JobType, job.TrustLevel),
+		JobMetadataJSON:  metaBytes,
+	}
+	var payload StoredJobPayload
+	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
+
+	if role == auth.RoleReviewer {
+		if diff, derr := worker.ComputeWorktreeDiff(ctx, wtPath, job.BaseCommit, payload.RawPath); derr == nil {
+			if diffBytes, merr := json.Marshal(diff); merr == nil && len(diffBytes) <= maxInlineDiffBytes {
+				tc.WorktreeDiffJSON = diffBytes
+			}
+		}
+		return tc
+	}
+
+	if schemaBytes, rerr := markdown.ReadRegularFile(filepath.Join(wtPath, "schema", "SCHEMA.md"), "schema/SCHEMA.md"); rerr == nil && len(schemaBytes) <= maxInlineSchemaBytes {
+		tc.SchemaMarkdown = string(schemaBytes)
+	}
+	if files, ferr := worker.ListWorktreeFiles(wtPath, "wiki"); ferr == nil {
+		if len(files) > maxInlineWikiFiles {
+			tc.WikiFiles = files[:maxInlineWikiFiles]
+			tc.WikiFilesTruncated = true
+		} else {
+			tc.WikiFiles = files
+		}
+	}
+	if job.JobType == state.JobTypePRRevision {
+		if diff, derr := worker.ComputeWorktreeDiff(ctx, wtPath, job.BaseCommit, payload.RawPath); derr == nil {
+			if diffBytes, merr := json.Marshal(diff); merr == nil && len(diffBytes) <= maxInlineDiffBytes {
+				tc.WorktreeDiffJSON = diffBytes
+			}
+		}
+	}
+	return tc
 }
 
 // stagePatchPageWorktree materializes payload.UpdatedMarkdown (or its 3-way merge / conflict markers

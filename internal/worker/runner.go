@@ -220,6 +220,7 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 			EphemeralToken:   curToken,
 			AttemptTurn:      turn,
 			RetryDiagnostics: retryDiags,
+			InitialContext:   claim.InitialContext,
 		})
 		// Stop heartbeats before calling /complete or /fail so an overlapping heartbeat
 		// seeing status='commit_ready' never cancels the in-flight /complete request.

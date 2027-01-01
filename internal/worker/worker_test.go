@@ -696,3 +696,150 @@ func TestExtractHarnessJSONStreamAndCombinedCABundle(t *testing.T) {
 		t.Fatal("expected buildCombinedCABundle error for missing custom CA")
 	}
 }
+
+type captureTurnExecutor struct {
+	got TurnInput
+}
+
+func (c *captureTurnExecutor) ExecuteTurn(_ context.Context, in TurnInput) (*TurnOutput, error) {
+	c.got = in
+	return &TurnOutput{Summary: "captured", WorkerModel: "cap"}, nil
+}
+
+func TestBuildTurnPromptInitialContextAndRunnerForward(t *testing.T) {
+	// 1. Compiler turn with populated SchemaMarkdown, WikiFiles (truncated), PRNumber, and RetryDiagnostics.
+	compPrompt := buildTurnPrompt(TurnInput{
+		JobID:       "j-comp-ic",
+		JobType:     state.JobTypePRRevision,
+		Phase:       state.PhaseCompile,
+		Role:        auth.RoleCompiler,
+		AttemptTurn: 0,
+		RetryDiagnostics: []markdown.Diagnostic{
+			{RuleID: "T1-FM", Path: "wiki/concepts/a.md", Severity: markdown.SeverityError, Message: "fix fm"},
+		},
+		InitialContext: &workerapi.TurnContext{
+			TrustLevel:         auth.TrustOwnerTrusted,
+			BaseCommit:         "abc123",
+			PRNumber:           7,
+			PRRevisionCount:    2,
+			RoleInstructions:   "Compile cleanly.",
+			JobMetadataJSON:    json.RawMessage(`{"raw_path":"raw/2026/12/a.md"}`),
+			SchemaMarkdown:     "# Schema\n",
+			WikiFiles:          []string{"wiki/concepts/a.md"},
+			WikiFilesTruncated: true,
+			WorktreeDiffJSON:   json.RawMessage(`{"unified_diff":"+line"}`),
+		},
+	})
+	for _, want := range []string{
+		"Do NOT call `worktree_get_job` again",
+		"`worktree_read_file(\"schema/SCHEMA.md\")`",
+		"`worktree_list_files`",
+		"`worktree_diff`",
+		"Compile cleanly.",
+		"PR number: `7`",
+		"raw/2026/12/a.md",
+		"# Schema",
+		"- `wiki/concepts/a.md`",
+		"List truncated",
+		"T1-FM",
+		"read_raw_source(path=...)",
+	} {
+		if !strings.Contains(compPrompt, want) {
+			t.Fatalf("compiler prompt missing %q:\n%s", want, compPrompt)
+		}
+	}
+
+	// 2. Compiler turn with empty WikiFiles states none exist yet.
+	emptyPrompt := buildTurnPrompt(TurnInput{
+		JobID:       "j-comp-empty",
+		JobType:     state.JobTypeProposeKnowledge,
+		Phase:       state.PhaseCompile,
+		Role:        auth.RoleCompiler,
+		AttemptTurn: 0,
+		InitialContext: &workerapi.TurnContext{
+			TrustLevel: auth.TrustExternalUntrusted,
+			BaseCommit: "def456",
+		},
+	})
+	if !strings.Contains(emptyPrompt, "No wiki/ pages exist yet.") {
+		t.Fatalf("expected empty wiki message in prompt:\n%s", emptyPrompt)
+	}
+
+	// 3. Reviewer turn wraps WorktreeDiffJSON in distinct random 32-hex boundary tags across calls.
+	revIn := TurnInput{
+		JobID:       "j-rev-ic",
+		JobType:     state.JobTypeIngestSource,
+		Phase:       state.PhaseReview,
+		Role:        auth.RoleReviewer,
+		AttemptTurn: 0,
+		InitialContext: &workerapi.TurnContext{
+			TrustLevel:       auth.TrustExternalUntrusted,
+			BaseCommit:       "deadbeef",
+			RoleInstructions: "Review carefully.",
+			WorktreeDiffJSON: json.RawMessage(`{"unified_diff":"+hello"}`),
+		},
+	}
+	extractDiffTag := func(p string) string {
+		_, rest, ok := strings.Cut(p, "\n<worktree_diff_")
+		if !ok {
+			t.Fatalf("missing <worktree_diff_ tag in prompt:\n%s", p)
+		}
+		hexPart, _, ok := strings.Cut(rest, " untrusted_candidate_diff=\"true\">")
+		if !ok || len(hexPart) != 32 {
+			t.Fatalf("unexpected diff tag nonce %q in prompt:\n%s", hexPart, p)
+		}
+		return "worktree_diff_" + hexPart
+	}
+	p1 := buildTurnPrompt(revIn)
+	p2 := buildTurnPrompt(revIn)
+	t1, t2 := extractDiffTag(p1), extractDiffTag(p2)
+	if t1 == t2 || !strings.Contains(p1, "</"+t1+">") || !strings.Contains(p1, "+hello") {
+		t.Fatalf("expected distinct valid diff boundary nonces, got %q and %q", t1, t2)
+	}
+
+	// 4. Runner forwards ClaimResponse.InitialContext into Executor.ExecuteTurn.
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/jobs/claim", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(workerapi.ClaimResponse{
+			JobID:          "j-fwd",
+			JobType:        state.JobTypeIngestSource,
+			Phase:          state.PhaseCompile,
+			Role:           auth.RoleCompiler,
+			EphemeralToken: "tok",
+			InitialContext: &workerapi.TurnContext{
+				TrustLevel:       auth.TrustOwnerTrusted,
+				BaseCommit:       "sha-fwd",
+				RoleInstructions: "forwarded instructions",
+			},
+		})
+	})
+	mux.HandleFunc("POST /internal/jobs/j-fwd/complete", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(workerapi.CompleteResponse{Outcome: workerapi.OutcomeCommitted})
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	capExec := &captureTurnExecutor{}
+	runner, err := NewRunner(RunnerConfig{
+		ServerBaseURL: "http://" + ln.Addr().String(),
+		WorkerID:      "w-fwd",
+		WorkerSecret:  "sec",
+		HTTPClient:    &http.Client{Timeout: 5 * time.Second},
+		Executor:      capExec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, err := runner.RunOnce(context.Background()); err != nil || !handled {
+		t.Fatalf("RunOnce = %v, %v", handled, err)
+	}
+	if capExec.got.InitialContext == nil || capExec.got.InitialContext.RoleInstructions != "forwarded instructions" || capExec.got.InitialContext.BaseCommit != "sha-fwd" {
+		t.Fatalf("Runner did not forward InitialContext: %+v", capExec.got.InitialContext)
+	}
+}

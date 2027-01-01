@@ -348,7 +348,7 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if revJobOut := mustCall(revSess2, "worktree_get_job", map[string]any{}); !strings.Contains(revJobOut, "Tier B reviewer") {
 		t.Fatalf("expected reviewer instructions, got %s", revJobOut)
 	}
-	revInst := roleInstructionsFor(auth.RoleReviewer, state.JobTypeIngestSource, auth.TrustExternalUntrusted)
+	revInst := RoleInstructionsFor(auth.RoleReviewer, state.JobTypeIngestSource, auth.TrustExternalUntrusted)
 	for _, want := range []string{
 		`trust_level=external_untrusted is why Tier B was invoked`,
 		`Default to "verdict":"approve"`,
@@ -359,6 +359,11 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 		if !strings.Contains(revInst, want) {
 			t.Fatalf("expected calibrated reviewer instructions to contain %q, got %s", want, revInst)
 		}
+	}
+	san := SanitizeJobPayload(`{"title":"T","raw_path":"raw/2026/12/a.md","raw_markdown":"SECRET_RAW","updated_markdown":"SECRET_UPD"}`)
+	sanBytes, _ := json.Marshal(san)
+	if san.RawPath != "raw/2026/12/a.md" || strings.Contains(string(sanBytes), "SECRET_RAW") || strings.Contains(string(sanBytes), "SECRET_UPD") {
+		t.Fatalf("SanitizeJobPayload leaked secret body or lost metadata: %s", sanBytes)
 	}
 	compTok3, _, _ := sessions.Mint(jobRec.ID, "w-comp3", auth.RoleCompiler, wtPath, time.Now().Add(time.Minute), 20)
 	compSess3 := connectWithToken(compTok3)
@@ -378,10 +383,10 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 	if jobOut := mustCall(consSess, "worktree_get_job", map[string]any{}); !strings.Contains(jobOut, "Consolidator role") {
 		t.Fatalf("expected Consolidator instructions, got %s", jobOut)
 	}
-	if spInst := roleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateSplit, auth.TrustOwnerTrusted); !strings.Contains(spInst, "replaced_by_paths") {
+	if spInst := RoleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateSplit, auth.TrustOwnerTrusted); !strings.Contains(spInst, "replaced_by_paths") {
 		t.Fatalf("M5-P2-2: expected consolidate_split instructions to mention replaced_by_paths, got %s", spInst)
 	}
-	if ctInst := roleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateContradictions, auth.TrustExternalUntrusted); !strings.Contains(ctInst, "status: disputed") || !strings.Contains(ctInst, "read_raw_source") {
+	if ctInst := RoleInstructionsFor(auth.RoleConsolidator, state.JobTypeConsolidateContradictions, auth.TrustExternalUntrusted); !strings.Contains(ctInst, "status: disputed") || !strings.Contains(ctInst, "read_raw_source") {
 		t.Fatalf("M5-P2-2: expected consolidate_contradictions instructions to mention status: disputed and read_raw_source, got %s", ctInst)
 	}
 	if healthOut := mustCall(consSess, "search_index", map[string]any{"query": "Missing", "include_repo_health": true}); !strings.Contains(healthOut, "wiki/concepts/missing-red.md") {
