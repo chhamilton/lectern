@@ -513,3 +513,94 @@ func (f *failingOnceExecutor) ExecuteTurn(_ context.Context, _ TurnInput) (*Turn
 	}
 	return nil, errors.New("simulated harness crash")
 }
+
+func TestCopyMinimalAgyAuthFilesAntigravityCLITokensAndSymlinkSafety(t *testing.T) {
+	// 1. Subdirectory antigravity-cli/ copies allowlisted auth files with 0600 and ignores forbidden entries/symlinks.
+	srcDir := t.TempDir()
+	cliSrc := filepath.Join(srcDir, "antigravity-cli")
+	if err := os.MkdirAll(filepath.Join(cliSrc, "cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliSrc, "antigravity-oauth-token-unified"), []byte("tok-unified"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliSrc, "antigravity-oauth-token-unified-session"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliSrc, "installation_id"), []byte("inst-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"settings.json", "mcp_config.json", "conversation_summaries.db"} {
+		if err := os.WriteFile(filepath.Join(cliSrc, forbidden), []byte("nope"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cliSrc, "cache", "junk"), []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretTarget := filepath.Join(t.TempDir(), "secret")
+	_ = os.WriteFile(secretTarget, []byte("secret"), 0o600)
+	if err := os.Symlink(secretTarget, filepath.Join(cliSrc, "jetski_state.pbtxt")); err != nil {
+		t.Fatal(err)
+	}
+
+	dstDir := t.TempDir()
+	if err := copyMinimalAgyAuthFiles(srcDir, dstDir); err != nil {
+		t.Fatalf("copyMinimalAgyAuthFiles subdir failed: %v", err)
+	}
+	for want, body := range map[string]string{
+		"antigravity-oauth-token-unified":         "tok-unified",
+		"antigravity-oauth-token-unified-session": "",
+		"installation_id":                         "inst-1",
+	} {
+		p := filepath.Join(dstDir, "antigravity-cli", want)
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != body {
+			t.Fatalf("expected %s=%q, got %q (%v)", want, body, got, err)
+		}
+		info, err := os.Stat(p)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on %s, got %v (%v)", want, info, err)
+		}
+	}
+	for _, skip := range []string{"settings.json", "mcp_config.json", "conversation_summaries.db", "jetski_state.pbtxt", "cache"} {
+		if _, err := os.Stat(filepath.Join(dstDir, "antigravity-cli", skip)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be skipped, stat err=%v", skip, err)
+		}
+	}
+
+	// 2. Flat placement routes CLI token to antigravity-cli/ and standalone token to top-level dstGeminiDir.
+	flatSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(flatSrc, "antigravity-oauth-token-unified"), []byte("flat-cli"), 0o600)
+	_ = os.WriteFile(filepath.Join(flatSrc, "jetski-standalone-oauth-token"), []byte("flat-top"), 0o600)
+	flatDst := t.TempDir()
+	if err := copyMinimalAgyAuthFiles(flatSrc, flatDst); err != nil {
+		t.Fatalf("copyMinimalAgyAuthFiles flat failed: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(flatDst, "antigravity-cli", "antigravity-oauth-token-unified")); err != nil || string(b) != "flat-cli" {
+		t.Fatalf("expected flat CLI token routed to antigravity-cli/, got %q (%v)", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(flatDst, "jetski-standalone-oauth-token")); err != nil || string(b) != "flat-top" {
+		t.Fatalf("expected standalone token at top level, got %q (%v)", b, err)
+	}
+
+	// 3. Symlinked antigravity-cli directory must not be followed.
+	symSrc := t.TempDir()
+	realCLI := t.TempDir()
+	_ = os.WriteFile(filepath.Join(realCLI, "antigravity-oauth-token-unified"), []byte("via-symlink"), 0o600)
+	if err := os.Symlink(realCLI, filepath.Join(symSrc, "antigravity-cli")); err != nil {
+		t.Fatal(err)
+	}
+	symDst := t.TempDir()
+	if err := copyMinimalAgyAuthFiles(symSrc, symDst); err != nil {
+		t.Fatalf("copyMinimalAgyAuthFiles symlinked dir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(symDst, "antigravity-cli")); !os.IsNotExist(err) {
+		t.Fatalf("expected symlinked antigravity-cli directory ignored, stat err=%v", err)
+	}
+
+	// 4. Missing srcDir returns an error.
+	if err := copyMinimalAgyAuthFiles(filepath.Join(t.TempDir(), "missing"), t.TempDir()); err == nil {
+		t.Fatal("expected error for missing srcDir")
+	}
+}

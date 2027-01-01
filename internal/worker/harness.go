@@ -66,12 +66,19 @@ const compilerSummaryJSONSchema = `{
 // preventing arbitrary top-level host files (such as GEMINI.md, settings.json, or mcp_config.json)
 // from leaking into the worker's isolated HOME/.gemini directory.
 var allowedAgyAuthFilenames = map[string]bool{
-	"oauth_creds.json":     true,
-	"google_accounts.json": true,
-	"accounts.json":        true,
-	"credentials.json":     true,
-	"auth.json":            true,
-	"installation_id":      true,
+	"oauth_creds.json":              true,
+	"google_accounts.json":          true,
+	"accounts.json":                 true,
+	"credentials.json":              true,
+	"auth.json":                     true,
+	"installation_id":               true,
+	"jetski-standalone-oauth-token": true,
+}
+
+var allowedAgyCLIAuthFilenames = map[string]bool{
+	"antigravity-oauth-token-unified":         true,
+	"antigravity-oauth-token-unified-session": true,
+	"jetski_state.pbtxt":                      true,
 }
 
 // TurnInput carries per-turn context for a leased worker job (initial turn or in-place retry_t1).
@@ -352,27 +359,64 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 }
 
 // copyMinimalAgyAuthFiles copies only explicitly allowlisted regular non-symlink credential files from srcDir
-// into dstGeminiDir while strictly excluding config/, plugins/, skills/, rules/, and arbitrary host files.
+// (and its non-symlink antigravity-cli/ subdirectory) into dstGeminiDir (or dstGeminiDir/antigravity-cli/)
+// while strictly excluding config/, plugins/, skills/, rules/, caches, databases, and arbitrary host files.
 func copyMinimalAgyAuthFiles(srcDir, dstGeminiDir string) error {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return fmt.Errorf("read agy auth seed dir %s: %w", srcDir, err)
+	}
+	dstCLIDir := filepath.Join(dstGeminiDir, "antigravity-cli")
+	copyToCLI := func(srcPath, name, rel string) error {
+		if err := os.MkdirAll(dstCLIDir, 0o700); err != nil {
+			return err
+		}
+		data, rerr := markdown.ReadRegularFile(srcPath, rel)
+		if rerr != nil {
+			return fmt.Errorf("read agy auth file %s: %w", rel, rerr)
+		}
+		return os.WriteFile(filepath.Join(dstCLIDir, name), data, 0o600)
 	}
 	for _, ent := range entries {
 		name := ent.Name()
 		if ent.IsDir() || ent.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
-		if !allowedAgyAuthFilenames[strings.ToLower(name)] {
-			continue
-		}
+		lower := strings.ToLower(name)
 		srcPath := filepath.Join(srcDir, name)
-		data, rerr := markdown.ReadRegularFile(srcPath, name)
-		if rerr != nil {
-			return fmt.Errorf("read agy auth file %s: %w", name, rerr)
+		if allowedAgyAuthFilenames[lower] {
+			data, rerr := markdown.ReadRegularFile(srcPath, name)
+			if rerr != nil {
+				return fmt.Errorf("read agy auth file %s: %w", name, rerr)
+			}
+			if err := os.WriteFile(filepath.Join(dstGeminiDir, name), data, 0o600); err != nil {
+				return err
+			}
+		} else if allowedAgyCLIAuthFilenames[lower] {
+			if err := copyToCLI(srcPath, name, name); err != nil {
+				return err
+			}
 		}
-		if err := os.WriteFile(filepath.Join(dstGeminiDir, name), data, 0o600); err != nil {
-			return err
+	}
+
+	cliSrcDir := filepath.Join(srcDir, "antigravity-cli")
+	if info, lerr := os.Lstat(cliSrcDir); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		cliEntries, rerr := os.ReadDir(cliSrcDir)
+		if rerr != nil {
+			return fmt.Errorf("read agy cli auth dir %s: %w", cliSrcDir, rerr)
+		}
+		for _, ent := range cliEntries {
+			name := ent.Name()
+			if ent.IsDir() || ent.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			lower := strings.ToLower(name)
+			if !allowedAgyCLIAuthFilenames[lower] && lower != "installation_id" {
+				continue
+			}
+			if err := copyToCLI(filepath.Join(cliSrcDir, name), name, filepath.Join("antigravity-cli", name)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
