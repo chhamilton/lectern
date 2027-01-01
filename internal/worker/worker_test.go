@@ -159,13 +159,20 @@ if grep -q "host-evil" "$HOME/.gemini/config/mcp_config.json"; then echo "host m
 if ! grep -q "lectern-worker" "$HOME/.gemini/config/mcp_config.json"; then echo "missing lectern-worker in mcp_config.json" >&2; exit 1; fi
 if ! grep -q "mcp_tool(lectern-worker/\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing mcp_tool allowlist in settings.json" >&2; exit 1; fi
 if ! grep -q "command(\*)" "$HOME/.gemini/antigravity-cli/settings.json"; then echo "missing command(*) deny in settings.json" >&2; exit 1; fi
-# Verify CLI flags contain --mode auto, --sandbox, --disable-slash-commands, --json-schema
+# Verify CLI flags contain stream-json stdin/stdout, --no-server, --mode auto, --sandbox, --disable-slash-commands, --json-schema
 case "$*" in
-  *"--mode auto"*"--sandbox"*"--disable-slash-commands"*"--model gemini-2.5-pro"*"--effort high"*"--output-format json"*"--json-schema"*) ;;
+  *"--input-format stream-json"*"--output-format stream-json"*"--no-server"*"--mode auto"*"--sandbox"*"--disable-slash-commands"*"--model gemini-2.5-pro"*"--effort high"*"--json-schema"*) ;;
   *) echo "unexpected agy flags: $*" >&2; exit 1 ;;
 esac
-# Emit wrapped CLI JSON envelope to verify unwrapHarnessJSON extracts the ReviewerVerdict object!
-printf '{"response":"{\\"verdict\\":\\"approve\\",\\"summary\\":\\"agy preset review ok\\"}"}\n'
+stdin_data="$(cat)"
+case "$stdin_data" in
+  *'"event":"user"'*'"content"'*) ;;
+  *) echo "expected NDJSON user event on stdin, got: $stdin_data" >&2; exit 1 ;;
+esac
+# Emit NDJSON stream-json lines ending in result envelope to verify extractHarnessJSON + unwrapHarnessJSON!
+printf '{"event":"init","conversation_id":"conv-1"}\n'
+printf '{"event":"step_update","step_update":{"state":"DONE"}}\n'
+printf '{"event":"result","result":{"status":"SUCCESS","response":"prose before json","structured_output":{"verdict":"approve","summary":"agy preset review ok"}}}\n'
 `
 	if err := os.WriteFile(mockAgyBin, []byte(mockAgyScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -461,15 +468,16 @@ case "$*" in
   *"SECRET_DIAG_SENTINEL"*) echo "diagnostic prompt leaked in argv" >&2; exit 1 ;;
 esac
 case "$*" in
-  *"--output-format json"*) ;;
-  *) echo "missing --output-format json on compiler turn: $*" >&2; exit 1 ;;
+  *"--input-format stream-json"*"--output-format stream-json"*"--no-server"*) ;;
+  *) echo "missing stream-json / --no-server flags on compiler turn: $*" >&2; exit 1 ;;
 esac
 stdin_data="$(cat)"
 case "$stdin_data" in
-  *"SECRET_DIAG_SENTINEL"*) ;;
-  *) echo "missing prompt/diagnostics on stdin" >&2; exit 1 ;;
+  *'"event":"user"'*"SECRET_DIAG_SENTINEL"*) ;;
+  *) echo "missing NDJSON user prompt/diagnostics on stdin: $stdin_data" >&2; exit 1 ;;
 esac
-printf '{"response":"{\\"summary\\":\\"agy compiler summary ok\\"}"}\n'
+printf '{"event":"init","conversation_id":"conv-2"}\n'
+printf '{"event":"result","result":{"status":"SUCCESS","response":"{\\"summary\\":\\"agy compiler summary ok\\"}"}}\n'
 `
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -602,5 +610,65 @@ func TestCopyMinimalAgyAuthFilesAntigravityCLITokensAndSymlinkSafety(t *testing.
 	// 4. Missing srcDir returns an error.
 	if err := copyMinimalAgyAuthFiles(filepath.Join(t.TempDir(), "missing"), t.TempDir()); err == nil {
 		t.Fatal("expected error for missing srcDir")
+	}
+}
+
+func TestExtractHarnessJSONStreamAndCombinedCABundle(t *testing.T) {
+	// 1. NDJSON stream-json prefers structured_output over prose response string.
+	ndjson := strings.Join([]string{
+		`{"event":"init","conversation_id":"c1"}`,
+		`{"event":"step_update","step_update":{"state":"DONE"}}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"Some prose\n{\"summary\":\"wrong\"}","structured_output":{"summary":"right"}}}`,
+	}, "\n")
+	got, err := extractHarnessJSON([]byte(ndjson))
+	if err != nil || !strings.Contains(string(got), `"summary":"right"`) {
+		t.Fatalf("extractHarnessJSON NDJSON = %s, err=%v", got, err)
+	}
+
+	// 2. status=ERROR result envelope returns error message.
+	errNDJSON := "{\"event\":\"init\"}\n{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"stream exploded\"}}"
+	if _, err := extractHarnessJSON([]byte(errNDJSON)); err == nil || !strings.Contains(err.Error(), "stream exploded") {
+		t.Fatalf("expected stream exploded error, got %v", err)
+	}
+
+	// 3. Direct status=ERROR object returns error message.
+	if _, err := extractHarnessJSON([]byte(`{"status":"ERROR","error":"direct boom"}`)); err == nil || !strings.Contains(err.Error(), "direct boom") {
+		t.Fatalf("expected direct boom error, got %v", err)
+	}
+
+	// 4. Empty and non-JSON stdout return nil, nil.
+	if got, err := extractHarnessJSON([]byte("   \n")); err != nil || got != nil {
+		t.Fatalf("expected nil, nil on empty stdout, got %s, %v", got, err)
+	}
+	if got, err := extractHarnessJSON([]byte("plain text line\n")); err != nil || got != nil {
+		t.Fatalf("expected nil, nil on plain text stdout, got %s, %v", got, err)
+	}
+
+	// 5. Fallback to last valid JSON object when no event=result line is present.
+	noResult := "noise\n{\"summary\":\"fallback-ok\"}\n"
+	if got, err := extractHarnessJSON([]byte(noResult)); err != nil || !strings.Contains(string(got), "fallback-ok") {
+		t.Fatalf("expected fallback JSON object, got %s, %v", got, err)
+	}
+
+	// 6. Combined CA bundle preserves system roots (when present) and appends custom CA PEM, distinct from NODE_EXTRA_CA_CERTS.
+	customCA := filepath.Join(t.TempDir(), "custom.crt")
+	const sentinel = "-----BEGIN CERTIFICATE-----\nTESTCUSTOMCA\n-----END CERTIFICATE-----"
+	if err := os.WriteFile(customCA, []byte(sentinel+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := (&CommandExecutor{
+		Command: `
+			if [ "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS" ]; then echo "SSL_CERT_FILE must point to combined bundle" >&2; exit 2; fi
+			grep -q "TESTCUSTOMCA" "$SSL_CERT_FILE"
+			printf '{"summary":"ca-ok","ssl_size":%d}' "$(wc -c < "$SSL_CERT_FILE")"
+		`,
+		TLSCAPath: customCA,
+	}).ExecuteTurn(context.Background(), TurnInput{JobID: "j-ca", Role: auth.RoleCompiler})
+	if err != nil || out.Summary != "ca-ok" {
+		t.Fatalf("combined CA bundle test failed: out=%+v err=%v", out, err)
+	}
+	// Missing TLSCAPath returns error cleanly.
+	if _, err := buildCombinedCABundle(filepath.Join(t.TempDir(), "missing.crt"), filepath.Join(t.TempDir(), "out.pem")); err == nil {
+		t.Fatal("expected buildCombinedCABundle error for missing custom CA")
 	}
 }

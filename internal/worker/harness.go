@@ -288,8 +288,9 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 			activeSchema = schemaPath
 		}
 		args := []string{
-			"--print",
-			"--input-format", "text",
+			"--input-format", "stream-json",
+			"--output-format", "stream-json",
+			"--no-server",
 			"--mode", "auto",
 			"--sandbox",
 			"--disable-slash-commands",
@@ -301,12 +302,29 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 		if eff := strings.TrimSpace(ce.AgyEffort); eff != "" {
 			args = append(args, "--effort", eff)
 		}
-		args = append(args, "--output-format", "json", "--json-schema", activeSchema)
+		args = append(args, "--json-schema", activeSchema)
+		streamMsg, merr := json.Marshal(map[string]any{
+			"event": "user",
+			"message": map[string]string{
+				"content": promptText,
+			},
+		})
+		if merr != nil {
+			return nil, fmt.Errorf("encode agy stream-json prompt: %w", merr)
+		}
 		cmd = exec.CommandContext(ctx, agyBin, args...)
-		cmd.Stdin = strings.NewReader(promptText)
+		cmd.Stdin = bytes.NewReader(append(streamMsg, '\n'))
+	}
+	sslCertFile := ""
+	if strings.TrimSpace(ce.TLSCAPath) != "" {
+		bundlePath, berr := buildCombinedCABundle(ce.TLSCAPath, filepath.Join(sandboxRoot, "ca-bundle.pem"))
+		if berr != nil {
+			return nil, berr
+		}
+		sslCertFile = bundlePath
 	}
 	cmd.Dir = workDir
-	cmd.Env = ce.buildScrubbedEnv(homeDir, sandboxRoot, mcpCfgPath, agySettingsPath, schemaPath, promptPath, outJSONPath, in)
+	cmd.Env = ce.buildScrubbedEnv(homeDir, sandboxRoot, mcpCfgPath, agySettingsPath, schemaPath, promptPath, outJSONPath, sslCertFile, in)
 
 	stdout := newCappedBuffer(ce.MaxOutputBytes)
 	stderr := newCappedBuffer(ce.MaxOutputBytes)
@@ -320,9 +338,11 @@ func (ce *CommandExecutor) ExecuteTurn(ctx context.Context, in TurnInput) (*Turn
 	if rawOut, rerr := os.ReadFile(outJSONPath); rerr == nil && json.Valid(bytes.TrimSpace(rawOut)) {
 		agentJSON = unwrapHarnessJSON(bytes.TrimSpace(rawOut))
 	} else if !stdout.truncated {
-		if trimmed := bytes.TrimSpace(stdout.Bytes()); len(trimmed) > 0 && json.Valid(trimmed) {
-			agentJSON = unwrapHarnessJSON(trimmed)
+		extracted, xerr := extractHarnessJSON(stdout.Bytes())
+		if xerr != nil {
+			return nil, fmt.Errorf("harness failed: %w", xerr)
 		}
+		agentJSON = extracted
 	}
 
 	var parsed struct {
@@ -422,37 +442,142 @@ func copyMinimalAgyAuthFiles(srcDir, dstGeminiDir string) error {
 	return nil
 }
 
-// unwrapHarnessJSON normalizes CLI JSON envelopes (e.g. {"response":"{...}"} or {"result":{...}})
-// when an agent CLI wraps structured schema output inside an outer metadata object.
-func unwrapHarnessJSON(raw []byte) json.RawMessage {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return append(json.RawMessage(nil), raw...)
+// extractHarnessJSON extracts the final result JSON payload from either a single JSON document
+// or an NDJSON stream-json transcript (preferring the last {"event":"result",...} line).
+// If the selected object (or its nested "result" object) reports status="ERROR", it returns an error.
+func extractHarnessJSON(raw []byte) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
 	}
-	if _, hasVerdict := obj["verdict"]; hasVerdict {
-		return append(json.RawMessage(nil), raw...)
-	}
-	for _, key := range []string{"response", "result", "output"} {
-		inner, ok := obj[key]
-		if !ok || len(inner) == 0 {
-			continue
-		}
-		trimmed := bytes.TrimSpace(inner)
-		if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
-			return append(json.RawMessage(nil), trimmed...)
-		}
-		var innerStr string
-		if json.Unmarshal(trimmed, &innerStr) == nil {
-			strBytes := bytes.TrimSpace([]byte(innerStr))
-			if len(strBytes) > 0 && strBytes[0] == '{' && json.Valid(strBytes) {
-				return append(json.RawMessage(nil), strBytes...)
+	var selected json.RawMessage
+	if json.Valid(trimmed) {
+		selected = trimmed
+	} else {
+		lines := bytes.Split(trimmed, []byte{'\n'})
+		var fallback json.RawMessage
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 || line[0] != '{' || !json.Valid(line) {
+				continue
+			}
+			var meta struct {
+				Event string `json:"event"`
+			}
+			_ = json.Unmarshal(line, &meta)
+			if meta.Event == "result" {
+				selected = line
+				break
+			}
+			if len(fallback) == 0 {
+				fallback = line
 			}
 		}
+		if len(selected) == 0 {
+			selected = fallback
+		}
 	}
-	return append(json.RawMessage(nil), raw...)
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	if errMsg := extractEnvelopeError(selected); errMsg != "" {
+		return nil, errors.New(errMsg)
+	}
+	return unwrapHarnessJSON(selected), nil
 }
 
-func (ce *CommandExecutor) buildScrubbedEnv(homeDir, tmpRoot, mcpCfgPath, agySettingsPath, schemaPath, promptPath, outJSONPath string, in TurnInput) []string {
+func extractEnvelopeError(raw []byte) string {
+	var env struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+		Result struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return ""
+	}
+	if strings.EqualFold(env.Status, "ERROR") && strings.TrimSpace(env.Error) != "" {
+		return strings.TrimSpace(env.Error)
+	}
+	if strings.EqualFold(env.Result.Status, "ERROR") && strings.TrimSpace(env.Result.Error) != "" {
+		return strings.TrimSpace(env.Result.Error)
+	}
+	return ""
+}
+
+// unwrapHarnessJSON iteratively unwraps CLI JSON envelopes (e.g. {"event":"result","result":{"structured_output":{...}}}
+// or {"response":"{...}"}) preferring structured_output over prose-prefixed response strings.
+func unwrapHarnessJSON(raw []byte) json.RawMessage {
+	cur := append(json.RawMessage(nil), bytes.TrimSpace(raw)...)
+	for depth := 0; depth < 6; depth++ {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(cur, &obj); err != nil {
+			return cur
+		}
+		if _, hasVerdict := obj["verdict"]; hasVerdict {
+			return cur
+		}
+		nextFound := false
+		for _, key := range []string{"structured_output", "result", "response", "output"} {
+			inner, ok := obj[key]
+			if !ok || len(inner) == 0 {
+				continue
+			}
+			trimmed := bytes.TrimSpace(inner)
+			if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
+				cur = append(json.RawMessage(nil), trimmed...)
+				nextFound = true
+				break
+			}
+			var innerStr string
+			if json.Unmarshal(trimmed, &innerStr) == nil {
+				strBytes := bytes.TrimSpace([]byte(innerStr))
+				if len(strBytes) > 0 && strBytes[0] == '{' && json.Valid(strBytes) {
+					cur = append(json.RawMessage(nil), strBytes...)
+					nextFound = true
+					break
+				}
+			}
+		}
+		if !nextFound {
+			return cur
+		}
+	}
+	return cur
+}
+
+var systemCABundleCandidates = []string{
+	"/etc/ssl/certs/ca-certificates.crt",
+	"/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/ssl/cert.pem",
+}
+
+// buildCombinedCABundle writes a 0600 PEM bundle containing system root CAs (when readable)
+// followed by customCAPath so SSL_CERT_FILE trusts both public LLM endpoints and the self-signed worker API.
+func buildCombinedCABundle(customCAPath, dstPath string) (string, error) {
+	customPEM, err := os.ReadFile(customCAPath)
+	if err != nil {
+		return "", fmt.Errorf("read TLS CA %s: %w", customCAPath, err)
+	}
+	var buf bytes.Buffer
+	for _, sysPath := range systemCABundleCandidates {
+		if sysPEM, rerr := os.ReadFile(sysPath); rerr == nil && len(bytes.TrimSpace(sysPEM)) > 0 {
+			buf.Write(bytes.TrimSpace(sysPEM))
+			buf.WriteByte('\n')
+			break
+		}
+	}
+	buf.Write(bytes.TrimSpace(customPEM))
+	buf.WriteByte('\n')
+	if err := os.WriteFile(dstPath, buf.Bytes(), 0o600); err != nil {
+		return "", fmt.Errorf("write combined CA bundle: %w", err)
+	}
+	return dstPath, nil
+}
+
+func (ce *CommandExecutor) buildScrubbedEnv(homeDir, tmpRoot, mcpCfgPath, agySettingsPath, schemaPath, promptPath, outJSONPath, sslCertFile string, in TurnInput) []string {
 	pathVal := os.Getenv("PATH")
 	if pathVal == "" {
 		pathVal = "/usr/local/bin:/usr/bin:/bin"
@@ -479,9 +604,12 @@ func (ce *CommandExecutor) buildScrubbedEnv(homeDir, tmpRoot, mcpCfgPath, agySet
 		fmt.Sprintf("LECTERN_ATTEMPT_TURN=%d", in.AttemptTurn),
 	}
 	if ce.TLSCAPath != "" {
+		if sslCertFile == "" {
+			sslCertFile = ce.TLSCAPath
+		}
 		env = append(env,
 			"LECTERN_TLS_CA="+ce.TLSCAPath,
-			"SSL_CERT_FILE="+ce.TLSCAPath,
+			"SSL_CERT_FILE="+sslCertFile,
 			"NODE_EXTRA_CA_CERTS="+ce.TLSCAPath,
 		)
 	}

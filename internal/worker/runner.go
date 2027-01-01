@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -147,6 +148,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
+			log.Printf("worker claim error: %v", err)
 			select {
 			case <-ctx.Done():
 				return nil
@@ -157,7 +159,12 @@ func (r *Runner) Run(ctx context.Context) error {
 		if claim == nil {
 			continue
 		}
-		_ = r.executeClaimedJob(ctx, claim)
+		log.Printf("worker claimed job=%s type=%s phase=%s role=%s", claim.JobID, claim.JobType, claim.Phase, claim.Role)
+		if err := r.executeClaimedJob(ctx, claim); err != nil {
+			log.Printf("worker job=%s phase=%s failed: %v", claim.JobID, claim.Phase, err)
+		} else {
+			log.Printf("worker job=%s phase=%s completed", claim.JobID, claim.Phase)
+		}
 	}
 }
 
@@ -221,7 +228,9 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 
 		if err != nil {
 			if !canceledByServer.Load() && ctx.Err() == nil {
-				_ = r.sendFail(context.Background(), claim.JobID, err.Error(), true)
+				if ferr := r.sendFail(context.Background(), claim.JobID, err.Error(), true); ferr != nil {
+					log.Printf("worker job=%s sendFail error: %v", claim.JobID, ferr)
+				}
 			}
 			return err
 		}
@@ -229,13 +238,16 @@ func (r *Runner) executeClaimedJob(ctx context.Context, claim *workerapi.ClaimRe
 		compResp, cerr := r.sendComplete(ctx, claim.JobID, turnOut)
 		if cerr != nil {
 			if !canceledByServer.Load() && ctx.Err() == nil {
-				_ = r.sendFail(context.Background(), claim.JobID, cerr.Error(), true)
+				if ferr := r.sendFail(context.Background(), claim.JobID, cerr.Error(), true); ferr != nil {
+					log.Printf("worker job=%s sendFail error: %v", claim.JobID, ferr)
+				}
 			}
 			return cerr
 		}
 		if compResp.Outcome == workerapi.OutcomeRetryT1 && compResp.EphemeralToken != "" {
 			curToken = compResp.EphemeralToken
 			retryDiags = compResp.Diagnostics
+			log.Printf("worker job=%s retrying T1 (turn=%d diagnostics=%d)", claim.JobID, turn+1, len(retryDiags))
 			continue
 		}
 		return nil
