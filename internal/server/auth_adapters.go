@@ -79,6 +79,17 @@ func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*we
 	if err != nil {
 		return nil, err
 	}
+	files := make([]web.ReviewFileSnapshot, 0, len(d.Files))
+	for _, f := range d.Files {
+		files = append(files, web.ReviewFileSnapshot{
+			Path:        f.Path,
+			OldPath:     f.OldPath,
+			ChangeType:  f.ChangeType,
+			BaseRaw:     f.BaseRaw,
+			ProposedRaw: f.ProposedRaw,
+			Oversized:   f.Oversized,
+		})
+	}
 	return &web.ReviewDetail{
 		ReviewItem:       toWebReviewItem(d.ReviewSummary),
 		BaseCommit:       d.BaseCommit,
@@ -88,6 +99,7 @@ func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*we
 		T1Diagnostics:    d.T1Diagnostics,
 		PRComments:       d.PRComments,
 		UnifiedDiff:      d.UnifiedDiff,
+		Files:            files,
 	}, nil
 }
 
@@ -102,10 +114,23 @@ func (w *webReviewAdapter) RejectReview(ctx context.Context, jobID, actor, reaso
 }
 
 func (w *webReviewAdapter) ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error {
+	return w.ReviseReviewBatch(ctx, jobID, actor, comment, path, line, nil)
+}
+
+func (w *webReviewAdapter) ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []web.ReviewCommentInput) error {
+	batch := make([]ReviseCommentItem, 0, len(items))
+	for _, it := range items {
+		batch = append(batch, ReviseCommentItem{
+			Path:    it.Path,
+			Line:    it.Line,
+			Comment: it.Comment,
+		})
+	}
 	_, err := w.coord.ReviseReviewJob(ctx, jobID, actor, ReviseReviewRequest{
-		Comment: comment,
-		Path:    path,
-		Line:    line,
+		Comment:  comment,
+		Path:     path,
+		Line:     line,
+		Comments: batch,
 	})
 	if err == nil {
 		return nil

@@ -22,6 +22,11 @@ import (
 // MaxReviewCommentBytes caps owner review revision comments submitted via REST API, Web UI, or CLI.
 const MaxReviewCommentBytes = 16384
 
+// MaxReviewCommentsPerBatch bounds the number of inline comments accepted in one revise batch.
+const MaxReviewCommentsPerBatch = 50
+
+const maxReviewSnapshotBytes = 2 << 20
+
 // ErrInvalidReviewState signals that a job is not in an actionable Tier C human-review state.
 var ErrInvalidReviewState = errors.New("job is not awaiting human Tier C review")
 
@@ -47,7 +52,17 @@ type ReviewSummary struct {
 	UpdatedAt       string   `json:"updated_at"`
 }
 
-// ReviewDiff contains full provenance, Tier B findings, and unified Git diff for `lectern review diff <id>`.
+// ReviewFileSnapshot captures base and proposed UTF-8 file contents for one changed file in a Tier C review.
+type ReviewFileSnapshot struct {
+	Path        string `json:"path"`
+	OldPath     string `json:"old_path,omitempty"`
+	ChangeType  string `json:"change_type"` // "added" | "modified" | "deleted" | "renamed"
+	BaseRaw     string `json:"base_raw,omitempty"`
+	ProposedRaw string `json:"proposed_raw,omitempty"`
+	Oversized   bool   `json:"oversized,omitempty"`
+}
+
+// ReviewDiff contains full provenance, Tier B findings, per-file snapshots, and unified Git diff for `lectern review diff <id>`.
 type ReviewDiff struct {
 	ReviewSummary
 	BaseCommit       string                      `json:"base_commit"`
@@ -57,6 +72,7 @@ type ReviewDiff struct {
 	T1Diagnostics    []markdown.Diagnostic       `json:"t1_diagnostics,omitempty"`
 	PRComments       []workerapi.PRCommentView   `json:"pr_comments,omitempty"`
 	UnifiedDiff      string                      `json:"unified_diff"`
+	Files            []ReviewFileSnapshot        `json:"files,omitempty"`
 }
 
 // ReviewActionResult summarizes a completed `approve`, `reject`, or `revise` action on a Tier C review job.
@@ -66,11 +82,19 @@ type ReviewActionResult struct {
 	ResultCommit string `json:"result_commit,omitempty"`
 }
 
-// ReviseReviewRequest is accepted by POST /api/v1/reviews/{id}/revise.
-type ReviseReviewRequest struct {
-	Comment string `json:"comment"`
+// ReviseCommentItem represents one anchored inline comment within a batched Tier C revision request.
+type ReviseCommentItem struct {
 	Path    string `json:"path,omitempty"`
 	Line    int    `json:"line,omitempty"`
+	Comment string `json:"comment"`
+}
+
+// ReviseReviewRequest is accepted by POST /api/v1/reviews/{id}/revise.
+type ReviseReviewRequest struct {
+	Comment  string              `json:"comment,omitempty"`
+	Path     string              `json:"path,omitempty"`
+	Line     int                 `json:"line,omitempty"`
+	Comments []ReviseCommentItem `json:"comments,omitempty"`
 }
 
 // RejectReviewRequest is accepted by POST /api/v1/reviews/{id}/reject.
@@ -126,6 +150,55 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 			})
 		}
 	}
+	var files []ReviewFileSnapshot
+	if baseSHA != "" && revSHA != "" {
+		if entries, derr := c.Repo.DiffNameStatus(ctx, baseSHA, revSHA); derr == nil {
+			files = make([]ReviewFileSnapshot, 0, len(entries))
+			for _, ent := range entries {
+				snap := ReviewFileSnapshot{Path: ent.Path}
+				switch ent.Status {
+				case "A":
+					snap.ChangeType = "added"
+					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, revSHA, ent.Path); rerr == nil {
+						if len(b) > maxReviewSnapshotBytes {
+							snap.Oversized = true
+						} else {
+							snap.ProposedRaw = string(b)
+						}
+					}
+				case "D":
+					snap.ChangeType = "deleted"
+					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, baseSHA, ent.Path); rerr == nil {
+						if len(b) > maxReviewSnapshotBytes {
+							snap.Oversized = true
+						} else {
+							snap.BaseRaw = string(b)
+						}
+					}
+				default:
+					snap.ChangeType = "modified"
+					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, baseSHA, ent.Path); rerr == nil {
+						if len(b) > maxReviewSnapshotBytes {
+							snap.Oversized = true
+						} else {
+							snap.BaseRaw = string(b)
+						}
+					}
+					if !snap.Oversized {
+						if b, rerr := c.Repo.ReadBlobAtCommit(ctx, revSHA, ent.Path); rerr == nil {
+							if len(b) > maxReviewSnapshotBytes {
+								snap.Oversized = true
+								snap.BaseRaw = ""
+							} else {
+								snap.ProposedRaw = string(b)
+							}
+						}
+					}
+				}
+				files = append(files, snap)
+			}
+		}
+	}
 	return &ReviewDiff{
 		ReviewSummary:    toReviewSummary(job),
 		BaseCommit:       baseSHA,
@@ -135,6 +208,7 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 		T1Diagnostics:    payload.T1Diagnostics,
 		PRComments:       prComments,
 		UnifiedDiff:      diffText,
+		Files:            files,
 	}, nil
 }
 
@@ -279,46 +353,73 @@ func (c *Coordinator) ReviseReviewJob(ctx context.Context, jobID, actor string, 
 	if strings.TrimSpace(actor) == "" {
 		actor = "cli:owner"
 	}
-	comment := strings.TrimSpace(req.Comment)
-	if comment == "" {
+	var rawItems []ReviseCommentItem
+	if strings.TrimSpace(req.Comment) != "" || strings.TrimSpace(req.Path) != "" || req.Line != 0 {
+		rawItems = append(rawItems, ReviseCommentItem{
+			Path:    req.Path,
+			Line:    req.Line,
+			Comment: req.Comment,
+		})
+	}
+	rawItems = append(rawItems, req.Comments...)
+	if len(rawItems) == 0 {
 		return nil, fmt.Errorf("%w: comment is required", ErrInvalidReviewInput)
 	}
-	if !utf8.ValidString(comment) {
-		return nil, fmt.Errorf("%w: comment must be valid UTF-8", ErrInvalidReviewInput)
-	}
-	if len(comment) > MaxReviewCommentBytes {
-		return nil, fmt.Errorf("%w: comment exceeds %d byte limit", ErrInvalidReviewInput, MaxReviewCommentBytes)
-	}
-	if secDiags := checkPreflightSecrets("review_revise", actor, "owner", "local_review", id,
-		preflightField{"review_comment", comment},
-	); len(secDiags) > 0 {
-		return nil, fmt.Errorf("%w: T1-SECRET preflight failed: %s", ErrInvalidReviewInput, formatTier1Errors(secDiags))
+	if len(rawItems) > MaxReviewCommentsPerBatch {
+		return nil, fmt.Errorf("%w: too many comments (max %d)", ErrInvalidReviewInput, MaxReviewCommentsPerBatch)
 	}
 
-	if req.Line < 0 {
-		return nil, fmt.Errorf("%w: line must be >= 0", ErrInvalidReviewInput)
-	}
-	rawPath := strings.TrimSpace(req.Path)
-	cleanPath := ""
-	if rawPath != "" {
-		if strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "..") {
-			return nil, fmt.Errorf("%w: path must be a relative wiki/ path without '..'", ErrInvalidReviewInput)
+	pol := c.loadPolicy()
+	totalBytes := 0
+	validated := make([]ReviseCommentItem, 0, len(rawItems))
+	hasTargetPath := false
+	for idx, item := range rawItems {
+		comment := strings.TrimSpace(item.Comment)
+		if comment == "" {
+			return nil, fmt.Errorf("%w: comment is required", ErrInvalidReviewInput)
 		}
-		cleanPath = markdown.CleanCanonicalPath(rawPath)
-		pol := c.loadPolicy()
-		if msg := markdown.CheckWorkerWritePath(cleanPath, pol); msg != "" {
-			return nil, fmt.Errorf("%w: %s", ErrInvalidReviewInput, msg)
+		if !utf8.ValidString(comment) {
+			return nil, fmt.Errorf("%w: comment must be valid UTF-8", ErrInvalidReviewInput)
 		}
-		baseName := cleanPath
-		if idx := strings.LastIndexByte(cleanPath, '/'); idx >= 0 {
-			baseName = cleanPath[idx+1:]
+		totalBytes += len(comment)
+		if totalBytes > MaxReviewCommentBytes {
+			return nil, fmt.Errorf("%w: comment exceeds %d byte limit", ErrInvalidReviewInput, MaxReviewCommentBytes)
 		}
-		if !markdown.IsValidSlug(baseName) {
-			return nil, fmt.Errorf("%w: filename %q must be lowercase ASCII kebab-case ending in .md", ErrInvalidReviewInput, baseName)
+		if secDiags := checkPreflightSecrets("review_revise", actor, "owner", "local_review", id,
+			preflightField{fmt.Sprintf("review_comment_%d", idx+1), comment},
+		); len(secDiags) > 0 {
+			return nil, fmt.Errorf("%w: T1-SECRET preflight failed: %s", ErrInvalidReviewInput, formatTier1Errors(secDiags))
 		}
-	}
-	if req.Line > 0 && cleanPath == "" {
-		return nil, fmt.Errorf("%w: line requires a non-empty path", ErrInvalidReviewInput)
+		if item.Line < 0 {
+			return nil, fmt.Errorf("%w: line must be >= 0", ErrInvalidReviewInput)
+		}
+		rawPath := strings.TrimSpace(item.Path)
+		cleanPath := ""
+		if rawPath != "" {
+			if strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "..") {
+				return nil, fmt.Errorf("%w: path must be a relative wiki/ path without '..'", ErrInvalidReviewInput)
+			}
+			cleanPath = markdown.CleanCanonicalPath(rawPath)
+			if msg := markdown.CheckWorkerWritePath(cleanPath, pol); msg != "" {
+				return nil, fmt.Errorf("%w: %s", ErrInvalidReviewInput, msg)
+			}
+			baseName := cleanPath
+			if slash := strings.LastIndexByte(cleanPath, '/'); slash >= 0 {
+				baseName = cleanPath[slash+1:]
+			}
+			if !markdown.IsValidSlug(baseName) {
+				return nil, fmt.Errorf("%w: filename %q must be lowercase ASCII kebab-case ending in .md", ErrInvalidReviewInput, baseName)
+			}
+			hasTargetPath = true
+		}
+		if item.Line > 0 && cleanPath == "" {
+			return nil, fmt.Errorf("%w: line requires a non-empty path", ErrInvalidReviewInput)
+		}
+		validated = append(validated, ReviseCommentItem{
+			Path:    cleanPath,
+			Line:    item.Line,
+			Comment: comment,
+		})
 	}
 
 	job, _, err := c.StateDB.GetJob(ctx, id)
@@ -334,20 +435,24 @@ func (c *Coordinator) ReviseReviewJob(ctx context.Context, jobID, actor string, 
 
 	var payload StoredJobPayload
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
-	payload.PRComments = []github.FeedbackItem{{
-		Kind:  "owner_review",
-		ID:    int64(job.PRRevisionCount + 1),
-		State: "CHANGES_REQUESTED",
-		Path:  cleanPath,
-		Line:  req.Line,
-		Body:  comment,
-	}}
+	baseID := int64(job.PRRevisionCount * 100)
+	payload.PRComments = make([]github.FeedbackItem, 0, len(validated))
+	for i, it := range validated {
+		payload.PRComments = append(payload.PRComments, github.FeedbackItem{
+			Kind:  "owner_review",
+			ID:    baseID + int64(i+1),
+			State: "CHANGES_REQUESTED",
+			Path:  it.Path,
+			Line:  it.Line,
+			Body:  it.Comment,
+		})
+	}
 	payload.T1Diagnostics = nil
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.StateDB.ScheduleOwnerReviewRevision(ctx, job.ID, actor, string(payloadBytes), cleanPath != ""); err != nil {
+	if err := c.StateDB.ScheduleOwnerReviewRevision(ctx, job.ID, actor, string(payloadBytes), hasTargetPath); err != nil {
 		if errors.Is(err, state.ErrInvalidTransition) {
 			return nil, fmt.Errorf("%w: concurrent review transition", ErrInvalidReviewState)
 		}

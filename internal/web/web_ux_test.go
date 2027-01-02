@@ -196,3 +196,111 @@ func TestWebUXBrandingListingsMarkdownBoxesAndPagination(t *testing.T) {
 		t.Fatalf("expected Prev link preserving dir filter, got %q", pv.Links[0].URL)
 	}
 }
+
+type batchStubReviews struct {
+	stubReviews
+	gotItems   []ReviewCommentInput
+	gotComment string
+}
+
+func (b *batchStubReviews) ReviseReviewBatch(_ context.Context, _, _, comment, _ string, _ int, items []ReviewCommentInput) error {
+	b.gotComment = comment
+	b.gotItems = append([]ReviewCommentInput(nil), items...)
+	return nil
+}
+
+func TestWebUXReviewDualModeAndBatchComments(t *testing.T) {
+	repoRoot := t.TempDir()
+	rev := &batchStubReviews{
+		stubReviews: stubReviews{
+			detail: &ReviewDetail{
+				ReviewItem:   ReviewItem{ChangeID: "rev-dual-1", Status: state.StatusAwaitingHuman, EffectiveTrust: auth.TrustOwnerTrusted, Summary: "Dual diff"},
+				BaseCommit:   "aaa111",
+				ReviewCommit: "bbb222",
+				Files: []ReviewFileSnapshot{
+					{
+						Path:        "wiki/concepts/alpha.md",
+						ChangeType:  "modified",
+						BaseRaw:     "---\ntitle: Alpha\nstatus: stub\n---\n# Alpha\n\nOld text.\n",
+						ProposedRaw: "---\ntitle: Alpha\nstatus: active\n---\n# Alpha\n\nNew text.\n",
+					},
+					{
+						Path:        "raw/2026/12/source.md",
+						ChangeType:  "added",
+						ProposedRaw: "---\ntitle: Raw\n---\nImmutable raw.\n",
+					},
+				},
+			},
+		},
+	}
+	sess := &stubWebSession{
+		configured: true,
+		sess:       &auth.SessionView{Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-dual", ExpiresAt: time.Now().Add(time.Hour)},
+	}
+	h := NewHandler(Config{
+		RepoRoot:      repoRoot,
+		PublicBaseURL: "https://wiki.example.com",
+		Reviews:       rev,
+		Sessions:      sess,
+	})
+
+	rec := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/reviews/rev-dual-1", nil)
+	h.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /reviews/rev-dual-1 = %d", rec.Code)
+	}
+	if strings.Contains(body, "style=") || strings.Contains(body, "<script>") {
+		t.Fatalf("review_detail leaked inline style= or <script>")
+	}
+	for _, want := range []string{
+		`data-review-root`,
+		`data-change-id="rev-dual-1"`,
+		`data-review-commit="bbb222"`,
+		`data-diff-mode="formatted"`,
+		`data-diff-pane="formatted"`,
+		`data-diff-pane="raw-sxs"`,
+		`data-diff-pane="unified"`,
+		`Frontmatter Delta`,
+		`data-add-comment data-path="wiki/concepts/alpha.md"`,
+		`id="review-comments-json"`,
+		`data-review-bar`,
+		`Read-only`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("review_detail missing %q", want)
+		}
+	}
+	if strings.Contains(body, `data-add-comment data-path="raw/2026/12/source.md"`) {
+		t.Fatalf("immutable raw/ file must not render comment trigger buttons")
+	}
+
+	// Valid batched comments_json submission.
+	doPost := func(form url.Values) *httptest.ResponseRecorder {
+		form.Set("csrf_token", "csrf-dual")
+		rr := httptest.NewRecorder()
+		pr, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/reviews/rev-dual-1/revise", strings.NewReader(form.Encode()))
+		pr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		pr.Header.Set("Origin", "https://wiki.example.com")
+		h.ServeHTTP(rr, pr)
+		return rr
+	}
+	if rr := doPost(url.Values{
+		"comment":       {"Summary note"},
+		"comments_json": {`[{"path":"wiki/concepts/alpha.md","line":7,"comment":"Fix sentence"}]`},
+	}); rr.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on valid batch revise, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if rev.gotComment != "Summary note" || len(rev.gotItems) != 1 || rev.gotItems[0].Line != 7 {
+		t.Fatalf("unexpected batch forwarding: comment=%q items=%+v", rev.gotComment, rev.gotItems)
+	}
+
+	// Malformed JSON and negative line return HTTP 400.
+	if rr := doPost(url.Values{"comments_json": {`{not-json`}}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed comments_json, got %d", rr.Code)
+	}
+	if rr := doPost(url.Values{"comments_json": {`[{"path":"wiki/concepts/alpha.md","line":-1,"comment":"bad"}]`}}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative line in comments_json, got %d", rr.Code)
+	}
+}

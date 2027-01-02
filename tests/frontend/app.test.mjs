@@ -354,3 +354,364 @@ test("toggles [data-md-switch] panes independently and preserves raw copy source
   await Promise.resolve();
   assert.deepEqual(written, ["---\ntitle: A\n---\n# A\n"]);
 });
+
+function createMiniElement(tag) {
+  const attrs = new Map();
+  const classSet = new Set();
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    value: "",
+    type: "",
+    rows: 0,
+    placeholder: "",
+    hidden: false,
+    dataset: {},
+    children: [],
+    parentNode: null,
+    get firstChild() {
+      return el.children.length > 0 ? el.children[0] : null;
+    },
+    get style() {
+      throw new Error("app.js must not mutate inline .style on review UI elements");
+    },
+    classList: {
+      add(c) {
+        classSet.add(c);
+      },
+      remove(c) {
+        classSet.delete(c);
+        el.className = [...classSet].join(" ");
+      },
+      contains(c) {
+        return classSet.has(c) || el.className.split(/\s+/).includes(c);
+      },
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.has(k) ? attrs.get(k) : null;
+    },
+    appendChild(child) {
+      child.parentNode = el;
+      el.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = el.children.indexOf(child);
+      if (idx >= 0) {
+        el.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+    querySelector(sel) {
+      return el.querySelectorAll(sel)[0] ?? null;
+    },
+    querySelectorAll(sel) {
+      const hits = [];
+      const walk = (node) => {
+        for (const ch of node.children ?? []) {
+          if (matchesSimpleSelector(ch, sel)) hits.push(ch);
+          walk(ch);
+        }
+      };
+      walk(el);
+      return hits;
+    },
+    closest(sel) {
+      let cur = el;
+      while (cur) {
+        if (matchesSimpleSelector(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    focus() {},
+    select() {},
+  };
+  return el;
+}
+
+function matchesSimpleSelector(el, sel) {
+  if (!el || !sel) return false;
+  if (sel === "textarea") return el.tagName === "TEXTAREA";
+  if (sel === ".comment-composer") return el.className === "comment-composer";
+  if (sel === ".diff-sub-hidden") return el.classList.contains("diff-sub-hidden");
+  if (sel === 'textarea[name="comment"]') return el.tagName === "TEXTAREA" && el.getAttribute("name") === "comment";
+  if (sel === "[data-fold-row][data-fold-group]") return el.dataset.foldRow !== undefined && el.dataset.foldGroup !== undefined;
+  const multiFold = sel.match(/^\[data-fold-row\]\[data-fold-group="([^"]+)"\]$/);
+  if (multiFold) return el.dataset.foldRow !== undefined && el.dataset.foldGroup === multiFold[1];
+  const foldItem = sel.match(/^\[data-fold-item="([^"]+)"\]$/);
+  if (foldItem) return el.dataset.foldItem === foldItem[1];
+  const sfGroup = sel.match(/^\[data-subfold-group="([^"]+)"\]$/);
+  if (sfGroup) return el.dataset.subfoldGroup === sfGroup[1];
+  const sfDiv = sel.match(/^\[data-subfold-divider="([^"]+)"\]$/);
+  if (sfDiv) return el.dataset.subfoldDivider === sfDiv[1];
+  const attrOnly = sel.match(/^\[data-([a-z-]+)\]$/);
+  if (attrOnly) {
+    const key = attrOnly[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    return el.dataset && Object.prototype.hasOwnProperty.call(el.dataset, key);
+  }
+  return false;
+}
+
+test("switches dual-mode diffs, expands progressive folds, and manages staged inline comments", () => {
+  const storageMap = new Map();
+  const docListeners = new Map();
+  const confirmCalls = [];
+
+  const root = createMiniElement("main");
+  root.dataset = { reviewRoot: "", changeId: "rev-1", reviewCommit: "sha1" };
+
+  // Page-wide mode buttons.
+  const globalFmtBtn = createMiniElement("button");
+  globalFmtBtn.dataset = { diffMode: "formatted" };
+  globalFmtBtn.setAttribute("aria-pressed", "true");
+  const globalRawBtn = createMiniElement("button");
+  globalRawBtn.dataset = { diffMode: "raw-sxs" };
+  globalRawBtn.setAttribute("aria-pressed", "false");
+  const expandAllFilesBtn = createMiniElement("button");
+  expandAllFilesBtn.dataset = { expandAllFiles: "" };
+  root.appendChild(globalFmtBtn);
+  root.appendChild(globalRawBtn);
+  root.appendChild(expandAllFilesBtn);
+
+  // Markdown file card with Formatted SxS and Raw SxS panes + fold divider + comment slot.
+  const card = createMiniElement("section");
+  card.dataset = { diffFile: "" };
+  const paneFmt = createMiniElement("div");
+  paneFmt.dataset = { diffPane: "formatted" };
+  const paneRaw = createMiniElement("div");
+  paneRaw.dataset = { diffPane: "raw-sxs" };
+  paneRaw.hidden = true;
+  const cardFmtBtn = createMiniElement("button");
+  cardFmtBtn.dataset = { diffMode: "formatted" };
+  cardFmtBtn.setAttribute("aria-pressed", "true");
+  const cardRawBtn = createMiniElement("button");
+  cardRawBtn.dataset = { diffMode: "raw-sxs" };
+  cardRawBtn.setAttribute("aria-pressed", "false");
+  const foldFileBtn = createMiniElement("button");
+  foldFileBtn.dataset = { foldFile: "" };
+  card.appendChild(cardFmtBtn);
+  card.appendChild(cardRawBtn);
+  card.appendChild(foldFileBtn);
+  card.appendChild(paneFmt);
+  card.appendChild(paneRaw);
+
+  // Fold group with 3 hidden items + divider in Raw pane.
+  const foldRow = createMiniElement("tr");
+  foldRow.dataset = { foldRow: "", foldGroup: "1" };
+  const remSpan = createMiniElement("span");
+  remSpan.dataset = { foldRemaining: "" };
+  remSpan.textContent = "3 unchanged lines hidden";
+  const stepBtn = createMiniElement("button");
+  stepBtn.dataset = { foldStep: "2", foldGroup: "1" };
+  const allBtn = createMiniElement("button");
+  allBtn.dataset = { foldAll: "", foldGroup: "1" };
+  foldRow.appendChild(remSpan);
+  foldRow.appendChild(stepBtn);
+  foldRow.appendChild(allBtn);
+  paneRaw.appendChild(foldRow);
+  const f1 = createMiniElement("tr");
+  f1.dataset = { foldItem: "1" };
+  f1.hidden = true;
+  const f2 = createMiniElement("tr");
+  f2.dataset = { foldItem: "1" };
+  f2.hidden = true;
+  const f3 = createMiniElement("tr");
+  f3.dataset = { foldItem: "1" };
+  f3.hidden = true;
+  paneRaw.appendChild(f1);
+  paneRaw.appendChild(f2);
+  paneRaw.appendChild(f3);
+
+  // Subfold table row inside Formatted pane.
+  const sfBtn = createMiniElement("button");
+  sfBtn.dataset = { subfoldExpand: "tbl-1-1" };
+  const sfDiv = createMiniElement("tr");
+  sfDiv.dataset = { subfoldDivider: "tbl-1-1" };
+  sfDiv.appendChild(sfBtn);
+  const sfHidden = createMiniElement("tr");
+  sfHidden.className = "diff-sub-hidden";
+  sfHidden.classList.add("diff-sub-hidden");
+  sfHidden.dataset = { subfoldGroup: "tbl-1-1" };
+  paneFmt.appendChild(sfDiv);
+  paneFmt.appendChild(sfHidden);
+
+  // Matching comment slots in BOTH panes.
+  const addBtn = createMiniElement("button");
+  addBtn.dataset = { addComment: "", path: "wiki/concepts/a.md", line: "10" };
+  const slotRowFmt = createMiniElement("tr");
+  slotRowFmt.dataset = { commentSlotRow: "" };
+  slotRowFmt.hidden = true;
+  const slotFmt = createMiniElement("div");
+  slotFmt.dataset = { commentSlot: "", path: "wiki/concepts/a.md", line: "10" };
+  slotRowFmt.appendChild(slotFmt);
+  paneFmt.appendChild(addBtn);
+  paneFmt.appendChild(slotRowFmt);
+
+  const slotRowRaw = createMiniElement("tr");
+  slotRowRaw.dataset = { commentSlotRow: "" };
+  slotRowRaw.hidden = true;
+  const slotRaw = createMiniElement("div");
+  slotRaw.dataset = { commentSlot: "", path: "wiki/concepts/a.md", line: "10" };
+  slotRowRaw.appendChild(slotRaw);
+  paneRaw.appendChild(slotRowRaw);
+  root.appendChild(card);
+
+  // Non-markdown card with only raw-sxs / unified panes.
+  const txtCard = createMiniElement("section");
+  txtCard.dataset = { diffFile: "" };
+  const txtRawPane = createMiniElement("div");
+  txtRawPane.dataset = { diffPane: "raw-sxs" };
+  const txtUniPane = createMiniElement("div");
+  txtUniPane.dataset = { diffPane: "unified" };
+  txtUniPane.hidden = true;
+  txtCard.appendChild(txtRawPane);
+  txtCard.appendChild(txtUniPane);
+  root.appendChild(txtCard);
+
+  // Sticky bar + revise form + approve form.
+  const bar = createMiniElement("div");
+  bar.dataset = { reviewBar: "" };
+  bar.hidden = true;
+  const barCount = createMiniElement("strong");
+  barCount.dataset = { reviewBarCount: "" };
+  const barSum = createMiniElement("span");
+  barSum.dataset = { reviewBarSummary: "" };
+  bar.appendChild(barCount);
+  bar.appendChild(barSum);
+  root.appendChild(bar);
+
+  const commentsHidden = createMiniElement("input");
+  const reviseForm = createMiniElement("form");
+  reviseForm.dataset = { reviseForm: "" };
+  const overallTA = createMiniElement("textarea");
+  overallTA.setAttribute("name", "comment");
+  reviseForm.appendChild(overallTA);
+  root.appendChild(reviseForm);
+
+  const approveForm = createMiniElement("form");
+  approveForm.dataset = { approveForm: "", confirm: "Approve?" };
+
+  const document = {
+    body: { appendChild() {}, removeChild() {} },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    querySelector(sel) {
+      return sel === "[data-review-root]" ? root : null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return id === "review-comments-json" ? commentsHidden : null;
+    },
+    createElement: createMiniElement,
+  };
+  const windowObj = {
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    confirm(msg) {
+      confirmCalls.push(msg);
+      return false;
+    },
+    setTimeout() {
+      return 1;
+    },
+    clearTimeout() {},
+  };
+  const context = vm.createContext({ window: windowObj, document, navigator: {} });
+  vm.runInContext(APP_SOURCE, context, { filename: "app.js" });
+
+  const dispatch = (type, ev) => {
+    for (const fn of docListeners.get(type) ?? []) fn(ev);
+  };
+
+  // 1. Page-wide diff mode switches markdown card to raw-sxs and keeps non-markdown on raw-sxs.
+  dispatch("click", { target: globalRawBtn });
+  assert.equal(paneFmt.hidden, true);
+  assert.equal(paneRaw.hidden, false);
+  assert.equal(globalRawBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(txtRawPane.hidden, false);
+  dispatch("click", { target: globalFmtBtn });
+  assert.equal(paneFmt.hidden, false);
+  assert.equal(paneRaw.hidden, true);
+  assert.equal(txtRawPane.hidden, false); // non-markdown gracefully stays on raw-sxs
+
+  // 2. Progressive fold step reveals 2 lines and updates remaining count, then Expand all reveals last line.
+  dispatch("click", { target: stepBtn });
+  assert.equal(f1.hidden, false);
+  assert.equal(f2.hidden, false);
+  assert.equal(f3.hidden, true);
+  assert.equal(remSpan.textContent, "1 unchanged lines hidden");
+  assert.equal(foldRow.hidden, false);
+  dispatch("click", { target: allBtn });
+  assert.equal(f3.hidden, false);
+  assert.equal(foldRow.hidden, true);
+
+  // 3. Sub-fold table expansion removes diff-sub-hidden and hides divider.
+  dispatch("click", { target: sfBtn });
+  assert.equal(sfHidden.classList.contains("diff-sub-hidden"), false);
+  assert.equal(sfDiv.hidden, true);
+
+  // 4. Add staged inline comment -> synced across both slots, localStorage, hidden JSON input, and sticky bar.
+  dispatch("click", { target: addBtn });
+  assert.equal(slotRowFmt.hidden, false);
+  const composer = slotFmt.querySelector(".comment-composer");
+  assert.ok(composer);
+  const ta = composer.querySelector("textarea");
+  ta.value = "Tighten claim";
+  const saveBtn = composer.children[1].children[0];
+  dispatch("click", { target: saveBtn });
+
+  assert.equal(slotFmt.children.length, 1);
+  assert.equal(slotRaw.children.length, 1);
+  assert.equal(slotRowRaw.hidden, false);
+  assert.equal(bar.hidden, false);
+  assert.equal(barCount.textContent, "1 staged comment");
+  assert.deepEqual(JSON.parse(commentsHidden.value), [
+    { path: "wiki/concepts/a.md", line: 10, comment: "Tighten claim" },
+  ]);
+  assert.ok(storageMap.has("lectern.reviewDraft.rev-1.sha1"));
+
+  // 5. Approve guard warns when staged comments exist.
+  let approveBlocked = false;
+  dispatch("submit", {
+    target: approveForm,
+    preventDefault() {
+      approveBlocked = true;
+    },
+  });
+  assert.equal(approveBlocked, true);
+  assert.match(confirmCalls[0], /1 staged inline review comment/);
+
+  // 6. Edit staged comment.
+  const editBtn = slotFmt.children[0].children[1].children[0];
+  dispatch("click", { target: editBtn });
+  const editComp = slotFmt.querySelector(".comment-composer");
+  editComp.querySelector("textarea").value = "Updated claim";
+  dispatch("click", { target: editComp.children[1].children[0] });
+  assert.deepEqual(JSON.parse(commentsHidden.value), [
+    { path: "wiki/concepts/a.md", line: 10, comment: "Updated claim" },
+  ]);
+
+  // 7. Submit revise form clears localStorage drafts and preserves comments_json for POST.
+  let reviseBlocked = false;
+  dispatch("submit", {
+    target: reviseForm,
+    preventDefault() {
+      reviseBlocked = true;
+    },
+  });
+  assert.equal(reviseBlocked, false);
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-1.sha1"), false);
+});

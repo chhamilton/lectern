@@ -93,7 +93,7 @@ func registerReviewTemplates(t *template.Template) {
 </head>
 <body>
 {{template "nav" .Nav}}
-<main class="container">
+<main class="container wide" data-review-root data-change-id="{{.Diff.ChangeID}}" data-review-commit="{{.Diff.ReviewCommit}}">
   <section class="card">
     <h1>Tier C Review: {{.Diff.Summary}}</h1>
     <dl class="meta-grid">
@@ -128,7 +128,7 @@ func registerReviewTemplates(t *template.Template) {
       </div>
     {{end}}
     <div class="actions-row">
-      <form method="post" action="/reviews/{{.Diff.ChangeID}}/approve" class="inline-form" data-confirm="Approve and merge this Tier C change onto main?">
+      <form method="post" action="/reviews/{{.Diff.ChangeID}}/approve" class="inline-form" data-approve-form data-confirm="Approve and merge this Tier C change onto main?">
         <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
         <button type="submit" class="btn primary">Approve &amp; Merge</button>
       </form>
@@ -139,20 +139,243 @@ func registerReviewTemplates(t *template.Template) {
       </form>
     </div>
   </section>
-  <section class="card">
-    <h2>Request Worker Revision</h2>
-    <form method="post" action="/reviews/{{.Diff.ChangeID}}/revise" class="form-grid">
-      <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
-      <div class="form-row"><label>Revision Comment</label><textarea name="comment" rows="4" required placeholder="Describe the edits the worker should apply to this review branch..."></textarea></div>
-      <div class="form-row"><label>Target Wiki Path (optional)</label><input type="text" name="path" placeholder="wiki/concepts/example.md"></div>
-      <div class="form-row"><label>Line Number (optional)</label><input type="number" name="line" min="0" placeholder="0"></div>
-      <div class="form-row"><button type="submit" class="btn primary">Queue Worker Revision</button></div>
-    </form>
+
+  {{if .HasFiles}}
+  <section class="card diff-toolbar-card">
+    <div class="guide-header">
+      <h2>Changed Files ({{len .FileDiffs}})</h2>
+      <div class="md-toolbar-controls">
+        <div class="segmented" role="group" aria-label="Diff view mode">
+          <button type="button" class="seg-btn" data-diff-mode="formatted" aria-pressed="true">Formatted SxS</button>
+          <button type="button" class="seg-btn" data-diff-mode="raw-sxs" aria-pressed="false">Raw SxS</button>
+          <button type="button" class="seg-btn" data-diff-mode="unified" aria-pressed="false">Raw Unified</button>
+        </div>
+        <button type="button" class="btn sm" data-expand-all-files>Expand all folds</button>
+      </div>
+    </div>
+    <div class="diff-file-index">
+      {{range .FileDiffs}}
+        <a class="diff-jump-pill" href="#review-file-{{.Slug}}">
+          <span class="badge {{if eq .ChangeType "added"}}ok{{else if eq .ChangeType "deleted"}}danger{{else}}accent{{end}}">{{.ChangeType}}</span>
+          <code>{{.Path}}</code>
+          <span class="diff-stat-add">+{{.AddedLines}}</span>
+          <span class="diff-stat-del">-{{.DeletedLines}}</span>
+        </a>
+      {{end}}
+    </div>
   </section>
+
+  {{range .FileDiffs}}
+  {{$file := .}}
+  <section class="card diff-file-card" id="review-file-{{.Slug}}" data-diff-file data-file-path="{{.Path}}" data-can-comment="{{if .CanComment}}true{{else}}false{{end}}">
+    <header class="diff-file-header">
+      <div class="diff-file-title">
+        <span class="badge {{if eq .ChangeType "added"}}ok{{else if eq .ChangeType "deleted"}}danger{{else}}accent{{end}}">{{.ChangeType}}</span>
+        <code>{{.Path}}</code>
+        <span class="diff-stat-add">+{{.AddedLines}}</span>
+        <span class="diff-stat-del">-{{.DeletedLines}}</span>
+        {{if not .CanComment}}<span class="badge" title="Workers cannot modify this path">Read-only</span>{{end}}
+      </div>
+      <div class="md-toolbar-controls">
+        {{if not .FallbackOnly}}
+        <div class="segmented" role="group" aria-label="View mode for {{.Path}}">
+          {{if .IsMarkdown}}
+          <button type="button" class="seg-btn" data-diff-mode="formatted" aria-pressed="{{if and .IsMarkdown (not .FallbackOnly)}}true{{else}}false{{end}}">Formatted SxS</button>
+          {{end}}
+          <button type="button" class="seg-btn" data-diff-mode="raw-sxs" aria-pressed="{{if and (not .IsMarkdown) (not .FallbackOnly)}}true{{else}}false{{end}}">Raw SxS</button>
+          <button type="button" class="seg-btn" data-diff-mode="unified" aria-pressed="{{if .FallbackOnly}}true{{else}}false{{end}}">Raw Unified</button>
+        </div>
+        <button type="button" class="btn sm" data-fold-file>Expand file</button>
+        {{end}}
+        {{if .Truncated}}<a class="btn sm" href="{{.FullURL}}">Show whole file</a>{{end}}
+        {{if .ProposedRaw}}<button type="button" class="btn sm" data-copy-target="file-{{.Index}}-proposed">Copy Proposed</button>{{end}}
+        {{if .UnifiedPatch}}<button type="button" class="btn sm" data-copy-target="file-{{.Index}}-patch">Copy Patch</button>{{end}}
+        {{if .CanComment}}
+        <button type="button" class="btn sm" data-add-comment data-path="{{.Path}}" data-line="0" data-label="File comment">+ Comment on file</button>
+        {{end}}
+      </div>
+    </header>
+    {{if .ProposedRaw}}<pre id="file-{{.Index}}-proposed" hidden><code>{{.ProposedRaw}}</code></pre>{{end}}
+    {{if .UnifiedPatch}}<pre id="file-{{.Index}}-patch" hidden><code>{{.UnifiedPatch}}</code></pre>{{end}}
+    <div class="comment-slot" data-comment-slot data-path="{{.Path}}" data-line="0"></div>
+
+    {{if .TruncatedNotice}}
+      <div class="alert warn diff-notice">{{.TruncatedNotice}}{{if .Truncated}} <a href="{{.FullURL}}">Show whole file</a>{{end}}</div>
+    {{end}}
+
+    {{if .Oversized}}
+      <p class="muted">Inline diff preview skipped for oversized file. Use Unified Git Diff below or inspect locally.</p>
+    {{else}}
+      {{if and .HasFrontmatter (or .HasFrontmatterDelta (ne .ChangeType "modified"))}}
+      <div class="fm-delta-wrap">
+        <div class="fm-delta-head">
+          <strong>Frontmatter Delta</strong>
+          {{if .CanComment}}
+          <button type="button" class="btn sm" data-add-comment data-path="{{.Path}}" data-line="1" data-label="Frontmatter">+ Comment on frontmatter</button>
+          {{end}}
+        </div>
+        <div class="table-scroll">
+          <table class="fm-delta-table">
+            <thead><tr><th>Key</th><th>Base</th><th>Proposed</th></tr></thead>
+            <tbody>
+              {{range .Frontmatter}}
+              <tr class="{{if eq .Status "added"}}diff-add{{else if eq .Status "deleted"}}diff-del{{else if eq .Status "modified"}}diff-mod{{end}}">
+                <td><code>{{.Key}}</code></td>
+                <td class="{{if or (eq .Status "deleted") (eq .Status "modified")}}diff-del{{end}}">{{.BaseVal}}</td>
+                <td class="{{if or (eq .Status "added") (eq .Status "modified")}}diff-add{{end}}">{{.ProposedVal}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        <div class="comment-slot" data-comment-slot data-path="{{.Path}}" data-line="1"></div>
+      </div>
+      {{end}}
+
+      {{if and .IsMarkdown (not .FallbackOnly)}}
+      <div class="diff-pane" data-diff-pane="formatted">
+        {{if .FormattedRows}}
+        <div class="table-scroll">
+          <table class="diff-table diff-formatted-table">
+            <thead><tr><th class="diff-gutter-head">Line</th><th>Base (main)</th><th>Proposed (review branch)</th><th class="diff-act-head"></th></tr></thead>
+            <tbody>
+              {{range .FormattedRows}}
+                {{if eq .Kind "fold"}}
+                <tr class="diff-fold-row" data-fold-row data-fold-group="{{.FoldGroup}}">
+                  <td colspan="4">
+                    <div class="diff-fold-inner">
+                      <span class="muted" data-fold-remaining>{{.FoldCount}} unchanged blocks hidden</span>
+                      {{if .SectionHeading}}<span class="badge">{{.SectionHeading}}</span>{{end}}
+                      <button type="button" class="btn sm diff-fold-btn" data-fold-step="3" data-fold-group="{{.FoldGroup}}">Show 3 more blocks</button>
+                      <button type="button" class="btn sm diff-fold-btn" data-fold-all data-fold-group="{{.FoldGroup}}">Expand all</button>
+                    </div>
+                  </td>
+                </tr>
+                {{else}}
+                <tr class="diff-row diff-kind-{{.Kind}}"{{if .FoldGroup}} data-fold-item="{{.FoldGroup}}"{{end}}{{if .Hidden}} hidden{{end}}>
+                  <td class="diff-gutter">{{.LineLabel}}</td>
+                  <td class="diff-cell diff-prose prose{{if or (eq .Kind "delete") (eq .Kind "replace")}} diff-del{{end}}">{{.LeftHTML}}</td>
+                  <td class="diff-cell diff-prose prose{{if or (eq .Kind "insert") (eq .Kind "replace")}} diff-add{{end}}">{{.RightHTML}}</td>
+                  <td class="diff-act-cell">
+                    {{if $file.CanComment}}
+                    <button type="button" class="comment-btn" title="Comment on {{.LineLabel}}" aria-label="Comment on {{$file.Path}} {{.LineLabel}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-label="{{.LineLabel}}">+</button>
+                    {{end}}
+                  </td>
+                </tr>
+                {{if $file.CanComment}}
+                <tr class="comment-slot-row" hidden data-comment-slot-row>
+                  <td colspan="4"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}"></div></td>
+                </tr>
+                {{end}}
+                {{end}}
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+          <p class="muted">No Markdown body blocks to display.</p>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if not .FallbackOnly}}
+      <div class="diff-pane" data-diff-pane="raw-sxs"{{if .IsMarkdown}} hidden{{end}}>
+        {{if .RawRows}}
+        <div class="table-scroll">
+          <table class="diff-table diff-raw-table">
+            <thead><tr><th class="diff-gutter-head">L</th><th>Base (main)</th><th class="diff-gutter-head">R</th><th>Proposed (review branch)</th><th class="diff-act-head"></th></tr></thead>
+            <tbody>
+              {{range .RawRows}}
+                {{if eq .Kind "fold"}}
+                <tr class="diff-fold-row" data-fold-row data-fold-group="{{.FoldGroup}}">
+                  <td colspan="5">
+                    <div class="diff-fold-inner">
+                      <span class="muted" data-fold-remaining>{{.FoldCount}} unchanged lines hidden</span>
+                      <button type="button" class="btn sm diff-fold-btn" data-fold-step="15" data-fold-group="{{.FoldGroup}}">Show 15 more lines</button>
+                      <button type="button" class="btn sm diff-fold-btn" data-fold-all data-fold-group="{{.FoldGroup}}">Expand all</button>
+                    </div>
+                  </td>
+                </tr>
+                {{else}}
+                <tr class="diff-row diff-kind-{{.Kind}}"{{if .FoldGroup}} data-fold-item="{{.FoldGroup}}"{{end}}{{if .Hidden}} hidden{{end}}>
+                  <td class="diff-gutter">{{if .LeftLine}}{{.LeftLine}}{{end}}</td>
+                  <td class="diff-cell diff-code{{if or (eq .Kind "delete") (eq .Kind "replace")}} diff-del{{end}}"><code>{{.LeftHTML}}</code></td>
+                  <td class="diff-gutter">{{if .RightLine}}{{.RightLine}}{{end}}</td>
+                  <td class="diff-cell diff-code{{if or (eq .Kind "insert") (eq .Kind "replace")}} diff-add{{end}}"><code>{{.RightHTML}}</code></td>
+                  <td class="diff-act-cell">
+                    {{if $file.CanComment}}
+                    <button type="button" class="comment-btn" title="Comment on line {{.AnchorLine}}" aria-label="Comment on {{$file.Path}} line {{.AnchorLine}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-label="L{{.AnchorLine}}">+</button>
+                    {{end}}
+                  </td>
+                </tr>
+                {{if $file.CanComment}}
+                <tr class="comment-slot-row" hidden data-comment-slot-row>
+                  <td colspan="5"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}"></div></td>
+                </tr>
+                {{end}}
+                {{end}}
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+          <p class="muted">No raw line differences.</p>
+        {{end}}
+      </div>
+      {{end}}
+
+      <div class="diff-pane" data-diff-pane="unified"{{if not .FallbackOnly}} hidden{{end}}>
+        {{if .UnifiedRows}}
+        <div class="table-scroll">
+          <table class="diff-table diff-unified-table">
+            <thead><tr><th class="diff-gutter-head">Old</th><th class="diff-gutter-head">New</th><th>Patch</th></tr></thead>
+            <tbody>
+              {{range .UnifiedRows}}
+              <tr class="{{if eq .Kind "hunk"}}diff-hunk-row{{else if eq .Kind "add"}}diff-add{{else if eq .Kind "del"}}diff-del{{end}}">
+                <td class="diff-gutter">{{if .OldLine}}{{.OldLine}}{{end}}</td>
+                <td class="diff-gutter">{{if .NewLine}}{{.NewLine}}{{end}}</td>
+                <td class="diff-cell diff-code"><code>{{.Prefix}}{{.Text}}</code></td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+          <p class="muted">No unified diff lines.</p>
+        {{end}}
+      </div>
+    {{end}}
+  </section>
+  {{end}}
+  {{else}}
   <section class="card">
     <h2>Unified Git Diff</h2>
     <pre><code>{{.Diff.UnifiedDiff}}</code></pre>
   </section>
+  {{end}}
+
+  <section class="card">
+    <h2>Request Worker Revision</h2>
+    <form method="post" action="/reviews/{{.Diff.ChangeID}}/revise" id="review-revise-form" class="form-grid" data-revise-form>
+      <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+      <input type="hidden" name="comments_json" id="review-comments-json" value="">
+      <div class="form-row"><label for="revise-comment">Overall Revision Comment (optional when inline comments are staged)</label><textarea id="revise-comment" name="comment" rows="4" placeholder="Describe the edits the worker should apply to this review branch..."></textarea></div>
+      <div class="form-row"><label for="revise-path">Target Wiki Path (optional)</label><input id="revise-path" type="text" name="path" placeholder="wiki/concepts/example.md"></div>
+      <div class="form-row"><label for="revise-line">Line Number (optional)</label><input id="revise-line" type="number" name="line" min="0" placeholder="0"></div>
+      <div class="form-row"><button type="submit" class="btn primary">Queue Worker Revision</button></div>
+    </form>
+  </section>
+
+  <div class="review-sticky-bar" data-review-bar hidden>
+    <div class="review-sticky-info">
+      <strong data-review-bar-count>0 staged comments</strong>
+      <span class="muted" data-review-bar-summary></span>
+    </div>
+    <div class="review-sticky-actions">
+      <button type="button" class="btn sm" data-clear-comments>Clear drafts</button>
+      <button type="submit" form="review-revise-form" class="btn primary sm">Submit Revision</button>
+    </div>
+  </div>
 </main>
 </body>
 </html>`))

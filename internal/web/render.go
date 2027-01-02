@@ -58,19 +58,27 @@ func NewMarkdownRenderer() *MarkdownRenderer {
 // Render converts markdownSrc from canonical repo path sourceRelPath (e.g. "wiki/concepts/mvcc.md")
 // into sanitized HTML safe for template.HTML embedding.
 func (mr *MarkdownRenderer) Render(sourceRelPath string, markdownSrc []byte) template.HTML {
+	return mr.RenderWithAnchors(sourceRelPath, markdownSrc, nil)
+}
+
+// RenderWithAnchors converts markdownSrc into sanitized HTML and rewrites relative links whose
+// canonical repo path appears in inReviewAnchors (e.g. "wiki/concepts/new.md" -> "review-file-...")
+// to local in-page fragment links (#review-file-...).
+func (mr *MarkdownRenderer) RenderWithAnchors(sourceRelPath string, markdownSrc []byte, inReviewAnchors map[string]string) template.HTML {
 	var rawBuf bytes.Buffer
 	if err := mr.md.Convert(markdownSrc, &rawBuf); err != nil {
 		return template.HTML("<p>Failed to render Markdown.</p>")
 	}
-	rewritten := rewriteAndFilterHTML(sourceRelPath, rawBuf.Bytes())
+	rewritten := rewriteAndFilterHTML(sourceRelPath, rawBuf.Bytes(), inReviewAnchors)
 	clean := mr.policy.SanitizeBytes(rewritten)
 	return template.HTML(clean)
 }
 
 // rewriteAndFilterHTML parses rendered HTML tokens using golang.org/x/net/html to:
 //  1. Drop any <img> element whose src is external (http://, https://, //) or uses non-relative schemes (data:, javascript:).
-//  2. Rewrite relative internal links (e.g. ../entities/postgres.md#sec) into rooted Web UI routes (/wiki/..., /raw/..., /schema/...).
-func rewriteAndFilterHTML(sourceRelPath string, rawHTML []byte) []byte {
+//  2. Rewrite relative internal links (e.g. ../entities/postgres.md#sec) into rooted Web UI routes (/wiki/..., /raw/..., /schema/...)
+//     or in-review card anchors (#review-file-...) when present in inReviewAnchors.
+func rewriteAndFilterHTML(sourceRelPath string, rawHTML []byte, inReviewAnchors map[string]string) []byte {
 	baseDir := path.Dir(strings.TrimPrefix(sourceRelPath, "/"))
 	if baseDir == "." {
 		baseDir = ""
@@ -94,7 +102,7 @@ func rewriteAndFilterHTML(sourceRelPath string, rawHTML []byte) []byte {
 						continue
 					}
 				case "a":
-					rewriteRelativeAnchor(baseDir, child)
+					rewriteRelativeAnchor(baseDir, child, inReviewAnchors)
 				}
 			}
 			walk(child)
@@ -151,7 +159,7 @@ func filterLocalImageAttrs(baseDir string, img *nethtml.Node) bool {
 	return false
 }
 
-func rewriteRelativeAnchor(baseDir string, a *nethtml.Node) {
+func rewriteRelativeAnchor(baseDir string, a *nethtml.Node, inReviewAnchors map[string]string) {
 	for i := range a.Attr {
 		if strings.EqualFold(a.Attr[i].Key, "href") {
 			href := strings.TrimSpace(a.Attr[i].Val)
@@ -164,6 +172,16 @@ func rewriteRelativeAnchor(baseDir string, a *nethtml.Node) {
 			}
 			resolved := resolveRepoHref(baseDir, href, false)
 			if resolved != "" {
+				if len(inReviewAnchors) > 0 {
+					canon := strings.TrimPrefix(resolved, "/")
+					if idx := strings.IndexByte(canon, '#'); idx >= 0 {
+						canon = canon[:idx]
+					}
+					if anchor, ok := inReviewAnchors[canon]; ok && anchor != "" {
+						a.Attr[i].Val = "#" + anchor
+						return
+					}
+				}
 				a.Attr[i].Val = resolved
 			}
 			return

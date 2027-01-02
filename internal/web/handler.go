@@ -21,6 +21,7 @@ import (
 	"github.com/chhamilton/lectern/internal/index"
 	"github.com/chhamilton/lectern/internal/markdown"
 	"github.com/chhamilton/lectern/internal/oauth"
+	"github.com/chhamilton/lectern/internal/schema"
 	"github.com/chhamilton/lectern/internal/state"
 	"github.com/chhamilton/lectern/internal/workerapi"
 )
@@ -42,7 +43,24 @@ type ReviewItem struct {
 	TargetPaths     []string
 }
 
-// ReviewDetail carries full unified diff and Tier B/Tier 1 metadata for a Tier C review item.
+// ReviewFileSnapshot captures base and proposed UTF-8 file contents for one changed file in a Tier C review.
+type ReviewFileSnapshot struct {
+	Path        string
+	OldPath     string
+	ChangeType  string
+	BaseRaw     string
+	ProposedRaw string
+	Oversized   bool
+}
+
+// ReviewCommentInput represents one anchored inline comment submitted in a Tier C revision batch.
+type ReviewCommentInput struct {
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Comment string `json:"comment"`
+}
+
+// ReviewDetail carries full unified diff, per-file snapshots, and Tier B/Tier 1 metadata for a Tier C review item.
 type ReviewDetail struct {
 	ReviewItem
 	BaseCommit       string
@@ -52,6 +70,7 @@ type ReviewDetail struct {
 	T1Diagnostics    []markdown.Diagnostic
 	PRComments       []workerapi.PRCommentView
 	UnifiedDiff      string
+	Files            []ReviewFileSnapshot
 }
 
 // ErrReviewInvalidInput indicates a bad review revision submission (mapped to HTTP 400).
@@ -75,6 +94,11 @@ type ReviewBackend interface {
 	ApproveReview(ctx context.Context, jobID, actor string) error
 	RejectReview(ctx context.Context, jobID, actor, reason string) error
 	ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error
+}
+
+// BatchReviewBackend extends ReviewBackend to submit multiple anchored inline comments in one revision request.
+type BatchReviewBackend interface {
+	ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []ReviewCommentInput) error
 }
 
 // ConsolidationBackend provides incremental consolidation triggers, batch listing, and quarantine reset to the Web UI.
@@ -666,11 +690,18 @@ func (h *Handler) handleReviewDetail(w http.ResponseWriter, r *http.Request, sv 
 		}
 		commentBoxes = append(commentBoxes, h.makeMarkdownBox(fmt.Sprintf("pr-comment-%d", i), "", sub, "wiki/index.md", []byte(cm.Body), false, true))
 	}
+	fullParam := strings.TrimSpace(r.URL.Query().Get("full"))
+	pol := schema.LoadRepoPolicyOrDefault(h.cfg.RepoRoot)
+	fileDiffs := buildReviewFileViews(h.renderer, diff, fullParam, pol)
+
 	h.renderHTML(w, http.StatusOK, "review_detail", map[string]any{
 		"Nav":                h.buildNav(ctx, sv, ""),
 		"Diff":               diff,
 		"ReviewerSummaryBox": revSummaryBox,
 		"PRCommentBoxes":     commentBoxes,
+		"FileDiffs":          fileDiffs,
+		"FullParam":          fullParam,
+		"HasFiles":           len(fileDiffs) > 0,
 	})
 }
 
@@ -712,8 +743,34 @@ func (h *Handler) handleReviewRevise(w http.ResponseWriter, r *http.Request, _ *
 		}
 		line = parsed
 	}
+	var items []ReviewCommentInput
+	if rawJSON := strings.TrimSpace(r.PostFormValue("comments_json")); rawJSON != "" {
+		if err := json.Unmarshal([]byte(rawJSON), &items); err != nil {
+			http.Error(w, "invalid comments_json payload", http.StatusBadRequest)
+			return
+		}
+		if len(items) > 50 {
+			http.Error(w, "too many staged review comments (max 50)", http.StatusBadRequest)
+			return
+		}
+		for _, it := range items {
+			if it.Line < 0 {
+				http.Error(w, "comment line must be a non-negative integer", http.StatusBadRequest)
+				return
+			}
+		}
+	}
 	jobID := strings.TrimSpace(r.PathValue("id"))
-	err := h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, r.PostFormValue("comment"), r.PostFormValue("path"), line)
+	topComment := r.PostFormValue("comment")
+	topPath := r.PostFormValue("path")
+	var err error
+	if brb, ok := h.cfg.Reviews.(BatchReviewBackend); ok {
+		err = brb.ReviseReviewBatch(r.Context(), jobID, p.ActorID, topComment, topPath, line, items)
+	} else if len(items) > 0 && strings.TrimSpace(topComment) == "" {
+		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, items[0].Comment, items[0].Path, items[0].Line)
+	} else {
+		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, topComment, topPath, line)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrReviewInvalidInput):

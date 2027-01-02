@@ -683,3 +683,169 @@ func TestR10_P1_2_ReviseStrictPathAndWebAdapterRedaction(t *testing.T) {
 		t.Fatalf("expected redactHostPaths to strip %s, got %q", dataDir, redacted)
 	}
 }
+
+func TestBatchReviseAndReviewFileSnapshots(t *testing.T) {
+	ctx := context.Background()
+	inst, err := New(ctx, Config{
+		DataDir:             t.TempDir(),
+		WorkerSecret:        "sec",
+		AutoGenerateSelfTLS: true,
+		HasRemote:           false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	// Seed main with one modified page, one page to delete, and a backing raw source.
+	rawSeed := "---\ningested_at: 2026-12-30T00:00:00Z\nsubmitted_by: pat:owner\ntitle: Seed Src\ntrust_level: owner_trusted\n---\nSeed raw body.\n"
+	_ = markdown.WriteFileAtomic(filepath.Join(inst.Config.RepoRoot, "raw/2026/12/seed-src.md"), []byte(rawSeed))
+	modBase := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/seed-src.md"},
+		Status: "active", Summary: "Base.", Tags: []string{"db"}, Title: "Mod Page", Type: "concept", Updated: "2026-12-30",
+	}, "# Mod Page\n\nOriginal line.\n")
+	delBase := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/seed-src.md"},
+		Status: "active", Summary: "Old.", Tags: []string{"db"}, Title: "Del Page", Type: "concept", Updated: "2026-12-30",
+	}, "# Del Page\n\nRemove me.\n")
+	_ = markdown.WriteFileAtomic(filepath.Join(inst.Config.RepoRoot, "wiki/concepts/mod-page.md"), modBase)
+	_ = markdown.WriteFileAtomic(filepath.Join(inst.Config.RepoRoot, "wiki/concepts/del-page.md"), delBase)
+	if _, err := inst.Coordinator.Repo.CommitAll(ctx, inst.Config.RepoRoot, "seed sxs base pages"); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := &auth.Principal{
+		ActorID: "pat:owner", Provider: "pat:owner", AuthMethod: "pat", TrustLevel: auth.TrustOwnerTrusted,
+		Scopes: []string{auth.ScopeRead, auth.ScopePropose, auth.ScopeIngest, auth.ScopeAdmin}, GrantID: "g1",
+	}
+	enq, err := inst.Coordinator.ProposeKnowledge(ctx, owner, public.ProposeKnowledgeInput{
+		Summary: "Multi-file batch", ClaimsMarkdown: "External claim.", SelfAuthored: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrlMux := inst.Coordinator.NewWorkerControlHandler()
+	callCtrl := func(path, rawBody string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, path, strings.NewReader(rawBody))
+		buf := &bytes.Buffer{}
+		rw := &simpleRecorder{hdr: make(http.Header), body: buf}
+		ctrlMux.ServeHTTP(rw, req)
+		return rw.code, buf.String()
+	}
+	if code, body := callCtrl("/internal/jobs/claim", `{"worker_id":"w1","roles":["compile"]}`); code != http.StatusOK {
+		t.Fatalf("claim compile = %d %s", code, body)
+	}
+	wt := filepath.Join(inst.Config.WorktreesRoot, enq.ChangeID)
+	modProp := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-30", Sources: []string{"../../raw/2026/12/seed-src.md"},
+		Status: "active", Summary: "Updated.", Tags: []string{"db"}, Title: "Mod Page", Type: "concept", Updated: "2026-12-31",
+	}, "# Mod Page\n\nUpdated line.\n")
+	addProp := makePageBytes(t, markdown.WikiFrontmatter{
+		Aliases: []string{}, Created: "2026-12-31", Sources: []string{},
+		Status: "stub", Summary: "New.", Tags: []string{"db"}, Title: "Add Page", Type: "concept", Updated: "2026-12-31",
+	}, "# Add Page\n\nAdded body.\n")
+	_ = markdown.WriteFileAtomic(filepath.Join(wt, "wiki/concepts/mod-page.md"), modProp)
+	_ = markdown.WriteFileAtomic(filepath.Join(wt, "wiki/concepts/add-page.md"), addProp)
+	inst.Coordinator.Deletions.Record(enq.ChangeID, markdown.DeleteCheck{
+		Path:            "wiki/concepts/del-page.md",
+		ReplacedByPaths: []string{"wiki/concepts/mod-page.md"},
+		OriginalSources: []string{"raw/2026/12/seed-src.md"},
+	})
+	_ = os.Remove(filepath.Join(wt, "wiki/concepts/del-page.md"))
+	if code, body := callCtrl("/internal/jobs/"+enq.ChangeID+"/complete", `{"worker_id":"w1"}`); code != http.StatusOK {
+		t.Fatalf("complete compile = %d %s", code, body)
+	}
+	if code, body := callCtrl("/internal/jobs/claim", `{"worker_id":"r1","roles":["review"]}`); code != http.StatusOK {
+		t.Fatalf("claim review = %d %s", code, body)
+	}
+	if code, body := callCtrl("/internal/jobs/"+enq.ChangeID+"/complete", `{"worker_id":"r1","agent_output_json":{"verdict":"escalate_human","summary":"needs review","findings":[]}}`); code != http.StatusOK {
+		t.Fatalf("complete review = %d %s", code, body)
+	}
+
+	// Verify GetReviewDiff populates Files snapshots for added, modified, and deleted entries.
+	wa := &webReviewAdapter{coord: inst.Coordinator}
+	diff, err := wa.GetReviewDiff(ctx, enq.ChangeID)
+	if err != nil {
+		t.Fatalf("GetReviewDiff: %v", err)
+	}
+	byPath := make(map[string]web.ReviewFileSnapshot)
+	for _, f := range diff.Files {
+		byPath[f.Path] = f
+	}
+	if byPath["wiki/concepts/add-page.md"].ChangeType != "added" || !strings.Contains(byPath["wiki/concepts/add-page.md"].ProposedRaw, "Added body.") {
+		t.Fatalf("unexpected added snapshot: %+v", byPath["wiki/concepts/add-page.md"])
+	}
+	if byPath["wiki/concepts/mod-page.md"].ChangeType != "modified" ||
+		!strings.Contains(byPath["wiki/concepts/mod-page.md"].BaseRaw, "Original line.") ||
+		!strings.Contains(byPath["wiki/concepts/mod-page.md"].ProposedRaw, "Updated line.") {
+		t.Fatalf("unexpected modified snapshot: %+v", byPath["wiki/concepts/mod-page.md"])
+	}
+	if byPath["wiki/concepts/del-page.md"].ChangeType != "deleted" || !strings.Contains(byPath["wiki/concepts/del-page.md"].BaseRaw, "Remove me.") {
+		t.Fatalf("unexpected deleted snapshot: %+v", byPath["wiki/concepts/del-page.md"])
+	}
+
+	// Reject batch validation errors before mutating job state.
+	tooMany := make([]ReviseCommentItem, MaxReviewCommentsPerBatch+1)
+	for i := range tooMany {
+		tooMany[i] = ReviseCommentItem{Comment: "ok"}
+	}
+	if _, err := inst.Coordinator.ReviseReviewJob(ctx, enq.ChangeID, "oidc:owner", ReviseReviewRequest{Comments: tooMany}); !errors.Is(err, ErrInvalidReviewInput) {
+		t.Fatalf("expected ErrInvalidReviewInput for >50 comments, got %v", err)
+	}
+	if _, err := inst.Coordinator.ReviseReviewJob(ctx, enq.ChangeID, "oidc:owner", ReviseReviewRequest{
+		Comments: []ReviseCommentItem{
+			{Comment: strings.Repeat("a", MaxReviewCommentBytes)},
+			{Comment: "overflow"},
+		},
+	}); !errors.Is(err, ErrInvalidReviewInput) {
+		t.Fatalf("expected ErrInvalidReviewInput for total bytes cap, got %v", err)
+	}
+	fakeTok := "gh" + "p_" + strings.Repeat("A1b2C3", 6)
+	if _, err := inst.Coordinator.ReviseReviewJob(ctx, enq.ChangeID, "oidc:owner", ReviseReviewRequest{
+		Comments: []ReviseCommentItem{
+			{Path: "wiki/concepts/mod-page.md", Line: 10, Comment: "Clean comment"},
+			{Path: "wiki/concepts/add-page.md", Line: 10, Comment: "Secret " + fakeTok},
+		},
+	}); !errors.Is(err, ErrInvalidReviewInput) {
+		t.Fatalf("expected ErrInvalidReviewInput for secret in item #2, got %v", err)
+	}
+	if _, err := inst.Coordinator.ReviseReviewJob(ctx, enq.ChangeID, "oidc:owner", ReviseReviewRequest{
+		Comments: []ReviseCommentItem{
+			{Path: "wiki/concepts/mod-page.md", Line: 10, Comment: "Clean comment"},
+			{Path: "raw/2026/12/x.md", Line: 2, Comment: "Invalid target"},
+		},
+	}); !errors.Is(err, ErrInvalidReviewInput) {
+		t.Fatalf("expected ErrInvalidReviewInput for raw/ path in item #2, got %v", err)
+	}
+	if _, err := inst.Coordinator.ReviseReviewJob(ctx, enq.ChangeID, "oidc:owner", ReviseReviewRequest{
+		Comments: []ReviseCommentItem{{Line: 3, Comment: "Line without path"}},
+	}); !errors.Is(err, ErrInvalidReviewInput) {
+		t.Fatalf("expected ErrInvalidReviewInput for line>0 without path, got %v", err)
+	}
+
+	// Submit valid batch via webReviewAdapter.ReviseReviewBatch and confirm all comments are stored with sequential IDs.
+	if err := wa.ReviseReviewBatch(ctx, enq.ChangeID, "oidc:owner", "Overall summary", "", 0, []web.ReviewCommentInput{
+		{Path: "wiki/concepts/mod-page.md", Line: 12, Comment: "Tighten phrasing"},
+		{Path: "wiki/concepts/add-page.md", Line: 0, Comment: "Add cross-link"},
+	}); err != nil {
+		t.Fatalf("ReviseReviewBatch failed: %v", err)
+	}
+	job, _, err := inst.StateDB.GetJob(ctx, enq.ChangeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload StoredJobPayload
+	if err := json.Unmarshal([]byte(job.PayloadJSON), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.PRComments) != 3 {
+		t.Fatalf("expected 3 stored PRComments, got %+v", payload.PRComments)
+	}
+	if payload.PRComments[0].ID != 1 || payload.PRComments[1].ID != 2 || payload.PRComments[2].ID != 3 {
+		t.Fatalf("expected sequential IDs 1,2,3, got %+v", payload.PRComments)
+	}
+	if payload.PRComments[1].Path != "wiki/concepts/mod-page.md" || payload.PRComments[1].Line != 12 {
+		t.Fatalf("unexpected item #2 anchor: %+v", payload.PRComments[1])
+	}
+}
