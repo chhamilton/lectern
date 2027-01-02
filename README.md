@@ -1,4 +1,6 @@
-# Lectern
+<p>
+  <img src="internal/web/static/logo.svg" alt="Lectern" height="40">
+</p>
 
 **Lectern** is a single-owner, Git-backed LLM wiki exposed over **Streamable HTTP MCP** with an embedded **OAuth 2.1 Authorization Server**, upstream **OpenID Connect (OIDC)** owner sign-in, and a hardened server-rendered Web UI.
 

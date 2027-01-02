@@ -54,6 +54,29 @@
   }
 
   document.addEventListener("click", function (ev) {
+    var mdBtn =
+      ev.target && ev.target.closest
+        ? ev.target.closest("[data-md-switch]")
+        : null;
+    if (mdBtn) {
+      var mode = mdBtn.dataset.mdSwitch;
+      var box = mdBtn.closest("[data-md-box]");
+      if (box && (mode === "formatted" || mode === "raw")) {
+        var panes = box.querySelectorAll("[data-md-pane]");
+        for (var p = 0; p < panes.length; p += 1) {
+          panes[p].hidden = panes[p].dataset.mdPane !== mode;
+        }
+        var btns = box.querySelectorAll("[data-md-switch]");
+        for (var b = 0; b < btns.length; b += 1) {
+          btns[b].setAttribute(
+            "aria-pressed",
+            btns[b].dataset.mdSwitch === mode ? "true" : "false",
+          );
+        }
+      }
+      return;
+    }
+
     var btn =
       ev.target && ev.target.closest
         ? ev.target.closest("[data-copy-target]")

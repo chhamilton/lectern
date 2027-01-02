@@ -287,3 +287,70 @@ test("falls back cleanly to .copy-fallback-textarea without inline .style mutati
   envOk.dispatch("click", { target: btnMissing });
   assert.equal(envOk.createdTextareas.length, 1);
 });
+
+test("toggles [data-md-switch] panes independently and preserves raw copy source", async () => {
+  function makeMdBox() {
+    const paneFormatted = { dataset: { mdPane: "formatted" }, hidden: false };
+    const paneRaw = { dataset: { mdPane: "raw" }, hidden: true };
+    const mkSwitch = (mode, pressed) => {
+      const attrs = new Map([["aria-pressed", pressed ? "true" : "false"]]);
+      const btn = {
+        dataset: { mdSwitch: mode },
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.get(k);
+        },
+        closest(selector) {
+          if (selector === "[data-md-switch]") return btn;
+          if (selector === "[data-md-box]") return box;
+          return null;
+        },
+      };
+      return btn;
+    };
+    const btnFmt = mkSwitch("formatted", true);
+    const btnRaw = mkSwitch("raw", false);
+    const box = {
+      querySelectorAll(selector) {
+        if (selector === "[data-md-pane]") return [paneFormatted, paneRaw];
+        if (selector === "[data-md-switch]") return [btnFmt, btnRaw];
+        return [];
+      },
+    };
+    return { paneFormatted, paneRaw, btnFmt, btnRaw };
+  }
+
+  const boxA = makeMdBox();
+  const boxB = makeMdBox();
+  const written = [];
+  const env = createAppSandbox({
+    elementsById: { "doc-a-raw": { textContent: "---\ntitle: A\n---\n# A\n" } },
+    clipboardWrite: (t) => {
+      written.push(t);
+      return Promise.resolve();
+    },
+  });
+
+  // Switch boxA to Raw; boxB stays Formatted.
+  env.dispatch("click", { target: boxA.btnRaw });
+  assert.equal(boxA.paneFormatted.hidden, true);
+  assert.equal(boxA.paneRaw.hidden, false);
+  assert.equal(boxA.btnFmt.getAttribute("aria-pressed"), "false");
+  assert.equal(boxA.btnRaw.getAttribute("aria-pressed"), "true");
+  assert.equal(boxB.paneFormatted.hidden, false);
+  assert.equal(boxB.paneRaw.hidden, true);
+
+  // Switch back to Formatted and copy raw canonical source (including frontmatter).
+  env.dispatch("click", { target: boxA.btnFmt });
+  assert.equal(boxA.paneFormatted.hidden, false);
+  assert.equal(boxA.paneRaw.hidden, true);
+  assert.equal(boxA.btnFmt.getAttribute("aria-pressed"), "true");
+  assert.equal(boxA.btnRaw.getAttribute("aria-pressed"), "false");
+
+  const copyBtn = makeButton("doc-a-raw", "Copy");
+  env.dispatch("click", { target: copyBtn });
+  await Promise.resolve();
+  assert.deepEqual(written, ["---\ntitle: A\n---\n# A\n"]);
+});

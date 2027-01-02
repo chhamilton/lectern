@@ -58,6 +58,24 @@ type NeighborNode struct {
 	Direction string `json:"direction"`
 }
 
+// RawSourceRecord holds indexed metadata for an archived raw/**/*.md source.
+type RawSourceRecord struct {
+	ID          int64  `json:"id"`
+	Path        string `json:"path"`
+	Title       string `json:"title"`
+	SubmittedBy string `json:"submitted_by,omitempty"`
+	TrustLevel  string `json:"trust_level,omitempty"`
+	SourceURI   string `json:"source_uri,omitempty"`
+	IngestedAt  string `json:"ingested_at,omitempty"`
+	MonthBucket string `json:"month_bucket,omitempty"`
+	BlobSHA256  string `json:"blob_sha256,omitempty"`
+	BlobMime    string `json:"blob_mime,omitempty"`
+	FileSHA256  string `json:"file_sha256"`
+	LineCount   int    `json:"line_count"`
+	WordCount   int    `json:"word_count"`
+	Snippet     string `json:"snippet,omitempty"`
+}
+
 // ErrNotFound is returned when a requested page or alias does not exist in index.db.
 var ErrNotFound = errors.New("page not found")
 
@@ -78,15 +96,11 @@ func (db *DB) RebuildFull(ctx context.Context, repoRoot, commitSHA string) error
 // and reports indexed, raw, and skipped (unparseable) page counts.
 func (db *DB) RebuildFullWithStats(ctx context.Context, repoRoot, commitSHA string) (RebuildStats, error) {
 	var stats RebuildStats
-	wikiFiles, existingTargets, err := scanAllRepoMarkdown(repoRoot)
+	wikiFiles, rawFiles, existingTargets, err := scanAllRepoMarkdown(repoRoot)
 	if err != nil {
 		return stats, err
 	}
-	for p := range existingTargets {
-		if strings.HasPrefix(p, "raw/") {
-			stats.RawFiles++
-		}
-	}
+	stats.RawFiles = len(rawFiles)
 
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -96,6 +110,9 @@ func (db *DB) RebuildFullWithStats(ctx context.Context, repoRoot, commitSHA stri
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pages`); err != nil {
 		return stats, fmt.Errorf("clear pages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM raw_sources`); err != nil {
+		return stats, fmt.Errorf("clear raw_sources: %w", err)
 	}
 
 	for rel, abs := range wikiFiles {
@@ -119,6 +136,16 @@ func (db *DB) RebuildFullWithStats(ctx context.Context, repoRoot, commitSHA stri
 			return stats, err
 		}
 		stats.IndexedPages++
+	}
+
+	for rel, abs := range rawFiles {
+		data, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			return stats, rerr
+		}
+		if err := upsertRawSourceTx(ctx, tx, rel, data); err != nil {
+			return stats, err
+		}
 	}
 
 	if err := setMetaTx(ctx, tx, "indexed_commit_sha", commitSHA); err != nil {
@@ -154,6 +181,25 @@ func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, cha
 		}
 		if strings.HasPrefix(ch.Path, "raw/") {
 			affectedTargets = append(affectedTargets, ch.Path)
+			if ch.Status == "D" {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM raw_sources WHERE path = ?`, ch.Path); err != nil {
+					return fmt.Errorf("delete raw source %s: %w", ch.Path, err)
+				}
+				continue
+			}
+			abs := filepath.Join(repoRoot, filepath.FromSlash(ch.Path))
+			data, rerr := markdown.ReadRegularFile(abs, ch.Path)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					_, _ = tx.ExecContext(ctx, `DELETE FROM raw_sources WHERE path = ?`, ch.Path)
+					continue
+				}
+				return rerr
+			}
+			targetCache[ch.Path] = true
+			if err := upsertRawSourceTx(ctx, tx, ch.Path, data); err != nil {
+				return err
+			}
 			continue
 		}
 		if !strings.HasPrefix(ch.Path, "wiki/") || markdown.IsGeneratedPath(ch.Path) {
@@ -479,6 +525,13 @@ func (db *DB) CountPages(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// CountRawSources returns the total number of indexed raw/**/*.md sources in index.db.
+func (db *DB) CountRawSources(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_sources`).Scan(&n)
+	return n, err
+}
+
 // CountUnresolvedRedLinks returns the total number of unresolved wiki red links in index.db.
 func (db *DB) CountUnresolvedRedLinks(ctx context.Context) (int, error) {
 	var n int
@@ -632,8 +685,87 @@ func scanLinks(rows *sql.Rows) ([]LinkEdge, error) {
 	return out, rows.Err()
 }
 
-func scanAllRepoMarkdown(repoRoot string) (wikiFiles map[string]string, allTargets map[string]struct{}, err error) {
+func upsertRawSourceTx(ctx context.Context, tx *sql.Tx, rel string, data []byte) error {
+	title := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+	var submittedBy, trustLevel, sourceURI, ingestedAt, blobSHA, blobMime string
+	body := data
+	if fmRaw, rbody, _, serr := markdown.SplitFrontmatter(data); serr == nil {
+		body = rbody
+		if rfm, derr := markdown.DecodeRawFrontmatter(fmRaw); derr == nil && rfm != nil {
+			if strings.TrimSpace(rfm.Title) != "" {
+				title = strings.TrimSpace(rfm.Title)
+			}
+			submittedBy = strings.TrimSpace(rfm.SubmittedBy)
+			trustLevel = strings.TrimSpace(rfm.TrustLevel)
+			sourceURI = strings.TrimSpace(rfm.SourceURI)
+			ingestedAt = strings.TrimSpace(rfm.IngestedAt)
+			blobSHA = strings.ToLower(strings.TrimSpace(rfm.BlobSHA256))
+			blobMime = strings.TrimSpace(rfm.BlobMime)
+		}
+	}
+	monthBucket := deriveRawMonthBucket(rel, ingestedAt)
+	bodyText := strings.Join(strings.Fields(string(body)), " ")
+	lineCount := countNewlines(data)
+	wordCount := len(strings.Fields(bodyText))
+	sha := markdown.SHA256Hex(data)
+
+	// Preserve raw_sources.id via ON CONFLICT(path) DO UPDATE for raw_fts rowid stability.
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO raw_sources (
+			path, title, submitted_by, trust_level, source_uri, ingested_at,
+			month_bucket, blob_sha256, blob_mime, file_sha256, line_count, word_count, body_text
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET
+			title        = excluded.title,
+			submitted_by = excluded.submitted_by,
+			trust_level  = excluded.trust_level,
+			source_uri   = excluded.source_uri,
+			ingested_at  = excluded.ingested_at,
+			month_bucket = excluded.month_bucket,
+			blob_sha256  = excluded.blob_sha256,
+			blob_mime    = excluded.blob_mime,
+			file_sha256  = excluded.file_sha256,
+			line_count   = excluded.line_count,
+			word_count   = excluded.word_count,
+			body_text    = excluded.body_text
+	`, rel, title, submittedBy, trustLevel, sourceURI, ingestedAt,
+		monthBucket, blobSHA, blobMime, sha, lineCount, wordCount, bodyText)
+	if err != nil {
+		return fmt.Errorf("upsert raw source %s: %w", rel, err)
+	}
+	return nil
+}
+
+func deriveRawMonthBucket(rel, ingestedAt string) string {
+	parts := strings.Split(rel, "/")
+	if len(parts) >= 4 && parts[0] == "raw" && len(parts[1]) == 4 && len(parts[2]) == 2 {
+		return parts[1] + "-" + parts[2]
+	}
+	if len(ingestedAt) >= 7 && ingestedAt[4] == '-' {
+		return ingestedAt[:7]
+	}
+	return ""
+}
+
+func countNewlines(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	n := 0
+	for _, b := range data {
+		if b == '\n' {
+			n++
+		}
+	}
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+func scanAllRepoMarkdown(repoRoot string) (wikiFiles, rawFiles map[string]string, allTargets map[string]struct{}, err error) {
 	wikiFiles = make(map[string]string)
+	rawFiles = make(map[string]string)
 	allTargets = make(map[string]struct{})
 	for _, sub := range []string{"wiki", "raw"} {
 		dir := filepath.Join(repoRoot, sub)
@@ -642,10 +774,10 @@ func scanAllRepoMarkdown(repoRoot string) (wikiFiles map[string]string, allTarge
 			continue
 		}
 		if serr != nil {
-			return nil, nil, serr
+			return nil, nil, nil, serr
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return nil, nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", sub)
+			return nil, nil, nil, fmt.Errorf("T1-PATH: symbolic link forbidden: %s", sub)
 		}
 		werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, wErr error) error {
 			if wErr != nil {
@@ -669,12 +801,14 @@ func scanAllRepoMarkdown(repoRoot string) (wikiFiles map[string]string, allTarge
 			allTargets[slash] = struct{}{}
 			if sub == "wiki" {
 				wikiFiles[slash] = p
+			} else {
+				rawFiles[slash] = p
 			}
 			return nil
 		})
 		if werr != nil {
-			return nil, nil, werr
+			return nil, nil, nil, werr
 		}
 	}
-	return wikiFiles, allTargets, nil
+	return wikiFiles, rawFiles, allTargets, nil
 }

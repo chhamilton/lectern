@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"net/http"
@@ -110,6 +112,31 @@ type navView struct {
 	SearchQuery string
 }
 
+var knownJobTypes = []string{
+	state.JobTypeIngestSource,
+	state.JobTypeProposeKnowledge,
+	state.JobTypePatchPage,
+	state.JobTypePRRevision,
+	state.JobTypeConsolidateContradictions,
+	state.JobTypeConsolidateSplit,
+	state.JobTypeConsolidateRedlinks,
+	state.JobTypeConsolidateOrphans,
+}
+
+var knownJobStatuses = []string{
+	state.StatusQueued,
+	state.StatusLeased,
+	state.StatusReviewQueued,
+	state.StatusReviewLeased,
+	state.StatusCommitReady,
+	state.StatusCommitted,
+	state.StatusAwaitingHuman,
+	state.StatusRevisionNeeded,
+	state.StatusMerged,
+	state.StatusRejected,
+	state.StatusFailed,
+}
+
 // Handler serves Lectern's hardened server-rendered Web UI (wiki browser, search, Tier C reviews, PAT & OAuth admin).
 type Handler struct {
 	cfg      Config
@@ -135,6 +162,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
+func serveHardenedSVG(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(data)
+}
+
 func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /static/app.css", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
@@ -151,14 +186,33 @@ func (h *Handler) registerRoutes() {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		_, _ = w.Write(staticAppJS)
 	})
+	h.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(staticFaviconICO)
+	})
+	h.mux.HandleFunc("GET /static/favicon.svg", func(w http.ResponseWriter, _ *http.Request) {
+		serveHardenedSVG(w, staticFaviconSVG)
+	})
+	h.mux.HandleFunc("GET /static/logo.svg", func(w http.ResponseWriter, _ *http.Request) {
+		serveHardenedSVG(w, staticLogoSVG)
+	})
+	h.mux.HandleFunc("GET /static/apple-touch-icon.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(staticAppleTouchPNG)
+	})
 
 	h.mux.HandleFunc("GET /login", h.handleLoginView)
 	h.mux.HandleFunc("GET /{$}", h.requireOwnerGET(h.handleDashboard))
+	h.mux.HandleFunc("GET /pages", h.requireOwnerGET(h.handlePagesExplorer("/pages")))
+	h.mux.HandleFunc("GET /search", h.requireOwnerGET(h.handlePagesExplorer("/search")))
 	h.mux.HandleFunc("GET /wiki/{path...}", h.requireOwnerGET(h.handleRepoDoc("wiki")))
+	h.mux.HandleFunc("GET /raw", h.requireOwnerGET(h.handleRawExplorer))
+	h.mux.HandleFunc("GET /raw/{$}", h.requireOwnerGET(h.handleRawExplorer))
 	h.mux.HandleFunc("GET /raw/{path...}", h.requireOwnerGET(h.handleRepoDoc("raw")))
 	h.mux.HandleFunc("GET /schema/{path...}", h.requireOwnerGET(h.handleRepoDoc("schema")))
 	h.mux.HandleFunc("GET /blobs/sha256/{hash}", h.requireOwnerGET(h.handleBlobImage))
-	h.mux.HandleFunc("GET /search", h.requireOwnerGET(h.handleSearch))
 	h.mux.HandleFunc("GET /agents", h.requireOwnerGET(h.handleAgentsView))
 	h.mux.HandleFunc("GET /agents/skill.md", h.requireOwnerGET(h.handleAgentsSkillDownload))
 
@@ -259,6 +313,23 @@ func (h *Handler) renderHTML(w http.ResponseWriter, status int, name string, dat
 	_ = h.tmpls.ExecuteTemplate(w, name, data)
 }
 
+func (h *Handler) makeMarkdownBox(id, title, subtitle, renderPath string, rawData []byte, stripFMForHTML, compact bool) MarkdownBox {
+	body := rawData
+	if stripFMForHTML {
+		if _, rbody, _, serr := markdown.SplitFrontmatter(rawData); serr == nil {
+			body = rbody
+		}
+	}
+	return MarkdownBox{
+		ID:          id,
+		Title:       title,
+		Subtitle:    subtitle,
+		Formatted:   h.renderer.Render(renderPath, body),
+		RawMarkdown: string(rawData),
+		Compact:     compact,
+	}
+}
+
 func (h *Handler) handleLoginView(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Sessions != nil {
 		if sv, p := h.cfg.Sessions.AuthenticateRequest(r); sv != nil && p != nil {
@@ -278,11 +349,19 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, sv *au
 	if err != nil {
 		indexBytes = []byte("# Wiki Index\n\nNo index generated yet.\n")
 	}
-	var pageCount int
+	var (
+		pageCount, rawCount, pendingCount int
+		dirs                              []index.FacetCount
+		recent                            []index.PageBrowseItem
+	)
 	if h.cfg.IndexDB != nil {
 		pageCount, _ = h.cfg.IndexDB.CountPages(ctx)
+		rawCount, _ = h.cfg.IndexDB.CountRawSources(ctx)
+		if browse, berr := h.cfg.IndexDB.BrowsePages(ctx, index.BrowsePagesOpts{Sort: "updated_desc", Page: 1, PerPage: 10}); berr == nil && browse != nil {
+			dirs = browse.Dirs
+			recent = browse.Items
+		}
 	}
-	var pendingCount int
 	if h.cfg.StateDB != nil {
 		if pending, perr := h.cfg.StateDB.ListActivePendingSummaries(ctx); perr == nil {
 			pendingCount = len(pending)
@@ -291,9 +370,103 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, sv *au
 	h.renderHTML(w, http.StatusOK, "dashboard", map[string]any{
 		"Nav":          h.buildNav(ctx, sv, ""),
 		"PageCount":    pageCount,
+		"RawCount":     rawCount,
 		"PendingCount": pendingCount,
 		"OwnerEmail":   sv.Email,
-		"IndexHTML":    h.renderer.Render("wiki/index.md", indexBytes),
+		"Dirs":         dirs,
+		"RecentPages":  recent,
+		"IndexBox":     h.makeMarkdownBox("dashboard-index", "wiki/index.md", "", "wiki/index.md", indexBytes, false, true),
+	})
+}
+
+func (h *Handler) handlePagesExplorer(basePath string) authedHandler {
+	return func(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
+		ctx := r.Context()
+		qv := r.URL.Query()
+		query := strings.TrimSpace(qv.Get("q"))
+		dir := strings.Trim(strings.TrimSpace(qv.Get("dir")), "/")
+		pageType := strings.TrimSpace(qv.Get("type"))
+		status := strings.TrimSpace(qv.Get("status"))
+		tag := strings.TrimSpace(qv.Get("tag"))
+		sortKey := strings.TrimSpace(qv.Get("sort"))
+		if sortKey == "" {
+			if query != "" {
+				sortKey = "relevance"
+			} else {
+				sortKey = "updated_desc"
+			}
+		}
+		page, perPage := parsePageParams(qv)
+
+		res := &index.BrowsePagesResult{Page: page, PerPage: perPage, TotalPages: 1}
+		if h.cfg.IndexDB != nil {
+			if got, err := h.cfg.IndexDB.BrowsePages(ctx, index.BrowsePagesOpts{
+				Query:    query,
+				Dir:      dir,
+				PageType: pageType,
+				Status:   status,
+				Tag:      tag,
+				Sort:     sortKey,
+				Page:     page,
+				PerPage:  perPage,
+			}); err == nil && got != nil {
+				res = got
+			}
+		}
+		h.renderHTML(w, http.StatusOK, "pages", map[string]any{
+			"Nav":        h.buildNav(ctx, sv, query),
+			"Query":      query,
+			"Dir":        dir,
+			"PageType":   pageType,
+			"Status":     status,
+			"Tag":        tag,
+			"Sort":       sortKey,
+			"Result":     res,
+			"Pagination": buildPaginationView(basePath, qv, res.Total, res.Page, res.PerPage),
+		})
+	}
+}
+
+func (h *Handler) handleRawExplorer(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
+	ctx := r.Context()
+	qv := r.URL.Query()
+	query := strings.TrimSpace(qv.Get("q"))
+	month := strings.TrimSpace(qv.Get("month"))
+	trust := strings.TrimSpace(qv.Get("trust"))
+	hasBlob := strings.TrimSpace(qv.Get("has_blob"))
+	sortKey := strings.TrimSpace(qv.Get("sort"))
+	if sortKey == "" {
+		if query != "" {
+			sortKey = "relevance"
+		} else {
+			sortKey = "ingested_desc"
+		}
+	}
+	page, perPage := parsePageParams(qv)
+
+	res := &index.BrowseRawResult{Page: page, PerPage: perPage, TotalPages: 1}
+	if h.cfg.IndexDB != nil {
+		if got, err := h.cfg.IndexDB.BrowseRawSources(ctx, index.BrowseRawOpts{
+			Query:      query,
+			Month:      month,
+			TrustLevel: trust,
+			HasBlob:    hasBlob,
+			Sort:       sortKey,
+			Page:       page,
+			PerPage:    perPage,
+		}); err == nil && got != nil {
+			res = got
+		}
+	}
+	h.renderHTML(w, http.StatusOK, "raw_list", map[string]any{
+		"Nav":        h.buildNav(ctx, sv, ""),
+		"Query":      query,
+		"Month":      month,
+		"Trust":      trust,
+		"HasBlob":    hasBlob,
+		"Sort":       sortKey,
+		"Result":     res,
+		"Pagination": buildPaginationView("/raw", qv, res.Total, res.Page, res.PerPage),
 	})
 }
 
@@ -314,6 +487,7 @@ func (h *Handler) handleRepoDoc(prefix string) authedHandler {
 
 		title := cleanRel
 		bodyBytes := data
+		explorerDir := ""
 		var (
 			hasFM                 bool
 			pageType, status, upd string
@@ -321,6 +495,9 @@ func (h *Handler) handleRepoDoc(prefix string) authedHandler {
 			backlinks             []index.LinkEdge
 			matchingPending       []state.PendingJobSummary
 		)
+		if prefix == "wiki" && strings.HasPrefix(cleanRel, "wiki/indices/") && strings.HasSuffix(cleanRel, ".md") {
+			explorerDir = strings.TrimSuffix(strings.TrimPrefix(cleanRel, "wiki/indices/"), ".md")
+		}
 		if prefix == "wiki" && !markdown.IsGeneratedPath(cleanRel) {
 			if pg, perr := markdown.ParseWikiPage(cleanRel, data); perr == nil {
 				hasFM = true
@@ -362,10 +539,17 @@ func (h *Handler) handleRepoDoc(prefix string) authedHandler {
 			}
 		}
 
+		docBox := MarkdownBox{
+			ID:          "doc-content",
+			Title:       title,
+			Formatted:   h.renderer.Render(cleanRel, bodyBytes),
+			RawMarkdown: string(data),
+		}
 		h.renderHTML(w, http.StatusOK, "page", map[string]any{
 			"Nav":            h.buildNav(ctx, sv, ""),
 			"RelPath":        cleanRel,
 			"Title":          title,
+			"ExplorerDir":    explorerDir,
 			"HasFrontmatter": hasFM,
 			"PageType":       pageType,
 			"Status":         status,
@@ -374,33 +558,80 @@ func (h *Handler) handleRepoDoc(prefix string) authedHandler {
 			"Sources":        sources,
 			"Backlinks":      backlinks,
 			"Pending":        matchingPending,
-			"BodyHTML":       h.renderer.Render(cleanRel, bodyBytes),
+			"DocBox":         docBox,
 		})
 	}
 }
 
-func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
-	ctx := r.Context()
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	var hits []index.SearchHit
-	if q != "" && h.cfg.IndexDB != nil {
-		hits, _ = h.cfg.IndexDB.Search(ctx, index.SearchOpts{Query: q, Limit: 25})
-	}
-	h.renderHTML(w, http.StatusOK, "search", map[string]any{
-		"Nav":  h.buildNav(ctx, sv, q),
-		"Hits": hits,
-	})
-}
-
 func (h *Handler) handleReviewsList(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
 	ctx := r.Context()
-	var list []ReviewItem
-	if h.cfg.Reviews != nil {
-		list, _ = h.cfg.Reviews.ListReviews(ctx)
+	qv := r.URL.Query()
+	status := strings.TrimSpace(qv.Get("status"))
+	trust := strings.TrimSpace(qv.Get("trust"))
+	jobType := strings.TrimSpace(qv.Get("job_type"))
+	query := strings.TrimSpace(qv.Get("q"))
+	page, perPage := parsePageParams(qv)
+
+	var (
+		list       []ReviewItem
+		total      int
+		outPage    = page
+		outPerPage = perPage
+	)
+	if h.cfg.StateDB != nil {
+		if res, err := h.cfg.StateDB.ListHumanReviewJobsPage(ctx, state.ReviewListFilter{
+			Status:     status,
+			TrustLevel: trust,
+			JobType:    jobType,
+			Query:      query,
+			Page:       page,
+			PerPage:    perPage,
+		}); err == nil && res != nil {
+			total = res.Total
+			outPage = res.Page
+			outPerPage = res.PerPage
+			list = make([]ReviewItem, 0, len(res.Items))
+			for i := range res.Items {
+				j := &res.Items[i]
+				br := strings.TrimSpace(j.PRBranch)
+				if br == "" {
+					br = "review/" + j.ID
+				}
+				list = append(list, ReviewItem{
+					ChangeID:        j.ID,
+					JobType:         j.JobType,
+					Status:          j.Status,
+					SubmittedBy:     j.SubmittedBy,
+					Provider:        j.Provider,
+					EffectiveTrust:  j.TrustLevel,
+					Summary:         j.Summary,
+					ReviewNotes:     j.ReviewNotes,
+					PRNumber:        j.PRNumber,
+					PRBranch:        br,
+					PRURL:           j.PRURL,
+					PRRevisionCount: j.PRRevisionCount,
+					TargetPaths:     j.TargetPaths,
+				})
+			}
+		}
+	}
+	if total == 0 && h.cfg.Reviews != nil && status == "" && trust == "" && jobType == "" && query == "" {
+		if stubList, err := h.cfg.Reviews.ListReviews(ctx); err == nil && len(stubList) > 0 {
+			list = stubList
+			total = len(stubList)
+		}
 	}
 	h.renderHTML(w, http.StatusOK, "reviews", map[string]any{
-		"Nav":     h.buildNav(ctx, sv, ""),
-		"Reviews": list,
+		"Nav":        h.buildNav(ctx, sv, ""),
+		"Reviews":    list,
+		"Total":      total,
+		"Status":     status,
+		"Trust":      trust,
+		"JobType":    jobType,
+		"JobTypes":   knownJobTypes,
+		"Query":      query,
+		"PerPage":    outPerPage,
+		"Pagination": buildPaginationView("/reviews", qv, total, outPage, outPerPage),
 	})
 }
 
@@ -419,9 +650,27 @@ func (h *Handler) handleReviewDetail(w http.ResponseWriter, r *http.Request, sv 
 		http.Error(w, "failed to load review diff", http.StatusBadRequest)
 		return
 	}
+	var revSummaryBox *MarkdownBox
+	if strings.TrimSpace(diff.ReviewerSummary) != "" {
+		b := h.makeMarkdownBox("reviewer-summary", "Tier B Reviewer Summary", "", "wiki/index.md", []byte(diff.ReviewerSummary), false, true)
+		revSummaryBox = &b
+	}
+	commentBoxes := make([]MarkdownBox, 0, len(diff.PRComments))
+	for i, cm := range diff.PRComments {
+		sub := cm.Kind
+		if cm.Path != "" {
+			sub += " · " + cm.Path
+			if cm.Line > 0 {
+				sub += fmt.Sprintf(":%d", cm.Line)
+			}
+		}
+		commentBoxes = append(commentBoxes, h.makeMarkdownBox(fmt.Sprintf("pr-comment-%d", i), "", sub, "wiki/index.md", []byte(cm.Body), false, true))
+	}
 	h.renderHTML(w, http.StatusOK, "review_detail", map[string]any{
-		"Nav":  h.buildNav(ctx, sv, ""),
-		"Diff": diff,
+		"Nav":                h.buildNav(ctx, sv, ""),
+		"Diff":               diff,
+		"ReviewerSummaryBox": revSummaryBox,
+		"PRCommentBoxes":     commentBoxes,
 	})
 }
 
@@ -535,27 +784,109 @@ func (h *Handler) handleBlobImage(w http.ResponseWriter, r *http.Request, _ *aut
 
 func (h *Handler) handleJobsList(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
 	ctx := r.Context()
+	qv := r.URL.Query()
+	tab := strings.ToLower(strings.TrimSpace(qv.Get("tab")))
+	if tab != "batches" && tab != "quarantined" {
+		tab = "jobs"
+	}
+	status := strings.TrimSpace(qv.Get("status"))
+	jobType := strings.TrimSpace(qv.Get("job_type"))
+	phase := strings.TrimSpace(qv.Get("phase"))
+	query := strings.TrimSpace(qv.Get("q"))
+	page, perPage := parsePageParams(qv)
+
 	var (
-		jobs        []state.PendingJobSummary
-		batches     []state.ConsolidationBatch
-		quarantined []state.ConsolidationTargetFailure
+		jobs            []state.PendingJobSummary
+		batches         []state.ConsolidationBatch
+		quarantined     []state.ConsolidationTargetFailure
+		jobTotal        int
+		batchTotal      int
+		quarantineTotal int
+		activeTotal     int
+		activePage      = page
+		activePerPage   = perPage
 	)
+
 	if h.cfg.StateDB != nil {
-		jobs, _ = h.cfg.StateDB.ListRecentJobSummaries(ctx, 50)
+		jRes, err := h.cfg.StateDB.ListJobsPage(ctx, state.JobListFilter{
+			Status:  status,
+			JobType: jobType,
+			Phase:   phase,
+			Query:   query,
+			Page:    page,
+			PerPage: perPage,
+		})
+		if err == nil && jRes != nil {
+			for _, cnt := range jRes.StatusCounts {
+				jobTotal += cnt
+			}
+			if tab == "jobs" {
+				jobs = jRes.Items
+				activeTotal = jRes.Total
+				activePage = jRes.Page
+				activePerPage = jRes.PerPage
+			}
+		}
+		bRes, berr := h.cfg.StateDB.ListConsolidationBatchesPage(ctx, status, page, perPage)
+		if berr == nil && bRes != nil {
+			batchTotal = bRes.Total
+			if tab == "batches" {
+				batches = bRes.Items
+				activeTotal = bRes.Total
+				activePage = bRes.Page
+				activePerPage = bRes.PerPage
+			}
+		}
+		qRes, qerr := h.cfg.StateDB.ListQuarantinedTargetsPage(ctx, query, page, perPage)
+		if qerr == nil && qRes != nil {
+			quarantineTotal = qRes.Total
+			if tab == "quarantined" {
+				quarantined = qRes.Items
+				activeTotal = qRes.Total
+				activePage = qRes.Page
+				activePerPage = qRes.PerPage
+			}
+		}
 	}
 	if h.cfg.Consolidation != nil {
-		batches, _ = h.cfg.Consolidation.ListConsolidationBatches(ctx, 20)
-		quarantined, _ = h.cfg.Consolidation.ListQuarantinedTargets(ctx)
-	} else if h.cfg.StateDB != nil {
-		batches, _ = h.cfg.StateDB.ListConsolidationBatches(ctx, 20)
-		quarantined, _ = h.cfg.StateDB.ListQuarantinedTargets(ctx)
+		if batchTotal == 0 {
+			if stubBatches, err := h.cfg.Consolidation.ListConsolidationBatches(ctx, perPage); err == nil && len(stubBatches) > 0 {
+				batchTotal = len(stubBatches)
+				if tab == "batches" {
+					batches = stubBatches
+					activeTotal = len(stubBatches)
+				}
+			}
+		}
+		if quarantineTotal == 0 {
+			if stubQ, err := h.cfg.Consolidation.ListQuarantinedTargets(ctx); err == nil && len(stubQ) > 0 {
+				quarantineTotal = len(stubQ)
+				if tab == "quarantined" {
+					quarantined = stubQ
+					activeTotal = len(stubQ)
+				}
+			}
+		}
 	}
+
 	h.renderHTML(w, http.StatusOK, "jobs", map[string]any{
-		"Nav":            h.buildNav(ctx, sv, ""),
-		"Jobs":           jobs,
-		"Batches":        batches,
-		"Quarantined":    quarantined,
-		"CanConsolidate": h.cfg.Consolidation != nil,
+		"Nav":             h.buildNav(ctx, sv, ""),
+		"Tab":             tab,
+		"Status":          status,
+		"JobType":         jobType,
+		"Phase":           phase,
+		"Query":           query,
+		"PerPage":         activePerPage,
+		"Statuses":        knownJobStatuses,
+		"JobTypes":        knownJobTypes,
+		"Jobs":            jobs,
+		"Batches":         batches,
+		"Quarantined":     quarantined,
+		"JobTotal":        jobTotal,
+		"BatchTotal":      batchTotal,
+		"QuarantineTotal": quarantineTotal,
+		"CanConsolidate":  h.cfg.Consolidation != nil,
+		"Pagination":      buildPaginationView("/admin/jobs", qv, activeTotal, activePage, activePerPage),
 	})
 }
 
@@ -597,20 +928,71 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 		http.NotFound(w, r)
 		return
 	}
+	var payloadBoxes []MarkdownBox
+	var pl struct {
+		RawPath         string                    `json:"raw_path"`
+		RawMarkdown     string                    `json:"raw_markdown"`
+		UpdatedMarkdown string                    `json:"updated_markdown"`
+		ClaimsMarkdown  string                    `json:"claims_markdown"`
+		Notes           string                    `json:"notes"`
+		ReviewerSummary string                    `json:"reviewer_summary"`
+		PRComments      []workerapi.PRCommentView `json:"pr_comments"`
+	}
+	if err := json.Unmarshal([]byte(job.PayloadJSON), &pl); err == nil {
+		if strings.TrimSpace(pl.RawMarkdown) != "" {
+			renderPath := pl.RawPath
+			if renderPath == "" {
+				renderPath = "raw/submission.md"
+			}
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-raw-md", "Submitted Raw Markdown", pl.RawPath, renderPath, []byte(pl.RawMarkdown), true, false))
+		}
+		if strings.TrimSpace(pl.ClaimsMarkdown) != "" {
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-claims-md", "Proposed Claims Markdown", "", "wiki/index.md", []byte(pl.ClaimsMarkdown), false, false))
+		}
+		if strings.TrimSpace(pl.UpdatedMarkdown) != "" {
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-updated-md", "Proposed Patch Markdown", "", "wiki/index.md", []byte(pl.UpdatedMarkdown), true, false))
+		}
+		if strings.TrimSpace(pl.Notes) != "" {
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-notes-md", "Submission Notes", "", "wiki/index.md", []byte(pl.Notes), false, true))
+		}
+		if strings.TrimSpace(pl.ReviewerSummary) != "" {
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-rev-summary-md", "Tier B Reviewer Summary", "", "wiki/index.md", []byte(pl.ReviewerSummary), false, true))
+		}
+		for i, cm := range pl.PRComments {
+			if strings.TrimSpace(cm.Body) == "" {
+				continue
+			}
+			sub := cm.Kind
+			if cm.Path != "" {
+				sub += " · " + cm.Path
+				if cm.Line > 0 {
+					sub += fmt.Sprintf(":%d", cm.Line)
+				}
+			}
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox(fmt.Sprintf("job-pr-comment-%d", i), "Revision Comment", sub, "wiki/index.md", []byte(cm.Body), false, true))
+		}
+	}
 	h.renderHTML(w, http.StatusOK, "job_detail", map[string]any{
-		"Nav":    h.buildNav(ctx, sv, ""),
-		"Job":    job,
-		"Events": events,
+		"Nav":          h.buildNav(ctx, sv, ""),
+		"Job":          job,
+		"Events":       events,
+		"PayloadBoxes": payloadBoxes,
 	})
 }
 
 func (h *Handler) handleAgentsView(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
+	sysRaw := renderGuide(embeddedAgentSystemPrompt, h.cfg.PublicBaseURL)
+	skillRaw := renderGuide(embeddedSkillMD, h.cfg.PublicBaseURL)
+	distillRaw := renderGuide(embeddedChatDistillPrompt, h.cfg.PublicBaseURL)
+	skillBox := h.makeMarkdownBox("guide-skill-md", "Skill File (SKILL.md)", "Save as skills/lectern-wiki/SKILL.md in your agent configuration directory.", "wiki/index.md", []byte(skillRaw), true, false)
+	skillBox.ExtraLink = "/agents/skill.md"
+	skillBox.ExtraLabel = "Download SKILL.md"
 	h.renderHTML(w, http.StatusOK, "agents", map[string]any{
-		"Nav":           h.buildNav(r.Context(), sv, ""),
-		"MCPURL":        resolvePublicMCPURL(h.cfg.PublicBaseURL),
-		"SystemPrompt":  renderGuide(embeddedAgentSystemPrompt, h.cfg.PublicBaseURL),
-		"SkillMarkdown": renderGuide(embeddedSkillMD, h.cfg.PublicBaseURL),
-		"DistillPrompt": renderGuide(embeddedChatDistillPrompt, h.cfg.PublicBaseURL),
+		"Nav":             h.buildNav(r.Context(), sv, ""),
+		"MCPURL":          resolvePublicMCPURL(h.cfg.PublicBaseURL),
+		"SystemPromptBox": h.makeMarkdownBox("guide-system-prompt", "Agent System Prompt", "Paste into custom instructions, project prompts, or local agent rules.", "wiki/index.md", []byte(sysRaw), false, false),
+		"SkillBox":        skillBox,
+		"DistillBox":      h.makeMarkdownBox("guide-distill-prompt", "Chat Context Distillation Prompt", "Run inside an existing chat thread to distill durable knowledge into the wiki.", "wiki/index.md", []byte(distillRaw), false, false),
 	})
 }
 
@@ -649,14 +1031,44 @@ func (h *Handler) handleRequeueJob(w http.ResponseWriter, r *http.Request, _ *au
 func (h *Handler) handleTokensView(createdRaw string) authedHandler {
 	return func(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
 		ctx := r.Context()
-		var pats []state.PATRecord
+		qv := r.URL.Query()
+		status := strings.ToLower(strings.TrimSpace(qv.Get("status")))
+		if status == "" {
+			status = "active"
+		}
+		trust := strings.TrimSpace(qv.Get("trust"))
+		query := strings.TrimSpace(qv.Get("q"))
+		page, perPage := parsePageParams(qv)
+
+		var (
+			pats       []state.PATRecord
+			total      int
+			outPage    = page
+			outPerPage = perPage
+		)
 		if h.cfg.StateDB != nil {
-			pats, _ = h.cfg.StateDB.ListPATs(ctx)
+			if res, err := h.cfg.StateDB.ListPATsPage(ctx, state.PATListFilter{
+				Status:     status,
+				TrustLevel: trust,
+				Query:      query,
+				Page:       page,
+				PerPage:    perPage,
+			}); err == nil && res != nil {
+				pats = res.Items
+				total = res.Total
+				outPage = res.Page
+				outPerPage = res.PerPage
+			}
 		}
 		h.renderHTML(w, http.StatusOK, "tokens", map[string]any{
 			"Nav":          h.buildNav(ctx, sv, ""),
 			"Tokens":       pats,
+			"Total":        total,
+			"Status":       status,
+			"Trust":        trust,
+			"Query":        query,
 			"CreatedToken": createdRaw,
+			"Pagination":   buildPaginationView("/admin/tokens", qv, total, outPage, outPerPage),
 		})
 	}
 }
@@ -699,14 +1111,47 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request, _ *a
 func (h *Handler) handleClientsView(createdSecret string) authedHandler {
 	return func(w http.ResponseWriter, r *http.Request, sv *auth.SessionView, _ *auth.Principal) {
 		ctx := r.Context()
-		var clients []state.OAuthClient
+		qv := r.URL.Query()
+		status := strings.ToLower(strings.TrimSpace(qv.Get("status")))
+		if status == "" {
+			status = "active"
+		}
+		kind := strings.TrimSpace(qv.Get("kind"))
+		trust := strings.TrimSpace(qv.Get("trust"))
+		query := strings.TrimSpace(qv.Get("q"))
+		page, perPage := parsePageParams(qv)
+
+		var (
+			clients    []state.OAuthClient
+			total      int
+			outPage    = page
+			outPerPage = perPage
+		)
 		if h.cfg.StateDB != nil {
-			clients, _ = h.cfg.StateDB.ListOAuthClients(ctx)
+			if res, err := h.cfg.StateDB.ListOAuthClientsPage(ctx, state.OAuthClientListFilter{
+				Status:     status,
+				TrustLevel: trust,
+				Kind:       kind,
+				Query:      query,
+				Page:       page,
+				PerPage:    perPage,
+			}); err == nil && res != nil {
+				clients = res.Items
+				total = res.Total
+				outPage = res.Page
+				outPerPage = res.PerPage
+			}
 		}
 		h.renderHTML(w, http.StatusOK, "clients", map[string]any{
 			"Nav":           h.buildNav(ctx, sv, ""),
 			"Clients":       clients,
+			"Total":         total,
+			"Status":        status,
+			"Kind":          kind,
+			"Trust":         trust,
+			"Query":         query,
 			"CreatedSecret": createdSecret,
+			"Pagination":    buildPaginationView("/admin/clients", qv, total, outPage, outPerPage),
 		})
 	}
 }

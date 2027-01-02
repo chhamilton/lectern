@@ -233,7 +233,7 @@ func TestM5ConsolidationBlobGCRateLimitAndBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessCookie := &http.Cookie{Name: inst.OIDC.SessionCookieName(), Value: rawSess, Path: "/"}
-	webReq, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/admin/jobs", nil)
+	webReq, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/admin/jobs?tab=batches", nil)
 	webReq.AddCookie(sessCookie)
 	webResp, err := http.DefaultClient.Do(webReq)
 	if err != nil {
@@ -242,7 +242,7 @@ func TestM5ConsolidationBlobGCRateLimitAndBackupRestore(t *testing.T) {
 	webBody, _ := io.ReadAll(webResp.Body)
 	_ = webResp.Body.Close()
 	if webResp.StatusCode != http.StatusOK || !strings.Contains(string(webBody), batchesDoc.Batches[0].ID) {
-		t.Fatalf("GET /admin/jobs missing batch %s: status=%d", batchesDoc.Batches[0].ID, webResp.StatusCode)
+		t.Fatalf("GET /admin/jobs?tab=batches missing batch %s: status=%d", batchesDoc.Batches[0].ID, webResp.StatusCode)
 	}
 	postClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	trigReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/admin/consolidate", strings.NewReader(url.Values{"csrf_token": {sessRec.CSRFToken}}.Encode()))

@@ -151,6 +151,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
     ON jobs(submitted_by, provider, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_pr ON jobs(pr_number) WHERE pr_number IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs(batch_id) WHERE batch_id IS NOT NULL;
 
@@ -273,6 +274,9 @@ func ensureJobsColumns(ctx context.Context, writer *sql.DB) error {
 		}
 	}
 	if _, err := writer.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_consolidation_running ON consolidation_batches(status) WHERE status = 'running'`); err != nil {
+		return err
+	}
+	if _, err := writer.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC)`); err != nil {
 		return err
 	}
 	return nil

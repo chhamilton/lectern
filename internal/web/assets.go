@@ -16,6 +16,18 @@ var staticPrefsJS []byte
 //go:embed static/app.js
 var staticAppJS []byte
 
+//go:embed static/favicon.svg
+var staticFaviconSVG []byte
+
+//go:embed static/favicon.ico
+var staticFaviconICO []byte
+
+//go:embed static/apple-touch-icon.png
+var staticAppleTouchPNG []byte
+
+//go:embed static/logo.svg
+var staticLogoSVG []byte
+
 //go:embed guides/SKILL.md
 var embeddedSkillMD string
 

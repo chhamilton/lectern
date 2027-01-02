@@ -703,12 +703,24 @@ func TestWebUIConsolidationTriggerAndBatchTable(t *testing.T) {
 		Sessions:      sess,
 	})
 
-	// GET /admin/jobs renders trigger form, batch rows, and quarantined targets.
+	// GET /admin/jobs renders trigger form and sub-tabs with counts; batches/quarantined render under their tabs.
 	jobsRec := httptest.NewRecorder()
 	jobsReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs", nil)
 	h.ServeHTTP(jobsRec, jobsReq)
-	if jobsRec.Code != http.StatusOK || !strings.Contains(jobsRec.Body.String(), "Run Incremental Consolidation") || !strings.Contains(jobsRec.Body.String(), "batch-1") || !strings.Contains(jobsRec.Body.String(), "q-key-1") {
-		t.Fatalf("GET /admin/jobs missing consolidation/quarantine UI: %d\n%s", jobsRec.Code, jobsRec.Body.String())
+	if jobsRec.Code != http.StatusOK || !strings.Contains(jobsRec.Body.String(), "Run Incremental Consolidation") || !strings.Contains(jobsRec.Body.String(), "Consolidation Batches (1)") || !strings.Contains(jobsRec.Body.String(), "Quarantined (1)") {
+		t.Fatalf("GET /admin/jobs missing consolidation/quarantine tabs: %d\n%s", jobsRec.Code, jobsRec.Body.String())
+	}
+	batchRec := httptest.NewRecorder()
+	batchReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs?tab=batches", nil)
+	h.ServeHTTP(batchRec, batchReq)
+	if batchRec.Code != http.StatusOK || !strings.Contains(batchRec.Body.String(), "batch-1") {
+		t.Fatalf("GET /admin/jobs?tab=batches missing batch-1: %d", batchRec.Code)
+	}
+	qRec := httptest.NewRecorder()
+	qReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/admin/jobs?tab=quarantined", nil)
+	h.ServeHTTP(qRec, qReq)
+	if qRec.Code != http.StatusOK || !strings.Contains(qRec.Body.String(), "q-key-1") {
+		t.Fatalf("GET /admin/jobs?tab=quarantined missing q-key-1: %d", qRec.Code)
 	}
 
 	// Missing CSRF token -> 403.
@@ -858,9 +870,11 @@ func TestWebUIPrefsAgentsGuidesParityAndRequeueFailedJob(t *testing.T) {
 	agentsHTML := agentsRec.Body.String()
 	for _, want := range []string{
 		"https://wiki.example.com/mcp",
-		`data-copy-target="guide-system-prompt"`,
-		`data-copy-target="guide-skill-md"`,
-		`data-copy-target="guide-distill-prompt"`,
+		`data-copy-target="guide-system-prompt-raw"`,
+		`data-copy-target="guide-skill-md-raw"`,
+		`data-copy-target="guide-distill-prompt-raw"`,
+		`data-md-switch="formatted"`,
+		`data-md-switch="raw"`,
 		`href="/agents/skill.md"`,
 		`data-theme-select`,
 		`<script src="/static/prefs.js"></script>`,
