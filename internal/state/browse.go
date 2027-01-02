@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"strings"
+
+	"github.com/chhamilton/lectern/internal/sqliteutil"
 )
 
 // JobListFilter configures paginated, filtered listing across jobs.
@@ -101,31 +103,33 @@ type OAuthClientListResult struct {
 	TotalPages int           `json:"total_pages"`
 }
 
-func normalizePage(page, perPage int) (p, pp, offset int) {
-	pp = perPage
-	if pp <= 0 {
-		pp = 25
-	} else if pp < 10 {
+func normPage(page, perPage int) (int, int) {
+	p, pp := sqliteutil.NormalizePage(page, perPage)
+	if pp < 10 {
 		pp = 10
-	} else if pp > 100 {
-		pp = 100
 	}
-	p = page
-	if p < 1 {
-		p = 1
-	}
-	return p, pp, (p - 1) * pp
+	return p, pp
 }
 
-func calcTotalPages(total, perPage int) int {
-	if total <= 0 || perPage <= 0 {
-		return 1
-	}
-	return (total + perPage - 1) / perPage
+// CountJobs returns the total number of rows in jobs.
+func (db *DB) CountJobs(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&n)
+	return n, err
 }
 
-func escapeLike(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+// CountConsolidationBatches returns the total number of rows in consolidation_batches.
+func (db *DB) CountConsolidationBatches(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM consolidation_batches`).Scan(&n)
+	return n, err
+}
+
+// CountQuarantinedTargets returns the number of currently quarantined consolidation targets.
+func (db *DB) CountQuarantinedTargets(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM consolidation_target_failures WHERE quarantined_at IS NOT NULL AND quarantined_at != ''`).Scan(&n)
+	return n, err
 }
 
 func whereClause(parts []string) string {
@@ -137,7 +141,7 @@ func whereClause(parts []string) string {
 
 // ListJobsPage returns paginated job summaries matching filter plus global status counts.
 func (db *DB) ListJobsPage(ctx context.Context, filter JobListFilter) (*JobListResult, error) {
-	page, perPage, _ := normalizePage(filter.Page, filter.PerPage)
+	page, perPage := normPage(filter.Page, filter.PerPage)
 	res := &JobListResult{
 		Page:         page,
 		PerPage:      perPage,
@@ -176,7 +180,7 @@ func (db *DB) ListJobsPage(ctx context.Context, filter JobListFilter) (*JobListR
 		args = append(args, ph)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		pat := "%" + escapeLike(q) + "%"
+		pat := "%" + sqliteutil.EscapeLike(q) + "%"
 		parts = append(parts, `(LOWER(id) LIKE ? ESCAPE '\' OR LOWER(summary) LIKE ? ESCAPE '\' OR LOWER(target_paths) LIKE ? ESCAPE '\' OR LOWER(submitted_by) LIKE ? ESCAPE '\' OR LOWER(COALESCE(last_error,'')) LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat, pat, pat, pat)
 	}
@@ -185,12 +189,8 @@ func (db *DB) ListJobsPage(ctx context.Context, filter JobListFilter) (*JobListR
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, perPage)
-	if page > res.TotalPages {
-		page = res.TotalPages
-		res.Page = page
-	}
-	offset := (page - 1) * perPage
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 	qArgs := append(append([]any(nil), args...), perPage, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT id, job_type, phase, status, summary, target_paths, created_at
@@ -205,7 +205,7 @@ func (db *DB) ListJobsPage(ctx context.Context, filter JobListFilter) (*JobListR
 
 // ListHumanReviewJobsPage returns paginated Tier C human-review jobs matching filter.
 func (db *DB) ListHumanReviewJobsPage(ctx context.Context, filter ReviewListFilter) (*ReviewListResult, error) {
-	page, perPage, _ := normalizePage(filter.Page, filter.PerPage)
+	page, perPage := normPage(filter.Page, filter.PerPage)
 	res := &ReviewListResult{
 		Page:    page,
 		PerPage: perPage,
@@ -226,7 +226,7 @@ func (db *DB) ListHumanReviewJobsPage(ctx context.Context, filter ReviewListFilt
 		args = append(args, jt)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		pat := "%" + escapeLike(q) + "%"
+		pat := "%" + sqliteutil.EscapeLike(q) + "%"
 		parts = append(parts, `(LOWER(id) LIKE ? ESCAPE '\' OR LOWER(summary) LIKE ? ESCAPE '\' OR LOWER(target_paths) LIKE ? ESCAPE '\' OR LOWER(submitted_by) LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat, pat, pat)
 	}
@@ -235,12 +235,8 @@ func (db *DB) ListHumanReviewJobsPage(ctx context.Context, filter ReviewListFilt
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, perPage)
-	if page > res.TotalPages {
-		page = res.TotalPages
-		res.Page = page
-	}
-	offset := (page - 1) * perPage
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 	qArgs := append(append([]any(nil), args...), perPage, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT `+jobSelectCols+`
@@ -255,7 +251,7 @@ func (db *DB) ListHumanReviewJobsPage(ctx context.Context, filter ReviewListFilt
 
 // ListConsolidationBatchesPage returns paginated consolidation batches optionally filtered by status.
 func (db *DB) ListConsolidationBatchesPage(ctx context.Context, status string, page, perPage int) (*BatchListResult, error) {
-	p, pp, _ := normalizePage(page, perPage)
+	p, pp := normPage(page, perPage)
 	res := &BatchListResult{Page: p, PerPage: pp}
 
 	var parts []string
@@ -268,12 +264,8 @@ func (db *DB) ListConsolidationBatchesPage(ctx context.Context, status string, p
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM consolidation_batches`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, pp)
-	if p > res.TotalPages {
-		p = res.TotalPages
-		res.Page = p
-	}
-	offset := (p - 1) * pp
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(p, pp, res.Total)
 	qArgs := append(append([]any(nil), args...), pp, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT id, base_sha, target_sha, status, advance_cursor, created_at, completed_at
@@ -294,13 +286,13 @@ func (db *DB) ListConsolidationBatchesPage(ctx context.Context, status string, p
 
 // ListQuarantinedTargetsPage returns paginated quarantined consolidation targets optionally filtered by substring query.
 func (db *DB) ListQuarantinedTargetsPage(ctx context.Context, query string, page, perPage int) (*QuarantineListResult, error) {
-	p, pp, _ := normalizePage(page, perPage)
+	p, pp := normPage(page, perPage)
 	res := &QuarantineListResult{Page: p, PerPage: pp}
 
 	parts := []string{`quarantined_at IS NOT NULL AND quarantined_at != ''`}
 	var args []any
 	if q := strings.ToLower(strings.TrimSpace(query)); q != "" {
-		pat := "%" + escapeLike(q) + "%"
+		pat := "%" + sqliteutil.EscapeLike(q) + "%"
 		parts = append(parts, `(LOWER(target_key) LIKE ? ESCAPE '\' OR LOWER(COALESCE(last_error,'')) LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat)
 	}
@@ -308,12 +300,8 @@ func (db *DB) ListQuarantinedTargetsPage(ctx context.Context, query string, page
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM consolidation_target_failures`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, pp)
-	if p > res.TotalPages {
-		p = res.TotalPages
-		res.Page = p
-	}
-	offset := (p - 1) * pp
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(p, pp, res.Total)
 	qArgs := append(append([]any(nil), args...), pp, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT target_key, failure_count, COALESCE(quarantined_at, ''), COALESCE(last_error, ''), updated_at
@@ -334,7 +322,7 @@ func (db *DB) ListQuarantinedTargetsPage(ctx context.Context, query string, page
 
 // ListPATsPage returns paginated PAT metadata filtered by status ("active" default | "revoked" | "all"), trust_level, and query.
 func (db *DB) ListPATsPage(ctx context.Context, filter PATListFilter) (*PATListResult, error) {
-	p, pp, _ := normalizePage(filter.Page, filter.PerPage)
+	p, pp := normPage(filter.Page, filter.PerPage)
 	res := &PATListResult{Page: p, PerPage: pp}
 
 	var parts []string
@@ -351,7 +339,7 @@ func (db *DB) ListPATsPage(ctx context.Context, filter PATListFilter) (*PATListR
 		args = append(args, tr)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		pat := "%" + escapeLike(q) + "%"
+		pat := "%" + sqliteutil.EscapeLike(q) + "%"
 		parts = append(parts, `(LOWER(label) LIKE ? ESCAPE '\' OR LOWER(token_prefix) LIKE ? ESCAPE '\' OR LOWER(scopes_json) LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat, pat)
 	}
@@ -359,12 +347,8 @@ func (db *DB) ListPATsPage(ctx context.Context, filter PATListFilter) (*PATListR
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pat_tokens`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, pp)
-	if p > res.TotalPages {
-		p = res.TotalPages
-		res.Page = p
-	}
-	offset := (p - 1) * pp
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(p, pp, res.Total)
 	qArgs := append(append([]any(nil), args...), pp, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT id, label, token_prefix, scopes_json, trust_level, created_at, expires_at, last_used_at, revoked_at
@@ -393,7 +377,7 @@ func (db *DB) ListPATsPage(ctx context.Context, filter PATListFilter) (*PATListR
 
 // ListOAuthClientsPage returns paginated OAuth 2.1 client records filtered by status ("active" default | "revoked" | "all"), trust_level, kind, and query.
 func (db *DB) ListOAuthClientsPage(ctx context.Context, filter OAuthClientListFilter) (*OAuthClientListResult, error) {
-	p, pp, _ := normalizePage(filter.Page, filter.PerPage)
+	p, pp := normPage(filter.Page, filter.PerPage)
 	res := &OAuthClientListResult{Page: p, PerPage: pp}
 
 	var parts []string
@@ -414,7 +398,7 @@ func (db *DB) ListOAuthClientsPage(ctx context.Context, filter OAuthClientListFi
 		args = append(args, k)
 	}
 	if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
-		pat := "%" + escapeLike(q) + "%"
+		pat := "%" + sqliteutil.EscapeLike(q) + "%"
 		parts = append(parts, `(LOWER(client_id) LIKE ? ESCAPE '\' OR LOWER(client_name) LIKE ? ESCAPE '\' OR LOWER(redirect_uris) LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat, pat)
 	}
@@ -422,12 +406,8 @@ func (db *DB) ListOAuthClientsPage(ctx context.Context, filter OAuthClientListFi
 	if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`+ws, args...).Scan(&res.Total); err != nil {
 		return nil, err
 	}
-	res.TotalPages = calcTotalPages(res.Total, pp)
-	if p > res.TotalPages {
-		p = res.TotalPages
-		res.Page = p
-	}
-	offset := (p - 1) * pp
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(p, pp, res.Total)
 	qArgs := append(append([]any(nil), args...), pp, offset)
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT client_id, client_name, client_kind, secret_hash, redirect_uris, allowed_scopes,

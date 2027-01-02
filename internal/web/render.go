@@ -11,9 +11,11 @@ import (
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	nethtml "golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 // StrictCSPHeader enforces same-origin script, style, and image loading with zero inline JS/CSS or framing.
@@ -45,6 +47,7 @@ func NewMarkdownRenderer() *MarkdownRenderer {
 	pol := bluemonday.UGCPolicy()
 	pol.AllowRelativeURLs(true)
 	pol.AllowURLSchemes("http", "https", "mailto")
+	pol.AllowAttrs("start").Matching(regexp.MustCompile(`^[0-9]+$`)).OnElements("ol")
 	pol.RequireNoFollowOnLinks(true)
 	pol.RequireNoReferrerOnLinks(true)
 	pol.AddTargetBlankToFullyQualifiedLinks(false)
@@ -72,6 +75,79 @@ func (mr *MarkdownRenderer) RenderWithAnchors(sourceRelPath string, markdownSrc 
 	rewritten := rewriteAndFilterHTML(sourceRelPath, rawBuf.Bytes(), inReviewAnchors)
 	clean := mr.policy.SanitizeBytes(rewritten)
 	return template.HTML(clean)
+}
+
+// renderASTNodeFragment renders one top-level goldmark AST block through the exact same
+// link-rewrite and bluemonday pipeline as Render, returning its top-level sanitized ElementNodes.
+// Links are kept canonical (no in-review anchor rewriting) so diff signatures preserve #fragments.
+func (mr *MarkdownRenderer) renderASTNodeFragment(sourceRelPath string, src []byte, child ast.Node) []*nethtml.Node {
+	var rawBuf bytes.Buffer
+	if err := mr.md.Renderer().Render(&rawBuf, src, child); err != nil {
+		return nil
+	}
+	rewritten := rewriteAndFilterHTML(sourceRelPath, rawBuf.Bytes(), nil)
+	clean := mr.policy.SanitizeBytes(rewritten)
+	ctxNode := &nethtml.Node{Type: nethtml.ElementNode, DataAtom: atom.Div, Data: "div"}
+	nodes, err := nethtml.ParseFragment(bytes.NewReader(clean), ctxNode)
+	if err != nil {
+		return nil
+	}
+	var elems []*nethtml.Node
+	for _, n := range nodes {
+		if n.Type == nethtml.ElementNode {
+			elems = append(elems, n)
+		}
+	}
+	return elems
+}
+
+// rewriteAddedInReviewAnchors rewrites canonical hrefs targeting newly added in-review files
+// to #review-file-<slug> jump anchors strictly after diffing and [href: ...] badge annotation.
+func rewriteAddedInReviewAnchors(n *nethtml.Node, addedAnchors map[string]string) {
+	if n == nil || len(addedAnchors) == 0 {
+		return
+	}
+	var walk func(cur *nethtml.Node)
+	walk = func(cur *nethtml.Node) {
+		if cur.Type == nethtml.ElementNode && cur.Data == "a" {
+			for i := range cur.Attr {
+				if strings.EqualFold(cur.Attr[i].Key, "href") {
+					href := strings.TrimSpace(cur.Attr[i].Val)
+					if strings.HasPrefix(href, "/") && !strings.HasPrefix(href, "//") {
+						canon := strings.TrimPrefix(href, "/")
+						if idx := strings.IndexByte(canon, '#'); idx >= 0 {
+							canon = canon[:idx]
+						}
+						if anchor, ok := addedAnchors[canon]; ok && anchor != "" {
+							cur.Attr[i].Val = "#" + anchor
+						}
+					}
+					break
+				}
+			}
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(n)
+}
+
+func rewriteAddedAnchorsHTML(frag template.HTML, addedAnchors map[string]string) template.HTML {
+	if frag == "" || len(addedAnchors) == 0 {
+		return frag
+	}
+	ctxNode := &nethtml.Node{Type: nethtml.ElementNode, DataAtom: atom.Div, Data: "div"}
+	nodes, err := nethtml.ParseFragment(strings.NewReader(string(frag)), ctxNode)
+	if err != nil {
+		return frag
+	}
+	var buf bytes.Buffer
+	for _, n := range nodes {
+		rewriteAddedInReviewAnchors(n, addedAnchors)
+		_ = nethtml.Render(&buf, n)
+	}
+	return template.HTML(buf.String())
 }
 
 // rewriteAndFilterHTML parses rendered HTML tokens using golang.org/x/net/html to:

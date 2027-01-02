@@ -209,7 +209,7 @@ func TestR11P02_TierBReviewerGroundingAndBlockerEnforcement(t *testing.T) {
 
 	// (b) patch_page (no payload.RawPath) citing non-owner_trusted raw/ source -> escalate Tier C if unread.
 	// First commit subA so subA.RawPath exists on main as a non-owner_trusted raw/ file.
-	if _, err := inst.Coordinator.ApproveReviewJob(ctx, subA.ChangeID, "owner"); err != nil {
+	if _, err := inst.Coordinator.ApproveReviewJob(ctx, subA.ChangeID, "owner", ""); err != nil {
 		t.Fatal(err)
 	}
 	headSHA, err := inst.Coordinator.Repo.HeadSHA(ctx)

@@ -4,8 +4,14 @@ import (
 	"context"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/chhamilton/lectern/internal/markdown"
+)
+
+const (
+	maxFTSQueryBytes = 1024
+	maxFTSTokens     = 32
 )
 
 // SearchOpts configures a tiered wiki search query.
@@ -32,10 +38,18 @@ type SearchHit struct {
 // so SearchHit.Score is strictly positive (higher = better) across all match tiers.
 const exactMatchScore = 1000.0
 
-// SanitizeFTSTokens extracts safe word tokens from arbitrary user/LLM input,
-// stripping FTS5 operators (:, ", -, *, (, ), ^) and quoting reserved keywords.
+// SanitizeFTSTokens extracts safe, deduplicated word tokens (bounded at 1024 bytes / 32 tokens)
+// from arbitrary user/LLM input, stripping FTS5 operators (:, ", -, *, (, ), ^).
 func SanitizeFTSTokens(raw string) []string {
+	if len(raw) > maxFTSQueryBytes {
+		cut := maxFTSQueryBytes
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		raw = raw[:cut]
+	}
 	var tokens []string
+	seen := make(map[string]struct{}, maxFTSTokens)
 	var cur strings.Builder
 	flush := func() {
 		if cur.Len() == 0 {
@@ -43,6 +57,13 @@ func SanitizeFTSTokens(raw string) []string {
 		}
 		tok := cur.String()
 		cur.Reset()
+		if len(tokens) >= maxFTSTokens {
+			return
+		}
+		if _, dup := seen[tok]; dup {
+			return
+		}
+		seen[tok] = struct{}{}
 		tokens = append(tokens, tok)
 	}
 	for _, r := range raw {
@@ -50,6 +71,9 @@ func SanitizeFTSTokens(raw string) []string {
 			cur.WriteRune(unicode.ToLower(r))
 		} else {
 			flush()
+			if len(tokens) >= maxFTSTokens {
+				return tokens
+			}
 		}
 	}
 	flush()
@@ -160,13 +184,13 @@ func (db *DB) queryFTS(ctx context.Context, matchExpr string, opts SearchOpts, l
 	}
 	args = append(args, limit)
 
-	// Column weights for pages_fts(title, aliases_text, tags_text, summary, body_text):
-	// title=10.0, aliases=8.0, tags=5.0, summary=3.0, body=1.0.
+	// Column weights for pages_fts(path, title, aliases_text, tags_text, summary, body_text):
+	// path=2.0, title=10.0, aliases=8.0, tags=5.0, summary=3.0, body=1.0.
 	// Negate SQLite's negative bm25() so SearchHit.Score > 0 (higher = better).
 	sqlQuery := `
 		SELECT p.path, p.title, p.page_type, p.status, p.summary,
 		       snippet(pages_fts, -1, '[', ']', '...', 18),
-		       -bm25(pages_fts, 10.0, 8.0, 5.0, 3.0, 1.0) AS score
+		       -bm25(pages_fts, 2.0, 10.0, 8.0, 5.0, 3.0, 1.0) AS score
 		FROM pages_fts
 		JOIN pages p ON p.id = pages_fts.rowid
 	` + where.String() + ` ORDER BY score DESC, p.path ASC LIMIT ?`

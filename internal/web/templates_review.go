@@ -130,6 +130,7 @@ func registerReviewTemplates(t *template.Template) {
     <div class="actions-row">
       <form method="post" action="/reviews/{{.Diff.ChangeID}}/approve" class="inline-form" data-approve-form data-confirm="Approve and merge this Tier C change onto main?">
         <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+        <input type="hidden" name="expected_review_commit" value="{{.Diff.ReviewCommit}}">
         <button type="submit" class="btn primary">Approve &amp; Merge</button>
       </form>
       <form method="post" action="/reviews/{{.Diff.ChangeID}}/reject" class="inline-form" data-confirm="Reject this Tier C change and close any open PR?">
@@ -203,15 +204,15 @@ func registerReviewTemplates(t *template.Template) {
       <div class="alert warn diff-notice">{{.TruncatedNotice}}{{if .Truncated}} <a href="{{.FullURL}}">Show whole file</a>{{end}}</div>
     {{end}}
 
-    {{if .Oversized}}
-      <p class="muted">Inline diff preview skipped for oversized file. Use Unified Git Diff below or inspect locally.</p>
+    {{if or .Oversized .Binary}}
+      <p class="muted">{{if .Binary}}Binary or non-UTF-8 file; inline diff omitted.{{else}}Inline diff preview skipped for oversized file. Use Unified Git Diff below or inspect locally.{{end}}</p>
     {{else}}
       {{if and .HasFrontmatter (or .HasFrontmatterDelta (ne .ChangeType "modified"))}}
       <div class="fm-delta-wrap">
         <div class="fm-delta-head">
           <strong>Frontmatter Delta</strong>
-          {{if .CanComment}}
-          <button type="button" class="btn sm" data-add-comment data-path="{{.Path}}" data-line="1" data-label="Frontmatter">+ Comment on frontmatter</button>
+          {{if .CanCommentLines}}
+          <button type="button" class="btn sm" data-add-comment data-path="{{.Path}}" data-line="1" data-side="right" data-label="Frontmatter">+ Comment on frontmatter</button>
           {{end}}
         </div>
         <div class="table-scroll">
@@ -228,7 +229,7 @@ func registerReviewTemplates(t *template.Template) {
             </tbody>
           </table>
         </div>
-        <div class="comment-slot" data-comment-slot data-path="{{.Path}}" data-line="1"></div>
+        <div class="comment-slot" data-comment-slot data-path="{{.Path}}" data-line="1" data-side="right"></div>
       </div>
       {{end}}
 
@@ -251,20 +252,29 @@ func registerReviewTemplates(t *template.Template) {
                     </div>
                   </td>
                 </tr>
+                {{else if eq .Kind "truncated"}}
+                <tr class="diff-fold-row">
+                  <td colspan="4">
+                    <div class="diff-fold-inner">
+                      <span class="muted">{{.FoldCount}} unchanged blocks omitted past line 800</span>
+                      <a class="btn sm" href="{{$file.FullURL}}">Show whole file</a>
+                    </div>
+                  </td>
+                </tr>
                 {{else}}
                 <tr class="diff-row diff-kind-{{.Kind}}"{{if .FoldGroup}} data-fold-item="{{.FoldGroup}}"{{end}}{{if .Hidden}} hidden{{end}}>
                   <td class="diff-gutter">{{.LineLabel}}</td>
                   <td class="diff-cell diff-prose prose{{if or (eq .Kind "delete") (eq .Kind "replace")}} diff-del{{end}}">{{.LeftHTML}}</td>
                   <td class="diff-cell diff-prose prose{{if or (eq .Kind "insert") (eq .Kind "replace")}} diff-add{{end}}">{{.RightHTML}}</td>
                   <td class="diff-act-cell">
-                    {{if $file.CanComment}}
-                    <button type="button" class="comment-btn" title="Comment on {{.LineLabel}}" aria-label="Comment on {{$file.Path}} {{.LineLabel}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-label="{{.LineLabel}}">+</button>
+                    {{if $file.CanCommentLines}}
+                    <button type="button" class="comment-btn" title="Comment on {{.LineLabel}}" aria-label="Comment on {{$file.Path}} {{.LineLabel}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-side="{{.AnchorSide}}" data-label="{{.LineLabel}}">+</button>
                     {{end}}
                   </td>
                 </tr>
-                {{if $file.CanComment}}
+                {{if $file.CanCommentLines}}
                 <tr class="comment-slot-row" hidden data-comment-slot-row>
-                  <td colspan="4"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}"></div></td>
+                  <td colspan="4"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-side="{{.AnchorSide}}"></div></td>
                 </tr>
                 {{end}}
                 {{end}}
@@ -296,6 +306,15 @@ func registerReviewTemplates(t *template.Template) {
                     </div>
                   </td>
                 </tr>
+                {{else if eq .Kind "truncated"}}
+                <tr class="diff-fold-row">
+                  <td colspan="5">
+                    <div class="diff-fold-inner">
+                      <span class="muted">{{.FoldCount}} unchanged lines omitted past line 800</span>
+                      <a class="btn sm" href="{{$file.FullURL}}">Show whole file</a>
+                    </div>
+                  </td>
+                </tr>
                 {{else}}
                 <tr class="diff-row diff-kind-{{.Kind}}"{{if .FoldGroup}} data-fold-item="{{.FoldGroup}}"{{end}}{{if .Hidden}} hidden{{end}}>
                   <td class="diff-gutter">{{if .LeftLine}}{{.LeftLine}}{{end}}</td>
@@ -303,14 +322,14 @@ func registerReviewTemplates(t *template.Template) {
                   <td class="diff-gutter">{{if .RightLine}}{{.RightLine}}{{end}}</td>
                   <td class="diff-cell diff-code{{if or (eq .Kind "insert") (eq .Kind "replace")}} diff-add{{end}}"><code>{{.RightHTML}}</code></td>
                   <td class="diff-act-cell">
-                    {{if $file.CanComment}}
-                    <button type="button" class="comment-btn" title="Comment on line {{.AnchorLine}}" aria-label="Comment on {{$file.Path}} line {{.AnchorLine}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-label="L{{.AnchorLine}}">+</button>
+                    {{if $file.CanCommentLines}}
+                    <button type="button" class="comment-btn" title="Comment on line {{.AnchorLine}}" aria-label="Comment on {{$file.Path}} line {{.AnchorLine}}" data-add-comment data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-side="{{.AnchorSide}}" data-label="L{{.AnchorLine}}">+</button>
                     {{end}}
                   </td>
                 </tr>
-                {{if $file.CanComment}}
+                {{if $file.CanCommentLines}}
                 <tr class="comment-slot-row" hidden data-comment-slot-row>
-                  <td colspan="5"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}"></div></td>
+                  <td colspan="5"><div class="comment-slot" data-comment-slot data-path="{{$file.Path}}" data-line="{{.AnchorLine}}" data-side="{{.AnchorSide}}"></div></td>
                 </tr>
                 {{end}}
                 {{end}}
@@ -358,6 +377,7 @@ func registerReviewTemplates(t *template.Template) {
     <h2>Request Worker Revision</h2>
     <form method="post" action="/reviews/{{.Diff.ChangeID}}/revise" id="review-revise-form" class="form-grid" data-revise-form>
       <input type="hidden" name="csrf_token" value="{{.Nav.CSRFToken}}">
+      <input type="hidden" name="expected_review_commit" value="{{.Diff.ReviewCommit}}">
       <input type="hidden" name="comments_json" id="review-comments-json" value="">
       <div class="form-row"><label for="revise-comment">Overall Revision Comment (optional when inline comments are staged)</label><textarea id="revise-comment" name="comment" rows="4" placeholder="Describe the edits the worker should apply to this review branch..."></textarea></div>
       <div class="form-row"><label for="revise-path">Target Wiki Path (optional)</label><input id="revise-path" type="text" name="path" placeholder="wiki/concepts/example.md"></div>
@@ -371,6 +391,7 @@ func registerReviewTemplates(t *template.Template) {
       <strong data-review-bar-count>0 staged comments</strong>
       <span class="muted" data-review-bar-summary></span>
     </div>
+    <div class="alert warn" data-review-bar-error role="alert" hidden></div>
     <div class="review-sticky-actions">
       <button type="button" class="btn sm" data-clear-comments>Clear drafts</button>
       <button type="submit" form="review-revise-form" class="btn primary sm">Submit Revision</button>

@@ -266,6 +266,7 @@ func registerWikiTemplates(t *template.Template) {
 <main class="container">
   <section class="card">
     <div class="muted"><code>{{.RelPath}}</code></div>
+    <h1>{{.Title}}</h1>
     {{if .ExplorerDir}}
     <div class="alert info">
       Static generated directory index. <a href="/pages?dir={{.ExplorerDir}}">Open in filterable &amp; paginated explorer →</a>

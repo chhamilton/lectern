@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +26,16 @@ const MaxReviewCommentBytes = 16384
 // MaxReviewCommentsPerBatch bounds the number of inline comments accepted in one revise batch.
 const MaxReviewCommentsPerBatch = 50
 
-const maxReviewSnapshotBytes = 2 << 20
+const (
+	maxReviewSnapshotBytes      = 2 << 20
+	maxReviewTotalSnapshotBytes = 4 << 20
+	maxReviewInlineFiles        = 50
+	maxReviewUnifiedDiffBytes   = 4 << 20
+)
+
+func isBinaryBytes(b []byte) bool {
+	return !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0
+}
 
 // ErrInvalidReviewState signals that a job is not in an actionable Tier C human-review state.
 var ErrInvalidReviewState = errors.New("job is not awaiting human Tier C review")
@@ -60,6 +70,7 @@ type ReviewFileSnapshot struct {
 	BaseRaw     string `json:"base_raw,omitempty"`
 	ProposedRaw string `json:"proposed_raw,omitempty"`
 	Oversized   bool   `json:"oversized,omitempty"`
+	Binary      bool   `json:"binary,omitempty"`
 }
 
 // ReviewDiff contains full provenance, Tier B findings, per-file snapshots, and unified Git diff for `lectern review diff <id>`.
@@ -91,10 +102,16 @@ type ReviseCommentItem struct {
 
 // ReviseReviewRequest is accepted by POST /api/v1/reviews/{id}/revise.
 type ReviseReviewRequest struct {
-	Comment  string              `json:"comment,omitempty"`
-	Path     string              `json:"path,omitempty"`
-	Line     int                 `json:"line,omitempty"`
-	Comments []ReviseCommentItem `json:"comments,omitempty"`
+	Comment              string              `json:"comment,omitempty"`
+	Path                 string              `json:"path,omitempty"`
+	Line                 int                 `json:"line,omitempty"`
+	Comments             []ReviseCommentItem `json:"comments,omitempty"`
+	ExpectedReviewCommit string              `json:"expected_review_commit,omitempty"`
+}
+
+// ApproveReviewRequest is optionally accepted by POST /api/v1/reviews/{id}/approve.
+type ApproveReviewRequest struct {
+	ExpectedReviewCommit string `json:"expected_review_commit,omitempty"`
 }
 
 // RejectReviewRequest is accepted by POST /api/v1/reviews/{id}/reject.
@@ -121,12 +138,15 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 	if err != nil {
 		return nil, err
 	}
+	if job.Status != state.StatusAwaitingHuman && job.Status != state.StatusRevisionNeeded {
+		return nil, fmt.Errorf("%w: review diff is only available for awaiting_human or revision_needed jobs (current status: %s)", ErrInvalidReviewState, job.Status)
+	}
 	branch, revSHA, err := c.ensureLocalReviewBranch(ctx, job)
 	if err != nil {
 		return nil, err
 	}
 	baseBranch := c.targetBranch()
-	diffText, err := c.Repo.DiffBranches(ctx, baseBranch, branch)
+	diffText, _, err := c.Repo.DiffBranchesBounded(ctx, baseBranch, branch, maxReviewUnifiedDiffBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -154,44 +174,76 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 	if baseSHA != "" && revSHA != "" {
 		if entries, derr := c.Repo.DiffNameStatus(ctx, baseSHA, revSHA); derr == nil {
 			files = make([]ReviewFileSnapshot, 0, len(entries))
-			for _, ent := range entries {
+			var totalSnapshotBytes int64
+			for i, ent := range entries {
 				snap := ReviewFileSnapshot{Path: ent.Path}
 				switch ent.Status {
 				case "A":
 					snap.ChangeType = "added"
-					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, revSHA, ent.Path); rerr == nil {
-						if len(b) > maxReviewSnapshotBytes {
-							snap.Oversized = true
-						} else {
-							snap.ProposedRaw = string(b)
-						}
-					}
 				case "D":
 					snap.ChangeType = "deleted"
-					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, baseSHA, ent.Path); rerr == nil {
-						if len(b) > maxReviewSnapshotBytes {
-							snap.Oversized = true
-						} else {
-							snap.BaseRaw = string(b)
-						}
-					}
 				default:
 					snap.ChangeType = "modified"
-					if b, rerr := c.Repo.ReadBlobAtCommit(ctx, baseSHA, ent.Path); rerr == nil {
-						if len(b) > maxReviewSnapshotBytes {
-							snap.Oversized = true
-						} else {
-							snap.BaseRaw = string(b)
-						}
+				}
+				if i >= maxReviewInlineFiles || totalSnapshotBytes >= maxReviewTotalSnapshotBytes {
+					snap.Oversized = true
+					files = append(files, snap)
+					continue
+				}
+				readSnap := func(sha string) (string, bool, bool) {
+					b, rerr := c.Repo.ReadBlobAtCommitBounded(ctx, sha, ent.Path, maxReviewSnapshotBytes)
+					if errors.Is(rerr, gitops.ErrBlobTooLarge) {
+						return "", true, false
 					}
-					if !snap.Oversized {
-						if b, rerr := c.Repo.ReadBlobAtCommit(ctx, revSHA, ent.Path); rerr == nil {
-							if len(b) > maxReviewSnapshotBytes {
-								snap.Oversized = true
-								snap.BaseRaw = ""
-							} else {
-								snap.ProposedRaw = string(b)
-							}
+					if rerr != nil {
+						return "", false, false
+					}
+					if isBinaryBytes(b) {
+						return "", false, true
+					}
+					if totalSnapshotBytes+int64(len(b)) > maxReviewTotalSnapshotBytes {
+						return "", true, false
+					}
+					totalSnapshotBytes += int64(len(b))
+					return string(b), false, false
+				}
+				switch snap.ChangeType {
+				case "added":
+					if s, ov, bin := readSnap(revSHA); ov {
+						snap.Oversized = true
+					} else if bin {
+						snap.Binary = true
+					} else {
+						snap.ProposedRaw = s
+					}
+				case "deleted":
+					if s, ov, bin := readSnap(baseSHA); ov {
+						snap.Oversized = true
+					} else if bin {
+						snap.Binary = true
+					} else {
+						snap.BaseRaw = s
+					}
+				default:
+					baseStart := totalSnapshotBytes
+					sBase, ovBase, binBase := readSnap(baseSHA)
+					if ovBase {
+						snap.Oversized = true
+						totalSnapshotBytes = baseStart
+					} else if binBase {
+						snap.Binary = true
+						totalSnapshotBytes = baseStart
+					} else {
+						sProp, ovProp, binProp := readSnap(revSHA)
+						if ovProp {
+							snap.Oversized = true
+							totalSnapshotBytes = baseStart
+						} else if binProp {
+							snap.Binary = true
+							totalSnapshotBytes = baseStart
+						} else {
+							snap.BaseRaw = sBase
+							snap.ProposedRaw = sProp
 						}
 					}
 				}
@@ -215,8 +267,9 @@ func (c *Coordinator) GetReviewDiff(ctx context.Context, jobID string) (*ReviewD
 // ApproveReviewJob merges `review/<jobID>` onto `main` under the repo mutex + OS flock,
 // re-runs Tier 1 validation, regenerates `wiki/index.md` / `wiki/indices/*.md` / `wiki/logs/YYYY-MM.md`,
 // pushes `origin/main` (if HasRemote), incrementally re-indexes `index.db`, closes any open GitHub PR,
-// and transitions the job to `merged`.
-func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string) (*ReviewActionResult, error) {
+// and transitions the job to `merged`. When expectedCommit is non-empty, the tip of `review/<jobID>`
+// must match it or ErrInvalidReviewState is returned.
+func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor, expectedCommit string) (*ReviewActionResult, error) {
 	id := strings.TrimSpace(jobID)
 	release, lerr := c.acquireIdempotencySlot(ctx, "__review__", "action", id)
 	if lerr != nil {
@@ -238,6 +291,9 @@ func (c *Coordinator) ApproveReviewJob(ctx context.Context, jobID, actor string)
 	reviewBranch, revSHA, err := c.ensureLocalReviewBranch(ctx, job)
 	if err != nil {
 		return nil, err
+	}
+	if exp := strings.TrimSpace(expectedCommit); exp != "" && !strings.EqualFold(revSHA, exp) {
+		return nil, fmt.Errorf("%w: review branch moved from %s to %s; reload the diff before approving", ErrInvalidReviewState, exp, revSHA)
 	}
 
 	approveBranch := "job/approve-" + job.ID
@@ -407,7 +463,10 @@ func (c *Coordinator) ReviseReviewJob(ctx context.Context, jobID, actor string, 
 			if slash := strings.LastIndexByte(cleanPath, '/'); slash >= 0 {
 				baseName = cleanPath[slash+1:]
 			}
-			if !markdown.IsValidSlug(baseName) {
+			if !strings.HasSuffix(baseName, ".md") {
+				return nil, fmt.Errorf("%w: filename %q must end in .md", ErrInvalidReviewInput, baseName)
+			}
+			if item.Line > 0 && !markdown.IsValidSlug(baseName) {
 				return nil, fmt.Errorf("%w: filename %q must be lowercase ASCII kebab-case ending in .md", ErrInvalidReviewInput, baseName)
 			}
 			hasTargetPath = true
@@ -429,8 +488,12 @@ func (c *Coordinator) ReviseReviewJob(ctx context.Context, jobID, actor string, 
 	if job.Status != state.StatusAwaitingHuman && job.Status != state.StatusRevisionNeeded {
 		return nil, fmt.Errorf("%w: current status is %q", ErrInvalidReviewState, job.Status)
 	}
-	if _, _, err := c.ensureLocalReviewBranch(ctx, job); err != nil {
+	_, revSHA, err := c.ensureLocalReviewBranch(ctx, job)
+	if err != nil {
 		return nil, err
+	}
+	if exp := strings.TrimSpace(req.ExpectedReviewCommit); exp != "" && !strings.EqualFold(revSHA, exp) {
+		return nil, fmt.Errorf("%w: review branch moved from %s to %s; reload the diff before requesting revision", ErrInvalidReviewState, exp, revSHA)
 	}
 
 	var payload StoredJobPayload
@@ -484,6 +547,10 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
 			return
 		}
+		if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+			writeControlJSON(w, http.StatusConflict, map[string]string{"error": c.redactHostPaths(err.Error())})
+			return
+		}
 		if err != nil {
 			writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": c.redactHostPaths(err.Error())})
 			return
@@ -496,7 +563,19 @@ func (c *Coordinator) NewAdminReviewHandler() http.Handler {
 		if p := auth.PrincipalFromContext(r.Context()); p != nil && p.ActorID != "" {
 			actor = p.ActorID
 		}
-		res, err := c.ApproveReviewJob(r.Context(), r.PathValue("id"), actor)
+		var req ApproveReviewRequest
+		if r.Body != nil {
+			if err := decodeJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					writeControlJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds size limit"})
+					return
+				}
+				writeControlJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+				return
+			}
+		}
+		res, err := c.ApproveReviewJob(r.Context(), r.PathValue("id"), actor, req.ExpectedReviewCommit)
 		if errors.Is(err, state.ErrNotFound) {
 			writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "review job not found"})
 			return

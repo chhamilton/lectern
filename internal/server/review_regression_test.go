@@ -228,7 +228,7 @@ func TestM3CritiqueRegressions_StaleFailSquashApproveBadRejectTargetPathsReconci
 
 	// Now approve the 2-commit review/<id> branch and assert strictly 1 commit added to main (M3-P0-2)!
 	preApproveMain, _ := inst.Coordinator.Repo.HeadSHA(ctx)
-	if _, err := inst.Coordinator.ApproveReviewJob(ctx, enq2.ChangeID, "owner"); err != nil {
+	if _, err := inst.Coordinator.ApproveReviewJob(ctx, enq2.ChangeID, "owner", ""); err != nil {
 		t.Fatalf("ApproveReviewJob failed: %v", err)
 	}
 	commitsAdded, err := inst.Coordinator.Repo.RevListCount(ctx, inst.Config.RepoRoot, preApproveMain+"..HEAD")
@@ -503,7 +503,7 @@ func TestV9Audit_P02_NonMainBranchReviewDiffSquashApproveAndPRBase(t *testing.T)
 	}
 
 	// ApproveReviewJob must squash both commits into strictly 1 commit on trunk.
-	res, err := inst.Coordinator.ApproveReviewJob(ctx, enq.ChangeID, "cli:owner")
+	res, err := inst.Coordinator.ApproveReviewJob(ctx, enq.ChangeID, "cli:owner", "")
 	if err != nil {
 		t.Fatalf("ADOPT-P0-2: ApproveReviewJob on trunk failed: %v", err)
 	}

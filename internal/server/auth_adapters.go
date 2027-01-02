@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/consolidate"
+	"github.com/chhamilton/lectern/internal/gitops"
 	"github.com/chhamilton/lectern/internal/state"
 	"github.com/chhamilton/lectern/internal/web"
 )
@@ -74,10 +76,34 @@ func (w *webReviewAdapter) ListReviews(ctx context.Context) ([]web.ReviewItem, e
 	return out, nil
 }
 
+func (w *webReviewAdapter) mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := w.coord.redactHostPaths(err.Error())
+	if errors.Is(err, ErrInvalidReviewInput) {
+		return fmt.Errorf("%w: %s", web.ErrReviewInvalidInput, msg)
+	}
+	if errors.Is(err, state.ErrNotFound) {
+		return fmt.Errorf("%w: %s", state.ErrNotFound, msg)
+	}
+	if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
+		return fmt.Errorf("%w: %s", web.ErrReviewConflict, msg)
+	}
+	var rce *gitops.RebaseConflictError
+	if errors.As(err, &rce) {
+		if strings.Contains(rce.Reason, "post-rebase validation failed:") {
+			return fmt.Errorf("%w: %s", web.ErrReviewUnprocessable, msg)
+		}
+		return fmt.Errorf("%w: %s", web.ErrReviewConflict, msg)
+	}
+	return errors.New(msg)
+}
+
 func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*web.ReviewDetail, error) {
 	d, err := w.coord.GetReviewDiff(ctx, jobID)
 	if err != nil {
-		return nil, err
+		return nil, w.mapErr(err)
 	}
 	files := make([]web.ReviewFileSnapshot, 0, len(d.Files))
 	for _, f := range d.Files {
@@ -88,6 +114,7 @@ func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*we
 			BaseRaw:     f.BaseRaw,
 			ProposedRaw: f.ProposedRaw,
 			Oversized:   f.Oversized,
+			Binary:      f.Binary,
 		})
 	}
 	return &web.ReviewDetail{
@@ -103,21 +130,21 @@ func (w *webReviewAdapter) GetReviewDiff(ctx context.Context, jobID string) (*we
 	}, nil
 }
 
-func (w *webReviewAdapter) ApproveReview(ctx context.Context, jobID, actor string) error {
-	_, err := w.coord.ApproveReviewJob(ctx, jobID, actor)
-	return err
+func (w *webReviewAdapter) ApproveReview(ctx context.Context, jobID, actor, expectedReviewCommit string) error {
+	_, err := w.coord.ApproveReviewJob(ctx, jobID, actor, expectedReviewCommit)
+	return w.mapErr(err)
 }
 
 func (w *webReviewAdapter) RejectReview(ctx context.Context, jobID, actor, reason string) error {
 	_, err := w.coord.RejectReviewJob(ctx, jobID, actor, reason)
-	return err
+	return w.mapErr(err)
 }
 
-func (w *webReviewAdapter) ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error {
-	return w.ReviseReviewBatch(ctx, jobID, actor, comment, path, line, nil)
+func (w *webReviewAdapter) ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int, expectedReviewCommit string) error {
+	return w.ReviseReviewBatch(ctx, jobID, actor, comment, path, line, nil, expectedReviewCommit)
 }
 
-func (w *webReviewAdapter) ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []web.ReviewCommentInput) error {
+func (w *webReviewAdapter) ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []web.ReviewCommentInput, expectedReviewCommit string) error {
 	batch := make([]ReviseCommentItem, 0, len(items))
 	for _, it := range items {
 		batch = append(batch, ReviseCommentItem{
@@ -127,25 +154,13 @@ func (w *webReviewAdapter) ReviseReviewBatch(ctx context.Context, jobID, actor, 
 		})
 	}
 	_, err := w.coord.ReviseReviewJob(ctx, jobID, actor, ReviseReviewRequest{
-		Comment:  comment,
-		Path:     path,
-		Line:     line,
-		Comments: batch,
+		Comment:              comment,
+		Path:                 path,
+		Line:                 line,
+		Comments:             batch,
+		ExpectedReviewCommit: expectedReviewCommit,
 	})
-	if err == nil {
-		return nil
-	}
-	msg := w.coord.redactHostPaths(err.Error())
-	if errors.Is(err, ErrInvalidReviewInput) {
-		return fmt.Errorf("%w: %s", web.ErrReviewInvalidInput, msg)
-	}
-	if errors.Is(err, state.ErrNotFound) {
-		return fmt.Errorf("%w: %s", state.ErrNotFound, msg)
-	}
-	if errors.Is(err, ErrInvalidReviewState) || errors.Is(err, state.ErrInvalidTransition) {
-		return fmt.Errorf("%w: %s", web.ErrReviewConflict, msg)
-	}
-	return errors.New(msg)
+	return w.mapErr(err)
 }
 
 func toWebReviewItem(r ReviewSummary) web.ReviewItem {
@@ -185,10 +200,14 @@ func (a *webConsolidationAdapter) TriggerConsolidation(ctx context.Context, forc
 	return res.Status, len(res.SpawnedJobIDs), nil
 }
 
-func (a *webConsolidationAdapter) ListConsolidationBatches(ctx context.Context, limit int) ([]state.ConsolidationBatch, error) {
+func (a *webConsolidationAdapter) EvaluateRunningBatches(ctx context.Context) {
 	if a.planner != nil {
 		_, _, _, _ = a.planner.EvaluateRunningBatches(ctx)
 	}
+}
+
+func (a *webConsolidationAdapter) ListConsolidationBatches(ctx context.Context, limit int) ([]state.ConsolidationBatch, error) {
+	a.EvaluateRunningBatches(ctx)
 	return a.db.ListConsolidationBatches(ctx, limit)
 }
 

@@ -21,6 +21,9 @@ const (
 	formattedDiffContextBlocks = 1
 	maxDefaultDiffLines        = 800
 	maxDiffDPCells             = 2_000_000
+	maxDiffFrontmatterBytes    = 64 << 10
+	maxYAMLDepth               = 6
+	maxCopyBufferBytes         = 256 << 10
 )
 
 // FrontmatterDeltaRow captures one YAML frontmatter key comparison between base and proposed versions.
@@ -31,9 +34,9 @@ type FrontmatterDeltaRow struct {
 	Status      string // "equal" | "modified" | "added" | "deleted"
 }
 
-// RawDiffRow represents one aligned side-by-side line or fold divider in the Raw SxS diff view.
+// RawDiffRow represents one aligned side-by-side line, fold divider, or truncation divider in the Raw SxS diff view.
 type RawDiffRow struct {
-	Kind       string // "equal" | "replace" | "delete" | "insert" | "fold"
+	Kind       string // "equal" | "replace" | "delete" | "insert" | "fold" | "truncated"
 	LeftLine   int
 	RightLine  int
 	LeftHTML   template.HTML
@@ -42,6 +45,7 @@ type RawDiffRow struct {
 	FoldCount  int
 	Hidden     bool
 	AnchorLine int
+	AnchorSide string // "left" | "right"
 }
 
 // UnifiedDiffRow represents one line or hunk header in the Raw Unified diff view.
@@ -63,9 +67,11 @@ type ReviewFileView struct {
 	AddedLines          int
 	DeletedLines        int
 	CanComment          bool
+	CanCommentLines     bool
 	IsMarkdown          bool
 	FallbackOnly        bool
 	Oversized           bool
+	Binary              bool
 	Truncated           bool
 	TruncatedNotice     string
 	FullURL             string
@@ -139,13 +145,16 @@ func splitForDiff(raw string) (fmMap map[string]string, fmOrder []string, body s
 	}
 	bodyStartLine = 1 + strings.Count(raw[:bodyOffset], "\n")
 	fmMap = make(map[string]string)
+	if len(fmRaw) > maxDiffFrontmatterBytes {
+		return fmMap, fmOrder, string(bodyBytes), bodyStartLine, true
+	}
 
 	var doc yaml.Node
 	if uerr := yaml.Unmarshal(fmRaw, &doc); uerr == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
 		mapping := doc.Content[0]
 		for i := 0; i+1 < len(mapping.Content); i += 2 {
 			k := mapping.Content[i].Value
-			v := formatYAMLNode(mapping.Content[i+1])
+			v := formatYAMLNodeDepth(mapping.Content[i+1], 0)
 			if _, exists := fmMap[k]; !exists {
 				fmOrder = append(fmOrder, k)
 			}
@@ -156,27 +165,51 @@ func splitForDiff(raw string) (fmMap map[string]string, fmOrder []string, body s
 }
 
 func formatYAMLNode(n *yaml.Node) string {
+	return formatYAMLNodeDepth(n, 0)
+}
+
+func formatYAMLNodeDepth(n *yaml.Node, depth int) string {
 	if n == nil {
 		return ""
 	}
+	if depth > maxYAMLDepth {
+		return "(nested)"
+	}
 	switch n.Kind {
+	case yaml.AliasNode:
+		return "(alias)"
 	case yaml.ScalarNode:
 		return n.Value
 	case yaml.SequenceNode:
 		if len(n.Content) == 0 {
 			return "[]"
 		}
-		parts := make([]string, 0, len(n.Content))
-		for _, c := range n.Content {
-			parts = append(parts, formatYAMLNode(c))
+		limit := min(len(n.Content), 32)
+		parts := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			parts = append(parts, formatYAMLNodeDepth(n.Content[i], depth+1))
+		}
+		if len(n.Content) > limit {
+			parts = append(parts, "...")
 		}
 		return strings.Join(parts, ", ")
-	default:
-		out, err := yaml.Marshal(n)
-		if err != nil {
-			return ""
+	case yaml.MappingNode:
+		if len(n.Content) == 0 {
+			return "{}"
 		}
-		return strings.TrimSpace(string(out))
+		limit := min(len(n.Content)/2, 16)
+		parts := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			k := n.Content[i*2].Value
+			v := formatYAMLNodeDepth(n.Content[i*2+1], depth+1)
+			parts = append(parts, k+": "+v)
+		}
+		if len(n.Content)/2 > limit {
+			parts = append(parts, "...")
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	default:
+		return ""
 	}
 }
 
@@ -400,6 +433,7 @@ func pairRawEdits(edits []lineEdit) (raw []RawDiffRow, added, deleted int) {
 				LeftHTML:   esc,
 				RightHTML:  esc,
 				AnchorLine: e.rightIdx + 1,
+				AnchorSide: "right",
 			})
 			i++
 			continue
@@ -425,6 +459,7 @@ func pairRawEdits(edits []lineEdit) (raw []RawDiffRow, added, deleted int) {
 				LeftHTML:   lh,
 				RightHTML:  rh,
 				AnchorLine: ins[k].rightIdx + 1,
+				AnchorSide: "right",
 			})
 		}
 		for k := pairs; k < len(dels); k++ {
@@ -433,6 +468,7 @@ func pairRawEdits(edits []lineEdit) (raw []RawDiffRow, added, deleted int) {
 				LeftLine:   dels[k].leftIdx + 1,
 				LeftHTML:   template.HTML(html.EscapeString(dels[k].text)),
 				AnchorLine: dels[k].leftIdx + 1,
+				AnchorSide: "left",
 			})
 		}
 		for k := pairs; k < len(ins); k++ {
@@ -441,6 +477,7 @@ func pairRawEdits(edits []lineEdit) (raw []RawDiffRow, added, deleted int) {
 				RightLine:  ins[k].rightIdx + 1,
 				RightHTML:  template.HTML(html.EscapeString(ins[k].text)),
 				AnchorLine: ins[k].rightIdx + 1,
+				AnchorSide: "right",
 			})
 		}
 	}
@@ -452,25 +489,11 @@ func buildRawSideBySide(baseRaw, propRaw string, showFull bool) (rows []RawDiffR
 	propLines := splitLines(propRaw)
 	edits := diffLines(baseLines, propLines)
 	allRows, added, deleted := pairRawEdits(edits)
-
-	// Guard against huge files by omitting far-away unchanged lines unless ?full= was requested.
-	if !showFull && max(len(baseLines), len(propLines)) > maxDefaultDiffLines {
-		truncated = true
-		filtered := make([]RawDiffRow, 0, min(len(allRows), maxDefaultDiffLines))
-		for _, r := range allRows {
-			if r.Kind == "equal" && r.LeftLine > maxDefaultDiffLines && r.RightLine > maxDefaultDiffLines {
-				continue
-			}
-			filtered = append(filtered, r)
-		}
-		allRows = filtered
-	}
-
 	if len(allRows) == 0 {
-		return nil, added, deleted, truncated
+		return nil, added, deleted, false
 	}
 
-	// Mark lines within ±rawDiffContextLines of any change as visible.
+	// Mark lines within ±rawDiffContextLines of any change BEFORE truncation so edits past line 800 keep full context.
 	visible := make([]bool, len(allRows))
 	hasChange := false
 	for i, r := range allRows {
@@ -489,7 +512,12 @@ func buildRawSideBySide(baseRaw, propRaw string, showFull bool) (rows []RawDiffR
 		}
 	}
 
-	out := make([]RawDiffRow, 0, len(allRows))
+	capUnchanged := !showFull && max(len(baseLines), len(propLines)) > maxDefaultDiffLines
+	isFar := func(i int) bool {
+		return capUnchanged && !visible[i] && allRows[i].LeftLine > maxDefaultDiffLines && allRows[i].RightLine > maxDefaultDiffLines
+	}
+
+	out := make([]RawDiffRow, 0, min(len(allRows), maxDefaultDiffLines+64))
 	foldGroup := 0
 	for i := 0; i < len(allRows); {
 		if visible[i] {
@@ -497,8 +525,21 @@ func buildRawSideBySide(baseRaw, propRaw string, showFull bool) (rows []RawDiffR
 			i++
 			continue
 		}
+		if isFar(i) {
+			j := i
+			for j < len(allRows) && isFar(j) {
+				j++
+			}
+			truncated = true
+			out = append(out, RawDiffRow{
+				Kind:      "truncated",
+				FoldCount: j - i,
+			})
+			i = j
+			continue
+		}
 		j := i
-		for j < len(allRows) && !visible[j] {
+		for j < len(allRows) && !visible[j] && !isFar(j) {
 			j++
 		}
 		count := j - i
@@ -665,7 +706,7 @@ func buildReviewFileViews(renderer *MarkdownRenderer, diff *ReviewDetail, fullPa
 		pol = schema.DefaultPolicy()
 	}
 
-	inReviewAnchors := make(map[string]string, len(diff.Files))
+	addedAnchors := make(map[string]string, len(diff.Files))
 	slugCounts := make(map[string]int, len(diff.Files))
 	slugs := make([]string, len(diff.Files))
 	for i, f := range diff.Files {
@@ -675,8 +716,10 @@ func buildReviewFileViews(renderer *MarkdownRenderer, diff *ReviewDetail, fullPa
 			base = fmt.Sprintf("%s-%d", base, slugCounts[base])
 		}
 		slugs[i] = base
-		canon := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Path, `\`, "/")), "/")
-		inReviewAnchors[canon] = "review-file-" + base
+		if f.ChangeType == "added" {
+			canon := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(f.Path, `\`, "/")), "/")
+			addedAnchors[canon] = "review-file-" + base
+		}
 	}
 
 	views := make([]ReviewFileView, 0, len(diff.Files))
@@ -684,20 +727,27 @@ func buildReviewFileViews(renderer *MarkdownRenderer, diff *ReviewDetail, fullPa
 		showFull := fullParam == "all" || fullParam == strconv.Itoa(i)
 		isMD := strings.HasSuffix(strings.ToLower(f.Path), ".md")
 		canComment := markdown.CheckWorkerWritePath(f.Path, pol) == ""
+		canCommentLines := canComment && f.ChangeType != "deleted" && markdown.IsValidSlug(path.Base(f.Path))
 		view := ReviewFileView{
-			Index:       i,
-			Path:        f.Path,
-			OldPath:     f.OldPath,
-			Slug:        slugs[i],
-			ChangeType:  f.ChangeType,
-			CanComment:  canComment,
-			IsMarkdown:  isMD,
-			Oversized:   f.Oversized,
-			ProposedRaw: f.ProposedRaw,
-			FullURL:     fmt.Sprintf("/reviews/%s?full=%d#review-file-%s", diff.ChangeID, i, slugs[i]),
+			Index:           i,
+			Path:            f.Path,
+			OldPath:         f.OldPath,
+			Slug:            slugs[i],
+			ChangeType:      f.ChangeType,
+			CanComment:      canComment,
+			CanCommentLines: canCommentLines,
+			IsMarkdown:      isMD,
+			Oversized:       f.Oversized,
+			Binary:          f.Binary,
+			FullURL:         fmt.Sprintf("/reviews/%s?full=%d#review-file-%s", diff.ChangeID, i, slugs[i]),
+		}
+		if f.Binary {
+			view.TruncatedNotice = "Binary or non-UTF-8 file; inline diff omitted."
+			views = append(views, view)
+			continue
 		}
 		if f.Oversized {
-			view.TruncatedNotice = "File exceeds the 2 MiB inline diff snapshot limit."
+			view.TruncatedNotice = "File exceeds the inline diff snapshot size limit."
 			views = append(views, view)
 			continue
 		}
@@ -706,13 +756,14 @@ func buildReviewFileViews(renderer *MarkdownRenderer, diff *ReviewDetail, fullPa
 		view.RawRows = rawRows
 		view.AddedLines = added
 		view.DeletedLines = deleted
-		view.UnifiedRows, view.UnifiedPatch = buildUnifiedView(f.Path, f.BaseRaw, f.ProposedRaw)
+		unifiedRows, unifiedPatch := buildUnifiedView(f.Path, f.BaseRaw, f.ProposedRaw)
+		view.UnifiedRows = unifiedRows
 
 		var fmtTrunc bool
 		if isMD {
 			view.Frontmatter, view.HasFrontmatter, view.HasFrontmatterDelta = buildFrontmatterDelta(f.BaseRaw, f.ProposedRaw)
 			if renderer != nil {
-				view.FormattedRows, fmtTrunc = buildFormattedSideBySide(renderer, f.Path, f.BaseRaw, f.ProposedRaw, inReviewAnchors, showFull)
+				view.FormattedRows, fmtTrunc = buildFormattedSideBySide(renderer, f.Path, f.BaseRaw, f.ProposedRaw, addedAnchors, showFull)
 			}
 		}
 
@@ -720,6 +771,12 @@ func buildReviewFileViews(renderer *MarkdownRenderer, diff *ReviewDetail, fullPa
 			view.Truncated = true
 			maxLines := max(countLines(f.BaseRaw), countLines(f.ProposedRaw))
 			view.TruncatedNotice = fmt.Sprintf("Large file (%d lines): unchanged sections past line %d are omitted by default.", maxLines, maxDefaultDiffLines)
+		}
+		if !view.Truncated && len(f.ProposedRaw) <= maxCopyBufferBytes {
+			view.ProposedRaw = f.ProposedRaw
+		}
+		if !view.Truncated && len(unifiedPatch) <= maxCopyBufferBytes {
+			view.UnifiedPatch = unifiedPatch
 		}
 		views = append(views, view)
 	}

@@ -6,13 +6,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultRemoteTimeout bounds git fetch/push network operations.
@@ -20,6 +23,9 @@ const DefaultRemoteTimeout = 15 * time.Second
 
 // ErrDetachedHEAD is returned by CurrentBranch when HEAD resolves to a commit without an attached branch.
 var ErrDetachedHEAD = errors.New("HEAD is detached")
+
+// ErrBlobTooLarge is returned by ReadBlobAtCommitBounded when the target Git blob exceeds the caller limit.
+var ErrBlobTooLarge = errors.New("git blob exceeds size limit")
 
 var (
 	hexCommitRe      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
@@ -677,18 +683,71 @@ func parseNameStatusLines(out string) []DiffEntry {
 
 // ReadBlobAtCommit returns raw file bytes at commit:canonicalPath.
 func (r *Repo) ReadBlobAtCommit(ctx context.Context, commit, canonicalPath string) ([]byte, error) {
-	if !hexCommitRe.MatchString(strings.TrimSpace(commit)) {
+	return r.ReadBlobAtCommitBounded(ctx, commit, canonicalPath, 0)
+}
+
+// ReadBlobAtCommitBounded checks blob size via `git cat-file -s` before streaming up to maxBytes
+// (`maxBytes <= 0` disables the cap). Returns ErrBlobTooLarge if the blob exceeds maxBytes.
+func (r *Repo) ReadBlobAtCommitBounded(ctx context.Context, commit, canonicalPath string, maxBytes int64) ([]byte, error) {
+	trimmed := strings.TrimSpace(commit)
+	if !hexCommitRe.MatchString(trimmed) {
 		return nil, fmt.Errorf("invalid commit SHA %q", commit)
 	}
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "blob", "--end-of-options", strings.TrimSpace(commit)+":"+canonicalPath)
-	cmd.Dir = r.Path
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git cat-file %s:%s: %w (%s)", commit, canonicalPath, err, strings.TrimSpace(stderr.String()))
+	spec := trimmed + ":" + canonicalPath
+	if maxBytes > 0 {
+		sizeCmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "-s", "--end-of-options", spec)
+		sizeCmd.Dir = r.Path
+		var sOut, sErr bytes.Buffer
+		sizeCmd.Stdout = &sOut
+		sizeCmd.Stderr = &sErr
+		if err := sizeCmd.Run(); err != nil {
+			errMsg := strings.TrimSpace(sErr.String())
+			if strings.Contains(errMsg, "does not exist") || strings.Contains(errMsg, "Not a valid object") {
+				return nil, fmt.Errorf("git cat-file -s %s: %w (%s)", spec, os.ErrNotExist, errMsg)
+			}
+			return nil, fmt.Errorf("git cat-file -s %s: %w (%s)", spec, err, errMsg)
+		}
+		sz, perr := strconv.ParseInt(strings.TrimSpace(sOut.String()), 10, 64)
+		if perr != nil {
+			return nil, fmt.Errorf("parse git blob size for %s: %w", spec, perr)
+		}
+		if sz > maxBytes {
+			return nil, fmt.Errorf("%w: %s is %d bytes (limit %d)", ErrBlobTooLarge, canonicalPath, sz, maxBytes)
+		}
 	}
-	return stdout.Bytes(), nil
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "cat-file", "blob", "--end-of-options", spec)
+	cmd.Dir = r.Path
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file pipe %s: %w", spec, err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("git cat-file start %s: %w", spec, err)
+	}
+	var data []byte
+	var readErr error
+	if maxBytes > 0 {
+		data, readErr = io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+		if int64(len(data)) > maxBytes {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("%w: %s exceeds limit %d bytes", ErrBlobTooLarge, canonicalPath, maxBytes)
+		}
+	} else {
+		data, readErr = io.ReadAll(stdout)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, fmt.Errorf("git cat-file read %s: %w", spec, readErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("git cat-file %s: %w (%s)", spec, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return data, nil
 }
 
 // MergeFile3Way runs `git merge-file -p` over base, ours, and theirs bytes.
@@ -862,15 +921,61 @@ func (r *Repo) MergeBase(ctx context.Context, refA, refB string) (string, error)
 
 // DiffBranches returns the unified diff from the merge-base of baseRef and headRef (`baseRef...headRef`).
 func (r *Repo) DiffBranches(ctx context.Context, baseRef, headRef string) (string, error) {
+	out, _, err := r.DiffBranchesBounded(ctx, baseRef, headRef, 0)
+	return out, err
+}
+
+// DiffBranchesBounded streams `git diff --no-renames --no-color --no-ext-diff baseRef...headRef`
+// capped at maxBytes (`maxBytes <= 0` disables capping). When truncated, it terminates git cleanly
+// and appends a truncation notice on a UTF-8/newline boundary.
+func (r *Repo) DiffBranchesBounded(ctx context.Context, baseRef, headRef string, maxBytes int64) (string, bool, error) {
 	base, head := strings.TrimSpace(baseRef), strings.TrimSpace(headRef)
 	if base == "" || head == "" || strings.HasPrefix(base, "-") || strings.HasPrefix(head, "-") {
-		return "", fmt.Errorf("invalid diff refs %q...%q", baseRef, headRef)
+		return "", false, fmt.Errorf("invalid diff refs %q...%q", baseRef, headRef)
 	}
-	out, stderr, err := r.run(ctx, r.Path, "diff", "--no-renames", "--end-of-options", base+"..."+head)
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "diff", "--no-renames", "--no-color", "--no-ext-diff", "--end-of-options", base+"..."+head)
+	cmd.Dir = r.Path
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", fmt.Errorf("git diff %s...%s: %w (%s)", base, head, err, strings.TrimSpace(stderr))
+		return "", false, fmt.Errorf("git diff pipe %s...%s: %w", base, head, err)
 	}
-	return out, nil
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", false, fmt.Errorf("git diff start %s...%s: %w", base, head, err)
+	}
+	var data []byte
+	var readErr error
+	truncated := false
+	if maxBytes > 0 {
+		data, readErr = io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+		if int64(len(data)) > maxBytes {
+			truncated = true
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			data = data[:maxBytes]
+			if nl := bytes.LastIndexByte(data, '\n'); nl > 0 {
+				data = data[:nl+1]
+			} else {
+				for len(data) > 0 && !utf8.Valid(data) {
+					data = data[:len(data)-1]
+				}
+			}
+			return string(data) + "\n... [unified diff truncated at size limit] ...\n", true, nil
+		}
+	} else {
+		data, readErr = io.ReadAll(stdout)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return "", false, fmt.Errorf("git diff read %s...%s: %w", base, head, readErr)
+	}
+	if waitErr != nil {
+		return "", false, fmt.Errorf("git diff %s...%s: %w (%s)", base, head, waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return string(data), truncated, nil
 }
 
 // CommitMessage returns the full commit message (subject + body + trailers) for rev.

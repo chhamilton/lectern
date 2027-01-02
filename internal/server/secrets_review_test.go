@@ -166,7 +166,7 @@ func TestLocalTierCReviseFlowAndAdminAPI(t *testing.T) {
 	}
 
 	// Approve squashes onto local main cleanly with HasRemote=false and GitHub=nil.
-	res, err := inst.Coordinator.ApproveReviewJob(ctx, enq.ChangeID, "cli:owner")
+	res, err := inst.Coordinator.ApproveReviewJob(ctx, enq.ChangeID, "cli:owner", "")
 	if err != nil || res.Status != state.StatusMerged || res.ResultCommit == "" {
 		t.Fatalf("ApproveReviewJob failed: res=%+v err=%v", res, err)
 	}
@@ -176,10 +176,10 @@ func TestLocalTierCReviseFlowAndAdminAPI(t *testing.T) {
 	}
 	// Web adapter error wrapping check.
 	wa := &webReviewAdapter{coord: inst.Coordinator}
-	if err := wa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", " ", "", 0); err == nil {
+	if err := wa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", " ", "", 0, ""); err == nil {
 		t.Fatal("expected web adapter invalid input error")
 	}
-	if err := wa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", "already merged", "", 0); err == nil {
+	if err := wa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", "already merged", "", 0, ""); err == nil {
 		t.Fatal("expected web adapter conflict error")
 	}
 }
@@ -662,7 +662,7 @@ func TestR10_P1_2_ReviseStrictPathAndWebAdapterRedaction(t *testing.T) {
 	// Verify webReviewAdapter.ReviseReview redacts host paths on unexpected backend errors
 	// and does not misclassify them as web.ErrReviewConflict.
 	wa := &webReviewAdapter{coord: inst.Coordinator}
-	if err := wa.ReviseReview(ctx, "missing-job-id", "oidc:owner", "fix", "", 0); !errors.Is(err, state.ErrNotFound) {
+	if err := wa.ReviseReview(ctx, "missing-job-id", "oidc:owner", "fix", "", 0, ""); !errors.Is(err, state.ErrNotFound) {
 		t.Fatalf("expected state.ErrNotFound wrapped for missing job, got %v", err)
 	}
 	// Replace repo path with an invalid non-existent path inside a temp coordinator copy so git fails with a host-path error.
@@ -671,7 +671,7 @@ func TestR10_P1_2_ReviseStrictPathAndWebAdapterRedaction(t *testing.T) {
 	_ = inst.Coordinator.Repo.DeleteBranch(ctx, "review/"+enq.ChangeID)
 	_ = inst.StateDB.Close()
 	brokenWa := &webReviewAdapter{coord: inst.Coordinator}
-	errUnexpected := brokenWa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", "fix", "", 0)
+	errUnexpected := brokenWa.ReviseReview(ctx, enq.ChangeID, "oidc:owner", "fix", "", 0, "")
 	if errUnexpected == nil {
 		t.Fatal("expected error from closed StateDB")
 	}
@@ -828,7 +828,7 @@ func TestBatchReviseAndReviewFileSnapshots(t *testing.T) {
 	if err := wa.ReviseReviewBatch(ctx, enq.ChangeID, "oidc:owner", "Overall summary", "", 0, []web.ReviewCommentInput{
 		{Path: "wiki/concepts/mod-page.md", Line: 12, Comment: "Tighten phrasing"},
 		{Path: "wiki/concepts/add-page.md", Line: 0, Comment: "Add cross-link"},
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatalf("ReviseReviewBatch failed: %v", err)
 	}
 	job, _, err := inst.StateDB.GetJob(ctx, enq.ChangeID)

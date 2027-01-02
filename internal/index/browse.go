@@ -2,8 +2,9 @@ package index
 
 import (
 	"context"
-	"slices"
 	"strings"
+
+	"github.com/chhamilton/lectern/internal/sqliteutil"
 )
 
 // FacetCount holds a filter option value, display label, and matching document count.
@@ -72,34 +73,6 @@ type BrowseRawResult struct {
 	Months     []FacetCount      `json:"months"`
 }
 
-func normalizePagination(page, perPage int) (p, pp, offset int) {
-	pp = perPage
-	if pp <= 0 {
-		pp = 25
-	} else if pp < 10 {
-		pp = 10
-	} else if pp > 100 {
-		pp = 100
-	}
-	p = page
-	if p < 1 {
-		p = 1
-	}
-	return p, pp, (p - 1) * pp
-}
-
-func totalPagesFor(total, perPage int) int {
-	if total <= 0 || perPage <= 0 {
-		return 1
-	}
-	return (total + perPage - 1) / perPage
-}
-
-func escapeLikePattern(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return r.Replace(s)
-}
-
 func wikiDirFromPath(p string) string {
 	rest := strings.TrimPrefix(p, "wiki/")
 	if idx := strings.IndexByte(rest, '/'); idx > 0 {
@@ -111,7 +84,10 @@ func wikiDirFromPath(p string) string {
 // BrowsePages returns paginated, filtered wiki pages with FTS5 search (AND with OR fallback on 0 matches)
 // and directory/type/status facet counts.
 func (db *DB) BrowsePages(ctx context.Context, opts BrowsePagesOpts) (*BrowsePagesResult, error) {
-	page, perPage, _ := normalizePagination(opts.Page, opts.PerPage)
+	page, perPage := sqliteutil.NormalizePage(opts.Page, opts.PerPage)
+	if perPage < 10 {
+		perPage = 10
+	}
 	res := &BrowsePagesResult{
 		Page:    page,
 		PerPage: perPage,
@@ -134,8 +110,8 @@ func (db *DB) BrowsePages(ctx context.Context, opts BrowsePagesOpts) (*BrowsePag
 	var whereParts []string
 	var baseArgs []any
 	if dir := strings.Trim(strings.TrimSpace(opts.Dir), "/"); dir != "" {
-		whereParts = append(whereParts, `p.path LIKE ? ESCAPE '\'`)
-		baseArgs = append(baseArgs, escapeLikePattern("wiki/"+dir+"/")+"%")
+		whereParts = append(whereParts, `p.dir = ?`)
+		baseArgs = append(baseArgs, dir)
 	}
 	if pt := strings.TrimSpace(opts.PageType); pt != "" {
 		whereParts = append(whereParts, `p.page_type = ?`)
@@ -159,12 +135,8 @@ func (db *DB) BrowsePages(ctx context.Context, opts BrowsePagesOpts) (*BrowsePag
 		if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages p`+whereSQL, baseArgs...).Scan(&res.Total); err != nil {
 			return nil, err
 		}
-		res.TotalPages = totalPagesFor(res.Total, perPage)
-		if page > res.TotalPages {
-			page = res.TotalPages
-			res.Page = page
-		}
-		offset := (page - 1) * perPage
+		var offset int
+		res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 
 		orderSQL := pageBrowseOrder(opts.Sort, false)
 		args := append(append([]any(nil), baseArgs...), perPage, offset)
@@ -212,12 +184,8 @@ func (db *DB) BrowsePages(ctx context.Context, opts BrowsePagesOpts) (*BrowsePag
 			return nil, err
 		}
 	}
-	res.TotalPages = totalPagesFor(res.Total, perPage)
-	if page > res.TotalPages {
-		page = res.TotalPages
-		res.Page = page
-	}
-	offset := (page - 1) * perPage
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 	if res.Total == 0 {
 		return res, nil
 	}
@@ -227,7 +195,7 @@ func (db *DB) BrowsePages(ctx context.Context, opts BrowsePagesOpts) (*BrowsePag
 	rows, err := db.Reader.QueryContext(ctx, `
 		SELECT p.path, p.title, p.page_type, p.status, p.summary, COALESCE(p.updated, ''), p.line_count,
 		       snippet(pages_fts, -1, '[', ']', '...', 18),
-		       -bm25(pages_fts, 10.0, 8.0, 5.0, 3.0, 1.0) AS score
+		       -bm25(pages_fts, 2.0, 10.0, 8.0, 5.0, 3.0, 1.0) AS score
 		FROM pages_fts
 		JOIN pages p ON p.id = pages_fts.rowid
 		WHERE `+strings.Join(countParts, " AND ")+` ORDER BY `+orderSQL+` LIMIT ? OFFSET ?`, args...)
@@ -273,7 +241,10 @@ func pageBrowseOrder(sortKey string, hasQuery bool) string {
 
 // BrowseRawSources returns paginated, filtered raw/**/*.md sources with optional FTS5 search.
 func (db *DB) BrowseRawSources(ctx context.Context, opts BrowseRawOpts) (*BrowseRawResult, error) {
-	page, perPage, _ := normalizePagination(opts.Page, opts.PerPage)
+	page, perPage := sqliteutil.NormalizePage(opts.Page, opts.PerPage)
+	if perPage < 10 {
+		perPage = 10
+	}
 	res := &BrowseRawResult{
 		Page:    page,
 		PerPage: perPage,
@@ -310,12 +281,8 @@ func (db *DB) BrowseRawSources(ctx context.Context, opts BrowseRawOpts) (*Browse
 		if err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_sources r`+whereSQL, baseArgs...).Scan(&res.Total); err != nil {
 			return nil, err
 		}
-		res.TotalPages = totalPagesFor(res.Total, perPage)
-		if page > res.TotalPages {
-			page = res.TotalPages
-			res.Page = page
-		}
-		offset := (page - 1) * perPage
+		var offset int
+		res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 		orderSQL := rawBrowseOrder(opts.Sort, false)
 		args := append(append([]any(nil), baseArgs...), perPage, offset)
 		rows, err := db.Reader.QueryContext(ctx, `
@@ -355,12 +322,8 @@ func (db *DB) BrowseRawSources(ctx context.Context, opts BrowseRawOpts) (*Browse
 			return nil, err
 		}
 	}
-	res.TotalPages = totalPagesFor(res.Total, perPage)
-	if page > res.TotalPages {
-		page = res.TotalPages
-		res.Page = page
-	}
-	offset := (page - 1) * perPage
+	var offset int
+	res.Page, res.TotalPages, offset = sqliteutil.ClampPageOffset(page, perPage, res.Total)
 	if res.Total == 0 {
 		return res, nil
 	}
@@ -371,7 +334,7 @@ func (db *DB) BrowseRawSources(ctx context.Context, opts BrowseRawOpts) (*Browse
 		       r.ingested_at, r.month_bucket, r.blob_sha256, r.blob_mime, r.file_sha256,
 		       r.line_count, r.word_count,
 		       snippet(raw_fts, -1, '[', ']', '...', 18),
-		       -bm25(raw_fts, 8.0, 4.0, 2.0, 1.0) AS score
+		       -bm25(raw_fts, 2.0, 8.0, 4.0, 2.0, 1.0) AS score
 		FROM raw_fts
 		JOIN raw_sources r ON r.id = raw_fts.rowid
 		WHERE `+strings.Join(countParts, " AND ")+` ORDER BY `+orderSQL+` LIMIT ? OFFSET ?`, args...)
@@ -432,38 +395,25 @@ func scanRawSourceRows(rows interface {
 }
 
 func (db *DB) queryDirFacets(ctx context.Context) ([]FacetCount, error) {
-	rows, err := db.Reader.QueryContext(ctx, `SELECT path FROM pages`)
+	rows, err := db.Reader.QueryContext(ctx, `SELECT dir, COUNT(*) FROM pages WHERE dir != '' GROUP BY dir ORDER BY dir ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	counts := make(map[string]int)
+	var out []FacetCount
 	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
+		var d string
+		var cnt int
+		if err := rows.Scan(&d, &cnt); err != nil {
 			return nil, err
 		}
-		if d := wikiDirFromPath(p); d != "" {
-			counts[d]++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	dirs := make([]string, 0, len(counts))
-	for d := range counts {
-		dirs = append(dirs, d)
-	}
-	slices.Sort(dirs)
-	out := make([]FacetCount, 0, len(dirs))
-	for _, d := range dirs {
 		label := humanizeDirTitle(d)
 		if meta, ok := standardIndexCategoryMeta[d]; ok {
 			label = meta.Title
 		}
-		out = append(out, FacetCount{Value: d, Label: label, Count: counts[d]})
+		out = append(out, FacetCount{Value: d, Label: label, Count: cnt})
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (db *DB) queryColumnFacets(ctx context.Context, query string) ([]FacetCount, error) {

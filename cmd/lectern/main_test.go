@@ -472,8 +472,28 @@ func TestM3CLIReviewListDiffApproveAndReject(t *testing.T) {
 	if code, out, errOut := execRun(t, "review", "revise", "--data-dir", dataDir, "--comment-file", commentFile, "--json", idRevLoc); code != 0 || !strings.Contains(out, `"status": "queued"`) {
 		t.Fatalf("local review revise failed: %d %s %s", code, out, errOut)
 	}
+	// Simulate completed revision turn returning job to awaiting_human before calling review diff (R12-P0-1 status gate).
+	if err := inst.StateDB.MarkJobAwaitingHuman(ctx, idRevLoc, "server", "review/"+idRevLoc, "", 0, "revised"); err != nil {
+		t.Fatal(err)
+	}
 	if code, out, errOut := execRun(t, "review", "diff", "--data-dir", dataDir, idRevLoc); code != 0 || !strings.Contains(out, "Comment [owner_review]: Revision from file") {
 		t.Fatalf("local review diff missing owner_review comment: %d %s %s", code, out, errOut)
+	}
+	// R12-P2-2: Verify --comments-file and --expect-commit CLI parity (mutual exclusion, stale commit 409, valid batch).
+	commentsJSONFile := filepath.Join(t.TempDir(), "comments.json")
+	_ = os.WriteFile(commentsJSONFile, []byte(`[{"path":"wiki/concepts/cli-rev-loc.md","line":0,"comment":"Batch item 1"}]`), 0o644)
+	if code, _, _ := execRun(t, "review", "revise", "--data-dir", dataDir, "--comments-file", commentsJSONFile, "--path", "wiki/concepts/cli-rev-loc.md", idRevLoc); code == 0 {
+		t.Fatal("expected error combining --comments-file and --path")
+	}
+	if code, _, errOut := execRun(t, "review", "revise", "--data-dir", dataDir, "--comments-file", commentsJSONFile, "--expect-commit", "0000000000000000000000000000000000000000", idRevLoc); code == 0 || !strings.Contains(errOut, "moved") {
+		t.Fatalf("expected stale --expect-commit failure on revise, got code=%d err=%q", code, errOut)
+	}
+	if code, out, errOut := execRun(t, "review", "revise", "--data-dir", dataDir, "--comments-file", commentsJSONFile, idRevLoc); code != 0 || !strings.Contains(out, "queued revision for "+idRevLoc) {
+		t.Fatalf("local review revise --comments-file failed: %d %s %s", code, out, errOut)
+	}
+	idExpApp := seedTierC("cli-exp-app", "CLI Expect Approve")
+	if code, _, errOut := execRun(t, "review", "approve", "--data-dir", dataDir, "--expect-commit", "0000000000000000000000000000000000000000", idExpApp); code == 0 || !strings.Contains(errOut, "moved") {
+		t.Fatalf("expected stale --expect-commit failure on approve, got code=%d err=%q", code, errOut)
 	}
 
 	// M3-P1-2: CLI `review diff --server` MUST escape path traversal characters in jobID (`../healthz` -> 404, not /healthz)!

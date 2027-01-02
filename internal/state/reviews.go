@@ -6,6 +6,13 @@ import (
 	"errors"
 )
 
+// CountHumanReviewJobs returns the number of jobs waiting for human Tier C action.
+func (db *DB) CountHumanReviewJobs(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status IN ('awaiting_human', 'revision_needed')`).Scan(&n)
+	return n, err
+}
+
 // ListHumanReviewJobs returns all Tier C jobs waiting for human approval or manual revision
 // (`status IN ('awaiting_human', 'revision_needed')`) ordered oldest-first via idx_jobs_status.
 func (db *DB) ListHumanReviewJobs(ctx context.Context) ([]JobRecord, error) {

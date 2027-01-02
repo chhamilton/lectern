@@ -162,7 +162,17 @@ func (db *DB) RebuildFullWithStats(ctx context.Context, repoRoot, commitSHA stri
 
 // ApplyIncremental updates index.db in O(|changes|) using ON CONFLICT(path) DO UPDATE
 // (preserving pages.id for external-content FTS5 triggers) plus explicit child-row DELETE + re-insert.
+// If indexed_commit_sha is empty (e.g. uninitialized or invalidated by schema migration), it falls back to RebuildFull.
 func (db *DB) ApplyIncremental(ctx context.Context, repoRoot, newSHA string, changes []FileChange) error {
+	var curSHA string
+	qerr := db.Writer.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'indexed_commit_sha'`).Scan(&curSHA)
+	if errors.Is(qerr, sql.ErrNoRows) || (qerr == nil && strings.TrimSpace(curSHA) == "") {
+		return db.RebuildFull(ctx, repoRoot, newSHA)
+	}
+	if qerr != nil {
+		return qerr
+	}
+
 	tx, err := db.Writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -279,13 +289,15 @@ func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, reso
 	aliasesText := strings.Join(append([]string(nil), pg.FM.Aliases...), " ")
 	tagsText := strings.Join(pg.FM.Tags, " ")
 
+	dir := wikiDirFromPath(pg.Path)
 	// Never use INSERT OR REPLACE (rotates pages.id and breaks FTS5 rowid stability).
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO pages (
-			path, page_type, status, title, summary, created, updated,
+			path, dir, page_type, status, title, summary, created, updated,
 			file_sha256, line_count, word_count, aliases_text, tags_text, body_text
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
+			dir          = excluded.dir,
 			page_type    = excluded.page_type,
 			status       = excluded.status,
 			title        = excluded.title,
@@ -298,7 +310,7 @@ func upsertPageTx(ctx context.Context, tx *sql.Tx, pg *markdown.ParsedPage, reso
 			aliases_text = excluded.aliases_text,
 			tags_text    = excluded.tags_text,
 			body_text    = excluded.body_text
-	`, pg.Path, pg.FM.Type, pg.FM.Status, pg.FM.Title, pg.FM.Summary, pg.FM.Created, pg.FM.Updated,
+	`, pg.Path, dir, pg.FM.Type, pg.FM.Status, pg.FM.Title, pg.FM.Summary, pg.FM.Created, pg.FM.Updated,
 		pg.FileSHA256, pg.LineCount, pg.WordCount, aliasesText, tagsText, pg.PlainText)
 	if err != nil {
 		return fmt.Errorf("upsert page %s: %w", pg.Path, err)

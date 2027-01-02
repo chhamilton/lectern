@@ -196,6 +196,8 @@ func cmdReviewRevise(args []string, stdout io.Writer) error {
 	comment := fs.String("comment", "", "revision instructions for the worker")
 	fs.StringVar(comment, "m", "", "shorthand for --comment")
 	commentFile := fs.String("comment-file", "", "read revision instructions from a regular UTF-8 file")
+	commentsFile := fs.String("comments-file", "", "read batched inline comments JSON array ([{path,line,comment}]) from a regular UTF-8 file")
+	expectCommit := fs.String("expect-commit", "", "require review branch tip SHA to match before queuing revision")
 	targetPath := fs.String("path", "", "optional wiki/ target path for the revision instruction")
 	line := fs.Int("line", 0, "optional line number (requires --path)")
 	if err := fs.Parse(args); err != nil {
@@ -204,17 +206,26 @@ func cmdReviewRevise(args []string, stdout io.Writer) error {
 	if fs.NArg() != 1 {
 		return errors.New("usage: lectern review revise [flags] <change-id>")
 	}
-	var commentSet, commentFileSet bool
+	var commentSet, commentFileSet, commentsFileSet, pathSet, lineSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "comment", "m":
 			commentSet = true
 		case "comment-file":
 			commentFileSet = true
+		case "comments-file":
+			commentsFileSet = true
+		case "path":
+			pathSet = true
+		case "line":
+			lineSet = true
 		}
 	})
 	if commentSet && commentFileSet {
 		return errors.New("--comment/-m and --comment-file are mutually exclusive")
+	}
+	if commentsFileSet && (pathSet || lineSet) {
+		return errors.New("--comments-file cannot be combined with --path or --line")
 	}
 	text := *comment
 	if commentFileSet {
@@ -224,16 +235,31 @@ func cmdReviewRevise(args []string, stdout io.Writer) error {
 		}
 		text = string(raw)
 	}
-	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" {
-		return errors.New("revision comment is required (pass --comment/-m or --comment-file)")
+	var batchComments []server.ReviseCommentItem
+	if commentsFileSet {
+		raw, err := readBoundedRegularFile(*commentsFile, server.MaxReviewCommentBytes*2)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(raw, &batchComments); err != nil {
+			return fmt.Errorf("parse --comments-file JSON: %w", err)
+		}
+		if len(batchComments) == 0 {
+			return errors.New("--comments-file must contain at least one comment object")
+		}
+	}
+	if len(batchComments) == 0 && (!utf8.ValidString(text) || strings.TrimSpace(text) == "") {
+		return errors.New("revision comment is required (pass --comment/-m, --comment-file, or --comments-file)")
 	}
 	if len(text) > server.MaxReviewCommentBytes {
 		return fmt.Errorf("revision comment exceeds %d byte limit", server.MaxReviewCommentBytes)
 	}
 	req := server.ReviseReviewRequest{
-		Comment: text,
-		Path:    *targetPath,
-		Line:    *line,
+		Comment:              text,
+		Path:                 *targetPath,
+		Line:                 *line,
+		Comments:             batchComments,
+		ExpectedReviewCommit: strings.TrimSpace(*expectCommit),
 	}
 	jobID := strings.TrimSpace(fs.Arg(0))
 	ctx := context.Background()
@@ -267,6 +293,7 @@ func cmdReviewRevise(args []string, stdout io.Writer) error {
 func cmdReviewApprove(args []string, stdout io.Writer) error {
 	fs := newFlagSet("review approve")
 	tf := bindReviewTargetFlags(fs)
+	expectCommit := fs.String("expect-commit", "", "require review branch tip SHA to match before approving")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -275,11 +302,16 @@ func cmdReviewApprove(args []string, stdout io.Writer) error {
 	}
 	jobID := strings.TrimSpace(fs.Arg(0))
 	ctx := context.Background()
+	exp := strings.TrimSpace(*expectCommit)
 
 	var res *server.ReviewActionResult
 	if strings.TrimSpace(*tf.serverURL) != "" {
 		var out server.ReviewActionResult
-		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/approve", nil, &out); err != nil {
+		var body any
+		if exp != "" {
+			body = server.ApproveReviewRequest{ExpectedReviewCommit: exp}
+		}
+		if err := callAdminAPIJSON(ctx, *tf.serverURL, *tf.token, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(jobID)+"/approve", body, &out); err != nil {
 			return err
 		}
 		res = &out
@@ -289,7 +321,7 @@ func cmdReviewApprove(args []string, stdout io.Writer) error {
 			return err
 		}
 		defer cleanup()
-		res, err = coord.ApproveReviewJob(ctx, jobID, "cli:owner")
+		res, err = coord.ApproveReviewJob(ctx, jobID, "cli:owner", exp)
 		if err != nil {
 			return err
 		}

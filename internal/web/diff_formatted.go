@@ -7,23 +7,21 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 	nethtml "golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 )
 
-// FormattedBlockRow represents one aligned top-level rendered Markdown block or fold divider.
+// FormattedBlockRow represents one aligned top-level rendered Markdown block, fold divider, or truncation divider.
 type FormattedBlockRow struct {
-	Kind           string // "equal" | "replace" | "delete" | "insert" | "fold"
+	Kind           string // "equal" | "replace" | "delete" | "insert" | "fold" | "truncated"
 	LeftStartLine  int
 	LeftEndLine    int
 	RightStartLine int
 	RightEndLine   int
 	AnchorLine     int
+	AnchorSide     string // "left" | "right"
 	LineLabel      string
 	SectionHeading string
 	LeftHTML       template.HTML
@@ -65,57 +63,29 @@ func offsetToLine(starts []int, off int) int {
 	return lo + 1
 }
 
-type blockSpan struct {
-	startLine int
-	endLine   int
-	heading   string
-}
-
-func collectASTSpans(md goldmark.Markdown, src []byte, bodyStartLine int) []blockSpan {
-	if len(bytes.TrimSpace(src)) == 0 {
-		return nil
-	}
-	starts := lineNumberTable(src)
-	totalLines := len(starts)
-	if len(src) > 0 && src[len(src)-1] == '\n' && totalLines > 1 {
-		totalLines--
-	}
-
-	doc := md.Parser().Parse(text.NewReader(src))
-	lineOffset := bodyStartLine - 1
-	currentHeading := ""
-
-	var spans []blockSpan
-	for child := doc.FirstChild(); child != nil; child = child.NextSibling() {
-		if child.Kind() == ast.KindLinkReferenceDefinition {
-			continue
+func astBlockLineSpan(child ast.Node, src []byte, srcLines []string, starts []int, totalLines, prevEndRel int) (int, int) {
+	minOff, maxOff := -1, -1
+	_ = ast.Walk(child, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
 		}
-		minOff, maxOff := -1, -1
-		_ = ast.Walk(child, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-			if !entering {
-				return ast.WalkContinue, nil
-			}
-			if n.Type() == ast.TypeBlock {
-				segs := n.Lines()
-				for i := 0; i < segs.Len(); i++ {
-					seg := segs.At(i)
-					if minOff == -1 || seg.Start < minOff {
-						minOff = seg.Start
-					}
-					if seg.Stop > maxOff {
-						maxOff = seg.Stop
-					}
+		if n.Type() == ast.TypeBlock {
+			segs := n.Lines()
+			for i := 0; i < segs.Len(); i++ {
+				seg := segs.At(i)
+				if minOff == -1 || seg.Start < minOff {
+					minOff = seg.Start
+				}
+				if seg.Stop > maxOff {
+					maxOff = seg.Stop
 				}
 			}
-			return ast.WalkContinue, nil
-		})
-		sl, el := 1, 1
-		if minOff >= 0 {
-			sl = offsetToLine(starts, minOff)
-			elOff := max(minOff, maxOff-1)
-			el = offsetToLine(starts, elOff)
 		}
-		// Include opening/closing fence lines on fenced code blocks when present.
+		return ast.WalkContinue, nil
+	})
+	if minOff >= 0 {
+		sl := offsetToLine(starts, minOff)
+		el := offsetToLine(starts, max(minOff, maxOff-1))
 		if child.Kind() == ast.KindFencedCodeBlock {
 			if sl > 1 {
 				sl--
@@ -124,33 +94,39 @@ func collectASTSpans(md goldmark.Markdown, src []byte, bodyStartLine int) []bloc
 				el++
 			}
 		}
-		headingText := currentHeading
-		if child.Kind() == ast.KindHeading {
-			var hb strings.Builder
-			for c := child.FirstChild(); c != nil; c = c.NextSibling() {
-				if t, ok := c.(*ast.Text); ok {
-					hb.Write(t.Segment.Value(src))
-				} else if cs, ok := c.(*ast.CodeSpan); ok {
-					for cc := cs.FirstChild(); cc != nil; cc = cc.NextSibling() {
-						if t, ok := cc.(*ast.Text); ok {
-							hb.Write(t.Segment.Value(src))
-						}
-					}
+		return sl, max(sl, el)
+	}
+	if fcb, ok := child.(*ast.FencedCodeBlock); ok {
+		if fcb.Info != nil && fcb.Info.Segment.Start >= 0 {
+			sl := offsetToLine(starts, fcb.Info.Segment.Start)
+			el := sl
+			for idx := sl; idx < len(srcLines); idx++ {
+				tr := strings.TrimLeft(srcLines[idx], " \t")
+				if strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "~~~") {
+					el = idx + 1
+					break
 				}
 			}
-			txt := strings.TrimSpace(hb.String())
-			if txt != "" {
-				currentHeading = txt
-				headingText = txt
+			return sl, el
+		}
+		for idx := max(0, prevEndRel); idx < len(srcLines); idx++ {
+			tr := strings.TrimLeft(srcLines[idx], " \t")
+			if strings.HasPrefix(tr, "```") || strings.HasPrefix(tr, "~~~") {
+				fence := tr[:3]
+				sl := idx + 1
+				el := sl
+				for c := idx + 1; c < len(srcLines); c++ {
+					if strings.HasPrefix(strings.TrimLeft(srcLines[c], " \t"), fence) {
+						el = c + 1
+						break
+					}
+				}
+				return sl, el
 			}
 		}
-		spans = append(spans, blockSpan{
-			startLine: lineOffset + sl,
-			endLine:   lineOffset + max(sl, el),
-			heading:   headingText,
-		})
 	}
-	return spans
+	sl := max(1, prevEndRel+1)
+	return sl, sl
 }
 
 func renderNodeHTML(n *nethtml.Node) string {
@@ -216,6 +192,23 @@ func setAttr(n *nethtml.Node, key, val string) {
 	n.Attr = append(n.Attr, nethtml.Attribute{Key: key, Val: val})
 }
 
+func addClass(n *nethtml.Node, cls string) {
+	if n == nil || cls == "" {
+		return
+	}
+	cur, ok := getAttr(n, "class")
+	if !ok || strings.TrimSpace(cur) == "" {
+		setAttr(n, "class", cls)
+		return
+	}
+	for _, tok := range strings.Fields(cur) {
+		if tok == cls {
+			return
+		}
+	}
+	setAttr(n, "class", cur+" "+cls)
+}
+
 func stampOrderedListValues(n *nethtml.Node) {
 	if n == nil {
 		return
@@ -245,59 +238,54 @@ func stampOrderedListValues(n *nethtml.Node) {
 	}
 }
 
-func parseRenderedBlocks(renderer *MarkdownRenderer, filePath, body string, bodyStartLine int, inReviewAnchors map[string]string) []parsedBlock {
+func isHeadingTag(tag string) bool {
+	return len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
+}
+
+func parseRenderedBlocks(renderer *MarkdownRenderer, filePath, body string, bodyStartLine int) []parsedBlock {
 	if strings.TrimSpace(body) == "" {
 		return nil
 	}
-	md := goldmark.New(
-		goldmark.WithExtensions(extension.GFM),
-		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
-	)
-	spans := collectASTSpans(md, []byte(body), bodyStartLine)
-	sanitized := string(renderer.RenderWithAnchors(filePath, []byte(body), inReviewAnchors))
-
-	ctxNode := &nethtml.Node{Type: nethtml.ElementNode, DataAtom: atom.Div, Data: "div"}
-	nodes, err := nethtml.ParseFragment(strings.NewReader(sanitized), ctxNode)
-	if err != nil {
-		return nil
+	src := []byte(body)
+	starts := lineNumberTable(src)
+	totalLines := len(starts)
+	if len(src) > 0 && src[len(src)-1] == '\n' && totalLines > 1 {
+		totalLines--
 	}
+	srcLines := strings.Split(body, "\n")
+	doc := renderer.md.Parser().Parse(text.NewReader(src))
+	lineOffset := bodyStartLine - 1
+	currentHeading := ""
+	prevEndRel := 0
 
-	var elemNodes []*nethtml.Node
-	for _, n := range nodes {
-		if n.Type == nethtml.ElementNode {
-			stampOrderedListValues(n)
-			elemNodes = append(elemNodes, n)
+	var blocks []parsedBlock
+	for child := doc.FirstChild(); child != nil; child = child.NextSibling() {
+		if child.Kind() == ast.KindLinkReferenceDefinition || child.Kind() == ast.KindHTMLBlock {
+			continue
 		}
-	}
-	if len(elemNodes) == 0 {
-		return nil
-	}
-
-	blocks := make([]parsedBlock, 0, len(elemNodes))
-	lastEnd := bodyStartLine
-	lastHeading := ""
-	for i, n := range elemNodes {
-		sl, el := lastEnd, lastEnd
-		heading := lastHeading
-		if i < len(spans) {
-			sl = spans[i].startLine
-			el = spans[i].endLine
-			heading = spans[i].heading
+		sl, el := astBlockLineSpan(child, src, srcLines, starts, totalLines, prevEndRel)
+		prevEndRel = max(prevEndRel, el)
+		elems := renderer.renderASTNodeFragment(filePath, src, child)
+		if len(elems) == 0 {
+			continue
 		}
-		if el < sl {
-			el = sl
+		for _, elNode := range elems {
+			stampOrderedListValues(elNode)
+			if isHeadingTag(elNode.Data) {
+				if txt := strings.TrimSpace(nodeText(elNode)); txt != "" {
+					currentHeading = txt
+				}
+			}
+			rendered := renderNodeHTML(elNode)
+			blocks = append(blocks, parsedBlock{
+				startLine: lineOffset + sl,
+				endLine:   lineOffset + max(sl, el),
+				heading:   currentHeading,
+				signature: rendered,
+				node:      elNode,
+				html:      rendered,
+			})
 		}
-		lastEnd = el
-		lastHeading = heading
-		rendered := renderNodeHTML(n)
-		blocks = append(blocks, parsedBlock{
-			startLine: sl,
-			endLine:   el,
-			heading:   heading,
-			signature: rendered,
-			node:      n,
-			html:      rendered,
-		})
 	}
 	return blocks
 }
@@ -357,19 +345,16 @@ func collectAnchors(n *nethtml.Node, out *[]*nethtml.Node) {
 	}
 }
 
-func replaceTextNodeWithDiff(tn *nethtml.Node, otherText string, isLeft bool) {
-	if tn.Parent == nil {
+type flatTok struct {
+	nodeIdx int
+	text    string
+	marked  bool
+}
+
+func rebuildTextNodeRuns(tn *nethtml.Node, toks []flatTok, isLeft bool) {
+	if tn.Parent == nil || len(toks) == 0 {
 		return
 	}
-	var lt, rt []string
-	if isLeft {
-		lt = tokenizeForIntraline(tn.Data)
-		rt = tokenizeForIntraline(otherText)
-	} else {
-		lt = tokenizeForIntraline(otherText)
-		rt = tokenizeForIntraline(tn.Data)
-	}
-	edits := diffLines(lt, rt)
 	parent := tn.Parent
 	var buf strings.Builder
 	inMark := false
@@ -388,19 +373,12 @@ func replaceTextNodeWithDiff(tn *nethtml.Node, otherText string, isLeft bool) {
 		}
 		buf.Reset()
 	}
-	for _, e := range edits {
-		if isLeft && e.op == opInsert {
-			continue
-		}
-		if !isLeft && e.op == opDelete {
-			continue
-		}
-		wantMark := (isLeft && e.op == opDelete) || (!isLeft && e.op == opInsert)
-		if buf.Len() > 0 && wantMark != inMark {
+	for _, tk := range toks {
+		if buf.Len() > 0 && tk.marked != inMark {
 			flush()
 		}
-		inMark = wantMark
-		buf.WriteString(e.text)
+		inMark = tk.marked
+		buf.WriteString(tk.text)
 	}
 	flush()
 	parent.RemoveChild(tn)
@@ -427,38 +405,67 @@ func highlightDOMTextDiff(leftSrc, rightSrc *nethtml.Node) (template.HTML, templ
 	ln := cloneNode(leftSrc)
 	rn := cloneNode(rightSrc)
 
-	annotateHrefChanges(ln, rn)
-
+	// Collect text nodes BEFORE inserting [href: ...] badges so badge text is never diffed.
 	var lTexts, rTexts []*nethtml.Node
 	collectTextNodes(ln, &lTexts)
 	collectTextNodes(rn, &rTexts)
 
-	if len(lTexts) == len(rTexts) {
-		for i := range lTexts {
-			if lTexts[i].Data != rTexts[i].Data {
-				origL := lTexts[i].Data
-				origR := rTexts[i].Data
-				replaceTextNodeWithDiff(lTexts[i], origR, true)
-				replaceTextNodeWithDiff(rTexts[i], origL, false)
+	annotateHrefChanges(ln, rn)
+
+	var lFlat, rFlat []flatTok
+	var lStrs, rStrs []string
+	for i, tn := range lTexts {
+		for _, tok := range tokenizeForIntraline(tn.Data) {
+			lFlat = append(lFlat, flatTok{nodeIdx: i, text: tok})
+			lStrs = append(lStrs, tok)
+		}
+	}
+	for i, tn := range rTexts {
+		for _, tok := range tokenizeForIntraline(tn.Data) {
+			rFlat = append(rFlat, flatTok{nodeIdx: i, text: tok})
+			rStrs = append(rStrs, tok)
+		}
+	}
+
+	edits := diffLines(lStrs, rStrs)
+	for _, e := range edits {
+		if e.op == opDelete && e.leftIdx >= 0 && e.leftIdx < len(lFlat) {
+			lFlat[e.leftIdx].marked = true
+		} else if e.op == opInsert && e.rightIdx >= 0 && e.rightIdx < len(rFlat) {
+			rFlat[e.rightIdx].marked = true
+		}
+	}
+
+	lRuns := make([][]flatTok, len(lTexts))
+	for _, ft := range lFlat {
+		lRuns[ft.nodeIdx] = append(lRuns[ft.nodeIdx], ft)
+	}
+	rRuns := make([][]flatTok, len(rTexts))
+	for _, ft := range rFlat {
+		rRuns[ft.nodeIdx] = append(rRuns[ft.nodeIdx], ft)
+	}
+	for i, tn := range lTexts {
+		anyMark := false
+		for _, ft := range lRuns[i] {
+			if ft.marked {
+				anyMark = true
+				break
 			}
 		}
-	} else {
-		// Fall back safely when inline DOM structure differs (e.g. added <strong> or <a> tag).
-		lAll := nodeText(leftSrc)
-		rAll := nodeText(rightSrc)
-		if len(lTexts) > 0 && lAll != rAll {
-			for _, tn := range lTexts {
-				if tn.Data != "" && !strings.Contains(rAll, tn.Data) {
-					replaceTextNodeWithDiff(tn, "", true)
-				}
+		if anyMark {
+			rebuildTextNodeRuns(tn, lRuns[i], true)
+		}
+	}
+	for i, tn := range rTexts {
+		anyMark := false
+		for _, ft := range rRuns[i] {
+			if ft.marked {
+				anyMark = true
+				break
 			}
 		}
-		if len(rTexts) > 0 && lAll != rAll {
-			for _, tn := range rTexts {
-				if tn.Data != "" && !strings.Contains(lAll, tn.Data) {
-					replaceTextNodeWithDiff(tn, "", false)
-				}
-			}
+		if anyMark {
+			rebuildTextNodeRuns(tn, rRuns[i], false)
 		}
 	}
 	return template.HTML(renderNodeHTML(ln)), template.HTML(renderNodeHTML(rn))
@@ -568,8 +575,8 @@ func buildSubfoldedTablePair(leftTbl, rightTbl *nethtml.Node, subfoldSeed int) (
 		for k := 0; k < common; k++ {
 			lt := cloneNode(lRows[ds[k].leftIdx])
 			rt := cloneNode(rRows[is[k].rightIdx])
-			setAttr(lt, "class", "diff-del")
-			setAttr(rt, "class", "diff-add")
+			addClass(lt, "diff-del")
+			addClass(rt, "diff-add")
 			lh, rh := highlightDOMTextDiff(lt, rt)
 			ltNode, rtNode := parseSingleElement(string(lh), atom.Tbody, "tbody"), parseSingleElement(string(rh), atom.Tbody, "tbody")
 			if ltNode != nil && rtNode != nil {
@@ -580,12 +587,12 @@ func buildSubfoldedTablePair(leftTbl, rightTbl *nethtml.Node, subfoldSeed int) (
 		}
 		for k := common; k < len(ds); k++ {
 			lt := cloneNode(lRows[ds[k].leftIdx])
-			setAttr(lt, "class", "diff-del")
+			addClass(lt, "diff-del")
 			pairs = append(pairs, pairedTR{kind: "delete", left: lt})
 		}
 		for k := common; k < len(is); k++ {
 			rt := cloneNode(rRows[is[k].rightIdx])
-			setAttr(rt, "class", "diff-add")
+			addClass(rt, "diff-add")
 			pairs = append(pairs, pairedTR{kind: "insert", right: rt})
 		}
 	}
@@ -666,12 +673,12 @@ func buildSubfoldedTablePair(leftTbl, rightTbl *nethtml.Node, subfoldSeed int) (
 		outRB.AppendChild(makeFoldTR(gid, count))
 		for k := i; k < j; k++ {
 			if pairs[k].left != nil {
-				setAttr(pairs[k].left, "class", "diff-sub-hidden")
+				addClass(pairs[k].left, "diff-sub-hidden")
 				setAttr(pairs[k].left, "data-subfold-group", gid)
 				outLB.AppendChild(pairs[k].left)
 			}
 			if pairs[k].right != nil {
-				setAttr(pairs[k].right, "class", "diff-sub-hidden")
+				addClass(pairs[k].right, "diff-sub-hidden")
 				setAttr(pairs[k].right, "data-subfold-group", gid)
 				outRB.AppendChild(pairs[k].right)
 			}
@@ -733,10 +740,17 @@ func buildSubfoldedListPair(leftList, rightList *nethtml.Node, subfoldSeed int) 
 		for k := 0; k < common; k++ {
 			lt := cloneNode(lItems[ds[k].leftIdx])
 			rt := cloneNode(rItems[is[k].rightIdx])
-			setAttr(lt, "class", "diff-del")
-			setAttr(rt, "class", "diff-add")
+			addClass(lt, "diff-del")
+			addClass(rt, "diff-add")
 			lh, rh := highlightDOMTextDiff(lt, rt)
-			ln, rn := parseSingleElement(string(lh), atom.Ul, "ul"), parseSingleElement(string(rh), atom.Ul, "ul")
+			listAtom, listTag := leftList.DataAtom, leftList.Data
+			if listAtom == 0 {
+				listAtom = atom.Ul
+				if listTag == "" {
+					listTag = "ul"
+				}
+			}
+			ln, rn := parseSingleElement(string(lh), listAtom, listTag), parseSingleElement(string(rh), listAtom, listTag)
 			if ln != nil && rn != nil {
 				pairs = append(pairs, pairedLI{kind: "replace", left: ln, right: rn})
 			} else {
@@ -745,12 +759,12 @@ func buildSubfoldedListPair(leftList, rightList *nethtml.Node, subfoldSeed int) 
 		}
 		for k := common; k < len(ds); k++ {
 			lt := cloneNode(lItems[ds[k].leftIdx])
-			setAttr(lt, "class", "diff-del")
+			addClass(lt, "diff-del")
 			pairs = append(pairs, pairedLI{kind: "delete", left: lt})
 		}
 		for k := common; k < len(is); k++ {
 			rt := cloneNode(rItems[is[k].rightIdx])
-			setAttr(rt, "class", "diff-add")
+			addClass(rt, "diff-add")
 			pairs = append(pairs, pairedLI{kind: "insert", right: rt})
 		}
 	}
@@ -816,12 +830,12 @@ func buildSubfoldedListPair(leftList, rightList *nethtml.Node, subfoldSeed int) 
 		outR.AppendChild(makeFoldLI(gid, count))
 		for k := i; k < j; k++ {
 			if pairs[k].left != nil {
-				setAttr(pairs[k].left, "class", "diff-sub-hidden")
+				addClass(pairs[k].left, "diff-sub-hidden")
 				setAttr(pairs[k].left, "data-subfold-group", gid)
 				outL.AppendChild(pairs[k].left)
 			}
 			if pairs[k].right != nil {
-				setAttr(pairs[k].right, "class", "diff-sub-hidden")
+				addClass(pairs[k].right, "diff-sub-hidden")
 				setAttr(pairs[k].right, "data-subfold-group", gid)
 				outR.AppendChild(pairs[k].right)
 			}
@@ -845,12 +859,12 @@ func parseSingleElement(frag string, parentAtom atom.Atom, parentTag string) *ne
 	return nil
 }
 
-func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, propRaw string, inReviewAnchors map[string]string, showFull bool) ([]FormattedBlockRow, bool) {
+func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, propRaw string, addedAnchors map[string]string, showFull bool) ([]FormattedBlockRow, bool) {
 	_, _, baseBody, baseStart, _ := splitForDiff(baseRaw)
 	_, _, propBody, propStart, _ := splitForDiff(propRaw)
 
-	leftBlocks := parseRenderedBlocks(renderer, filePath, baseBody, baseStart, inReviewAnchors)
-	rightBlocks := parseRenderedBlocks(renderer, filePath, propBody, propStart, inReviewAnchors)
+	leftBlocks := parseRenderedBlocks(renderer, filePath, baseBody, baseStart)
+	rightBlocks := parseRenderedBlocks(renderer, filePath, propBody, propStart)
 	if len(leftBlocks) == 0 && len(rightBlocks) == 0 {
 		return nil, false
 	}
@@ -879,10 +893,11 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 				RightStartLine: rb.startLine,
 				RightEndLine:   rb.endLine,
 				AnchorLine:     rb.startLine,
+				AnchorSide:     "right",
 				LineLabel:      formatLineLabel(rb.startLine, rb.endLine),
 				SectionHeading: rb.heading,
-				LeftHTML:       template.HTML(lb.html),
-				RightHTML:      template.HTML(rb.html),
+				LeftHTML:       rewriteAddedAnchorsHTML(template.HTML(lb.html), addedAnchors),
+				RightHTML:      rewriteAddedAnchorsHTML(template.HTML(rb.html), addedAnchors),
 			})
 			i++
 			continue
@@ -918,10 +933,11 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 				RightStartLine: rb.startLine,
 				RightEndLine:   rb.endLine,
 				AnchorLine:     rb.startLine,
+				AnchorSide:     "right",
 				LineLabel:      formatLineLabel(rb.startLine, rb.endLine),
 				SectionHeading: rb.heading,
-				LeftHTML:       lh,
-				RightHTML:      rh,
+				LeftHTML:       rewriteAddedAnchorsHTML(lh, addedAnchors),
+				RightHTML:      rewriteAddedAnchorsHTML(rh, addedAnchors),
 			})
 		}
 		for k := pairs; k < len(dels); k++ {
@@ -931,9 +947,10 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 				LeftStartLine:  lb.startLine,
 				LeftEndLine:    lb.endLine,
 				AnchorLine:     lb.startLine,
+				AnchorSide:     "left",
 				LineLabel:      formatLineLabel(lb.startLine, lb.endLine),
 				SectionHeading: lb.heading,
-				LeftHTML:       template.HTML(lb.html),
+				LeftHTML:       rewriteAddedAnchorsHTML(template.HTML(lb.html), addedAnchors),
 			})
 		}
 		for k := pairs; k < len(ins); k++ {
@@ -943,30 +960,19 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 				RightStartLine: rb.startLine,
 				RightEndLine:   rb.endLine,
 				AnchorLine:     rb.startLine,
+				AnchorSide:     "right",
 				LineLabel:      formatLineLabel(rb.startLine, rb.endLine),
 				SectionHeading: rb.heading,
-				RightHTML:      template.HTML(rb.html),
+				RightHTML:      rewriteAddedAnchorsHTML(template.HTML(rb.html), addedAnchors),
 			})
 		}
 	}
 
-	truncated := false
-	if !showFull && max(countLines(baseRaw), countLines(propRaw)) > maxDefaultDiffLines {
-		truncated = true
-		filtered := make([]FormattedBlockRow, 0, len(allRows))
-		for _, r := range allRows {
-			if r.Kind == "equal" && r.LeftStartLine > maxDefaultDiffLines && r.RightStartLine > maxDefaultDiffLines {
-				continue
-			}
-			filtered = append(filtered, r)
-		}
-		allRows = filtered
-	}
-
 	if len(allRows) == 0 {
-		return nil, truncated
+		return nil, false
 	}
 
+	// Compute ±context visibility BEFORE truncating far unchanged blocks past maxDefaultDiffLines.
 	visible := make([]bool, len(allRows))
 	hasChange := false
 	for i, r := range allRows {
@@ -985,6 +991,12 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 		}
 	}
 
+	capUnchanged := !showFull && max(countLines(baseRaw), countLines(propRaw)) > maxDefaultDiffLines
+	isFar := func(i int) bool {
+		return capUnchanged && !visible[i] && allRows[i].LeftStartLine > maxDefaultDiffLines && allRows[i].RightStartLine > maxDefaultDiffLines
+	}
+
+	truncated := false
 	out := make([]FormattedBlockRow, 0, len(allRows))
 	foldGroup := 0
 	for i := 0; i < len(allRows); {
@@ -993,8 +1005,22 @@ func buildFormattedSideBySide(renderer *MarkdownRenderer, filePath, baseRaw, pro
 			i++
 			continue
 		}
+		if isFar(i) {
+			j := i
+			for j < len(allRows) && isFar(j) {
+				j++
+			}
+			truncated = true
+			out = append(out, FormattedBlockRow{
+				Kind:           "truncated",
+				FoldCount:      j - i,
+				SectionHeading: allRows[i].SectionHeading,
+			})
+			i = j
+			continue
+		}
 		j := i
-		for j < len(allRows) && !visible[j] {
+		for j < len(allRows) && !visible[j] && !isFar(j) {
 			j++
 		}
 		count := j - i

@@ -21,10 +21,10 @@ func TestWebUXBrandingListingsMarkdownBoxesAndPagination(t *testing.T) {
 	ctx := context.Background()
 	repoRoot := t.TempDir()
 	for rel, content := range map[string]string{
-		"wiki/index.md": "# Wiki Index\n\n- [Entities](indices/entities.md)\n",
-		"wiki/indices/entities.md": "# Entities\n\n- [Postgres](../entities/postgres.md)\n",
+		"wiki/index.md":             "# Wiki Index\n\n- [Entities](indices/entities.md)\n",
+		"wiki/indices/entities.md":  "# Entities\n\n- [Postgres](../entities/postgres.md)\n",
 		"wiki/entities/postgres.md": "---\ntitle: Postgres\ntype: entity\nstatus: active\nsummary: SQL database.\ncreated: 2026-12-01\nupdated: 2026-12-20\ntags:\n  - db\nsources: []\n---\n# Postgres\n\nACID storage.\n",
-		"raw/2026/12/pg.md": "---\ntitle: PG Note\nsubmitted_by: pat:owner\ntrust_level: owner_trusted\ningested_at: 2026-12-20T00:00:00Z\n---\nRaw postgres archive body.\n",
+		"raw/2026/12/pg.md":         "---\ntitle: PG Note\nsubmitted_by: pat:owner\ntrust_level: owner_trusted\ningested_at: 2026-12-20T00:00:00Z\n---\nRaw postgres archive body.\n",
 	} {
 		abs := filepath.Join(repoRoot, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -203,7 +203,10 @@ type batchStubReviews struct {
 	gotComment string
 }
 
-func (b *batchStubReviews) ReviseReviewBatch(_ context.Context, _, _, comment, _ string, _ int, items []ReviewCommentInput) error {
+func (b *batchStubReviews) ReviseReviewBatch(_ context.Context, _, _, comment, _ string, _ int, items []ReviewCommentInput, _ string) error {
+	if b.reviseErr != nil {
+		return b.reviseErr
+	}
 	b.gotComment = comment
 	b.gotItems = append([]ReviewCommentInput(nil), items...)
 	return nil
@@ -287,8 +290,9 @@ func TestWebUXReviewDualModeAndBatchComments(t *testing.T) {
 		return rr
 	}
 	if rr := doPost(url.Values{
-		"comment":       {"Summary note"},
-		"comments_json": {`[{"path":"wiki/concepts/alpha.md","line":7,"comment":"Fix sentence"}]`},
+		"expected_review_commit": {"bbb222"},
+		"comment":                {"Summary note"},
+		"comments_json":          {`[{"path":"wiki/concepts/alpha.md","line":7,"comment":"Fix sentence"}]`},
 	}); rr.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on valid batch revise, got %d (%s)", rr.Code, rr.Body.String())
 	}
@@ -297,10 +301,10 @@ func TestWebUXReviewDualModeAndBatchComments(t *testing.T) {
 	}
 
 	// Malformed JSON and negative line return HTTP 400.
-	if rr := doPost(url.Values{"comments_json": {`{not-json`}}); rr.Code != http.StatusBadRequest {
+	if rr := doPost(url.Values{"expected_review_commit": {"bbb222"}, "comments_json": {`{not-json`}}); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on malformed comments_json, got %d", rr.Code)
 	}
-	if rr := doPost(url.Values{"comments_json": {`[{"path":"wiki/concepts/alpha.md","line":-1,"comment":"bad"}]`}}); rr.Code != http.StatusBadRequest {
+	if rr := doPost(url.Values{"expected_review_commit": {"bbb222"}, "comments_json": {`[{"path":"wiki/concepts/alpha.md","line":-1,"comment":"bad"}]`}}); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on negative line in comments_json, got %d", rr.Code)
 	}
 }

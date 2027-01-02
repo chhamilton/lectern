@@ -704,7 +704,7 @@ test("switches dual-mode diffs, expands progressive folds, and manages staged in
     { path: "wiki/concepts/a.md", line: 10, comment: "Updated claim" },
   ]);
 
-  // 7. Submit revise form clears localStorage drafts and preserves comments_json for POST.
+  // 7. Submit revise form (native fallback without fetch) preserves comments_json AND does NOT wipe localStorage pre-POST.
   let reviseBlocked = false;
   dispatch("submit", {
     target: reviseForm,
@@ -713,5 +713,183 @@ test("switches dual-mode diffs, expands progressive folds, and manages staged in
     },
   });
   assert.equal(reviseBlocked, false);
-  assert.equal(storageMap.has("lectern.reviewDraft.rev-1.sha1"), false);
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-1.sha1"), true);
+});
+
+test("R12-P1-3: preserves staged drafts on failed fetch submit, prunes stale commit keys, and scopes line slots by clicked row", async () => {
+  const storageMap = new Map([
+    ["lectern.reviewDraft.rev-2.oldsha", JSON.stringify([{ path: "wiki/concepts/a.md", line: 1, comment: "stale" }])],
+  ]);
+  const docListeners = new Map();
+  let navigatedTo = null;
+  let fetchMode = "fail";
+
+  const root = createMiniElement("main");
+  root.dataset = { reviewRoot: "", changeId: "rev-2", reviewCommit: "newsha" };
+
+  // Two distinct rows sharing line 5: Base delete row (left) and Proposed insert/replace row (right).
+  const table = createMiniElement("table");
+  const baseRow = createMiniElement("tr");
+  const baseSlotRow = createMiniElement("tr");
+  baseSlotRow.dataset = { commentSlotRow: "" };
+  baseSlotRow.hidden = true;
+  const baseSlot = createMiniElement("div");
+  baseSlot.dataset = { commentSlot: "", path: "wiki/concepts/a.md", line: "5", side: "left" };
+  baseSlotRow.appendChild(baseSlot);
+  const baseBtn = createMiniElement("button");
+  baseBtn.dataset = { addComment: "", path: "wiki/concepts/a.md", line: "5", side: "left" };
+  baseRow.appendChild(baseBtn);
+  baseRow.nextElementSibling = baseSlotRow;
+
+  const propRow = createMiniElement("tr");
+  const propSlotRow = createMiniElement("tr");
+  propSlotRow.dataset = { commentSlotRow: "" };
+  propSlotRow.hidden = true;
+  const propSlot = createMiniElement("div");
+  propSlot.dataset = { commentSlot: "", path: "wiki/concepts/a.md", line: "5", side: "right" };
+  propSlotRow.appendChild(propSlot);
+  const propBtn = createMiniElement("button");
+  propBtn.dataset = { addComment: "", path: "wiki/concepts/a.md", line: "5", side: "right" };
+  propRow.appendChild(propBtn);
+  propRow.nextElementSibling = propSlotRow;
+
+  table.appendChild(baseRow);
+  table.appendChild(baseSlotRow);
+  table.appendChild(propRow);
+  table.appendChild(propSlotRow);
+  root.appendChild(table);
+
+  const bar = createMiniElement("div");
+  bar.dataset = { reviewBar: "" };
+  bar.hidden = true;
+  const barCount = createMiniElement("strong");
+  barCount.dataset = { reviewBarCount: "" };
+  const barSum = createMiniElement("span");
+  barSum.dataset = { reviewBarSummary: "" };
+  const barErr = createMiniElement("div");
+  barErr.dataset = { reviewBarError: "" };
+  barErr.hidden = true;
+  bar.appendChild(barCount);
+  bar.appendChild(barSum);
+  bar.appendChild(barErr);
+  root.appendChild(bar);
+
+  const commentsHidden = createMiniElement("input");
+  const reviseForm = createMiniElement("form");
+  reviseForm.action = "/reviews/rev-2/revise";
+  reviseForm.dataset = { reviseForm: "" };
+  const overallTA = createMiniElement("textarea");
+  overallTA.setAttribute("name", "comment");
+  overallTA.value = "";
+  reviseForm.appendChild(overallTA);
+  root.appendChild(reviseForm);
+
+  const document = {
+    body: { appendChild() {}, removeChild() {} },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    querySelector(sel) {
+      return sel === "[data-review-root]" ? root : null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getElementById(id) {
+      return id === "review-comments-json" ? commentsHidden : null;
+    },
+    createElement: createMiniElement,
+  };
+  const windowObj = {
+    localStorage: {
+      get length() {
+        return storageMap.size;
+      },
+      key: (i) => [...storageMap.keys()][i] ?? null,
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    location: {
+      assign(url) {
+        navigatedTo = url;
+      },
+    },
+    async fetch() {
+      if (fetchMode === "fail") {
+        return {
+          ok: false,
+          status: 409,
+          async json() {
+            return { error: "review branch moved" };
+          },
+          async text() {
+            return "review branch moved";
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { redirect: "/admin/jobs/rev-2" };
+        },
+        async text() {
+          return JSON.stringify({ redirect: "/admin/jobs/rev-2" });
+        },
+      };
+    },
+    confirm: () => true,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  class FakeFormData {
+    constructor() {
+      this._entries = [
+        ["comment", overallTA.value],
+        ["comments_json", commentsHidden.value],
+      ];
+    }
+    [Symbol.iterator]() {
+      return this._entries[Symbol.iterator]();
+    }
+  }
+  const context = vm.createContext({
+    window: windowObj,
+    document,
+    navigator: {},
+    FormData: FakeFormData,
+    URLSearchParams,
+  });
+  vm.runInContext(APP_SOURCE, context, { filename: "app.js" });
+  const dispatch = (type, ev) => {
+    for (const fn of docListeners.get(type) ?? []) fn(ev);
+  };
+
+  // Stale oldsha key must be pruned on init.
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-2.oldsha"), false);
+
+  // Clicking Proposed line 5 must open in propSlotRow, NOT baseSlotRow.
+  dispatch("click", { target: propBtn });
+  assert.equal(baseSlotRow.hidden, true);
+  assert.equal(propSlotRow.hidden, false);
+  const comp = propSlot.querySelector(".comment-composer");
+  assert.ok(comp);
+  comp.querySelector("textarea").value = "Proposed line comment";
+  dispatch("click", { target: comp.children[1].children[0] });
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-2.newsha"), true);
+
+  // Failed submit via fetch must preserve localStorage draft and surface error inline.
+  dispatch("submit", { target: reviseForm, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-2.newsha"), true);
+  assert.match(barErr.textContent, /review branch moved/);
+
+  // Successful submit clears localStorage draft and navigates.
+  fetchMode = "ok";
+  dispatch("submit", { target: reviseForm, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(storageMap.has("lectern.reviewDraft.rev-2.newsha"), false);
+  assert.equal(navigatedTo, "/admin/jobs/rev-2");
 });

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
@@ -51,6 +52,7 @@ type ReviewFileSnapshot struct {
 	BaseRaw     string
 	ProposedRaw string
 	Oversized   bool
+	Binary      bool
 }
 
 // ReviewCommentInput represents one anchored inline comment submitted in a Tier C revision batch.
@@ -79,6 +81,9 @@ var ErrReviewInvalidInput = errors.New("invalid review input")
 // ErrReviewConflict indicates a review state conflict (mapped to HTTP 409).
 var ErrReviewConflict = errors.New("review state conflict")
 
+// ErrReviewUnprocessable indicates a post-rebase Tier 1 validation failure (mapped to HTTP 422).
+var ErrReviewUnprocessable = errors.New("review validation failed")
+
 // ErrJobConflict indicates a job state conflict (mapped to HTTP 409).
 var ErrJobConflict = errors.New("job state conflict")
 
@@ -91,18 +96,19 @@ type JobAdminBackend interface {
 type ReviewBackend interface {
 	ListReviews(ctx context.Context) ([]ReviewItem, error)
 	GetReviewDiff(ctx context.Context, jobID string) (*ReviewDetail, error)
-	ApproveReview(ctx context.Context, jobID, actor string) error
+	ApproveReview(ctx context.Context, jobID, actor, expectedReviewCommit string) error
 	RejectReview(ctx context.Context, jobID, actor, reason string) error
-	ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int) error
+	ReviseReview(ctx context.Context, jobID, actor, comment, path string, line int, expectedReviewCommit string) error
 }
 
 // BatchReviewBackend extends ReviewBackend to submit multiple anchored inline comments in one revision request.
 type BatchReviewBackend interface {
-	ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []ReviewCommentInput) error
+	ReviseReviewBatch(ctx context.Context, jobID, actor, comment, path string, line int, items []ReviewCommentInput, expectedReviewCommit string) error
 }
 
 // ConsolidationBackend provides incremental consolidation triggers, batch listing, and quarantine reset to the Web UI.
 type ConsolidationBackend interface {
+	EvaluateRunningBatches(ctx context.Context)
 	TriggerConsolidation(ctx context.Context, force bool) (string, int, error)
 	ListConsolidationBatches(ctx context.Context, limit int) ([]state.ConsolidationBatch, error)
 	ListQuarantinedTargets(ctx context.Context) ([]state.ConsolidationTargetFailure, error)
@@ -318,7 +324,11 @@ func (h *Handler) requireOwnerPOST(next authedHandler) http.HandlerFunc {
 
 func (h *Handler) buildNav(ctx context.Context, sv *auth.SessionView, query string) navView {
 	openRev := 0
-	if h.cfg.Reviews != nil {
+	if h.cfg.StateDB != nil {
+		if cnt, err := h.cfg.StateDB.CountHumanReviewJobs(ctx); err == nil {
+			openRev = cnt
+		}
+	} else if h.cfg.Reviews != nil {
 		if list, err := h.cfg.Reviews.ListReviews(ctx); err == nil {
 			openRev = len(list)
 		}
@@ -337,10 +347,37 @@ func (h *Handler) renderHTML(w http.ResponseWriter, status int, name string, dat
 	_ = h.tmpls.ExecuteTemplate(w, name, data)
 }
 
+const maxMarkdownBoxBytes = 256 << 10
+
+func truncatePreviewBytes(data []byte, limit int) []byte {
+	if limit <= 0 || len(data) <= limit {
+		return data
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(data[cut]) {
+		cut--
+	}
+	return append(append([]byte(nil), data[:cut]...), []byte("\n\n[preview truncated at 256 KiB]\n")...)
+}
+
+func redactSecretLines(relPath, raw string) string {
+	if raw == "" || len(markdown.ScanSecrets(relPath, []byte(raw))) == 0 {
+		return raw
+	}
+	lines := strings.Split(raw, "\n")
+	for i, ln := range lines {
+		if len(markdown.ScanSecrets(relPath, []byte(ln))) > 0 {
+			lines[i] = "[REDACTED BY T1-SECRET QUARANTINE]"
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (h *Handler) makeMarkdownBox(id, title, subtitle, renderPath string, rawData []byte, stripFMForHTML, compact bool) MarkdownBox {
-	body := rawData
+	capped := truncatePreviewBytes(rawData, maxMarkdownBoxBytes)
+	body := capped
 	if stripFMForHTML {
-		if _, rbody, _, serr := markdown.SplitFrontmatter(rawData); serr == nil {
+		if _, rbody, _, serr := markdown.SplitFrontmatter(capped); serr == nil {
 			body = rbody
 		}
 	}
@@ -349,7 +386,7 @@ func (h *Handler) makeMarkdownBox(id, title, subtitle, renderPath string, rawDat
 		Title:       title,
 		Subtitle:    subtitle,
 		Formatted:   h.renderer.Render(renderPath, body),
-		RawMarkdown: string(rawData),
+		RawMarkdown: string(capped),
 		Compact:     compact,
 	}
 }
@@ -387,8 +424,8 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, sv *au
 		}
 	}
 	if h.cfg.StateDB != nil {
-		if pending, perr := h.cfg.StateDB.ListActivePendingSummaries(ctx); perr == nil {
-			pendingCount = len(pending)
+		if cnt, perr := h.cfg.StateDB.CountActivePendingJobs(ctx); perr == nil {
+			pendingCount = cnt
 		}
 	}
 	h.renderHTML(w, http.StatusOK, "dashboard", map[string]any{
@@ -551,21 +588,13 @@ func (h *Handler) handleRepoDoc(prefix string) authedHandler {
 			backlinks, _ = h.cfg.IndexDB.GetBacklinks(ctx, cleanRel)
 		}
 		if h.cfg.StateDB != nil {
-			if pending, perr := h.cfg.StateDB.ListActivePendingSummaries(ctx); perr == nil {
-				for _, pj := range pending {
-					for _, tp := range pj.TargetPaths {
-						if tp == cleanRel {
-							matchingPending = append(matchingPending, pj)
-							break
-						}
-					}
-				}
+			if pending, perr := h.cfg.StateDB.ListActivePendingForTarget(ctx, cleanRel); perr == nil {
+				matchingPending = pending
 			}
 		}
 
 		docBox := MarkdownBox{
 			ID:          "doc-content",
-			Title:       title,
 			Formatted:   h.renderer.Render(cleanRel, bodyBytes),
 			RawMarkdown: string(data),
 		}
@@ -670,6 +699,10 @@ func (h *Handler) handleReviewDetail(w http.ResponseWriter, r *http.Request, sv 
 		http.NotFound(w, r)
 		return
 	}
+	if errors.Is(err, ErrReviewConflict) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, "failed to load review diff", http.StatusBadRequest)
 		return
@@ -705,13 +738,47 @@ func (h *Handler) handleReviewDetail(w http.ResponseWriter, r *http.Request, sv 
 	})
 }
 
+func wantsJSON(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
+}
+
+func writeReviewError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	if wantsJSON(r) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+		return
+	}
+	http.Error(w, msg, status)
+}
+
+func writeReviewActionErr(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrReviewInvalidInput):
+		writeReviewError(w, r, http.StatusBadRequest, err.Error())
+	case errors.Is(err, state.ErrNotFound):
+		writeReviewError(w, r, http.StatusNotFound, "review job not found")
+	case errors.Is(err, ErrReviewConflict):
+		writeReviewError(w, r, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrReviewUnprocessable):
+		writeReviewError(w, r, http.StatusUnprocessableEntity, err.Error())
+	default:
+		writeReviewError(w, r, http.StatusInternalServerError, err.Error())
+	}
+}
+
 func (h *Handler) handleReviewApprove(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, p *auth.Principal) {
 	if h.cfg.Reviews == nil {
 		http.NotFound(w, r)
 		return
 	}
-	if err := h.cfg.Reviews.ApproveReview(r.Context(), r.PathValue("id"), p.ActorID); err != nil {
-		http.Error(w, "approve failed", http.StatusConflict)
+	expectedCommit := strings.TrimSpace(r.PostFormValue("expected_review_commit"))
+	if expectedCommit == "" {
+		writeReviewError(w, r, http.StatusBadRequest, "expected_review_commit is required")
+		return
+	}
+	if err := h.cfg.Reviews.ApproveReview(r.Context(), r.PathValue("id"), p.ActorID, expectedCommit); err != nil {
+		writeReviewActionErr(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/reviews", http.StatusSeeOther)
@@ -723,7 +790,7 @@ func (h *Handler) handleReviewReject(w http.ResponseWriter, r *http.Request, _ *
 		return
 	}
 	if err := h.cfg.Reviews.RejectReview(r.Context(), r.PathValue("id"), p.ActorID, r.PostFormValue("reason")); err != nil {
-		http.Error(w, "reject failed", http.StatusConflict)
+		writeReviewActionErr(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/reviews", http.StatusSeeOther)
@@ -734,11 +801,16 @@ func (h *Handler) handleReviewRevise(w http.ResponseWriter, r *http.Request, _ *
 		http.NotFound(w, r)
 		return
 	}
+	expectedCommit := strings.TrimSpace(r.PostFormValue("expected_review_commit"))
+	if expectedCommit == "" {
+		writeReviewError(w, r, http.StatusBadRequest, "expected_review_commit is required")
+		return
+	}
 	line := 0
 	if rawLine := strings.TrimSpace(r.PostFormValue("line")); rawLine != "" {
 		parsed, err := strconv.Atoi(rawLine)
 		if err != nil || parsed < 0 {
-			http.Error(w, "line must be a non-negative integer", http.StatusBadRequest)
+			writeReviewError(w, r, http.StatusBadRequest, "line must be a non-negative integer")
 			return
 		}
 		line = parsed
@@ -746,16 +818,12 @@ func (h *Handler) handleReviewRevise(w http.ResponseWriter, r *http.Request, _ *
 	var items []ReviewCommentInput
 	if rawJSON := strings.TrimSpace(r.PostFormValue("comments_json")); rawJSON != "" {
 		if err := json.Unmarshal([]byte(rawJSON), &items); err != nil {
-			http.Error(w, "invalid comments_json payload", http.StatusBadRequest)
-			return
-		}
-		if len(items) > 50 {
-			http.Error(w, "too many staged review comments (max 50)", http.StatusBadRequest)
+			writeReviewError(w, r, http.StatusBadRequest, "invalid comments_json payload")
 			return
 		}
 		for _, it := range items {
 			if it.Line < 0 {
-				http.Error(w, "comment line must be a non-negative integer", http.StatusBadRequest)
+				writeReviewError(w, r, http.StatusBadRequest, "comment line must be a non-negative integer")
 				return
 			}
 		}
@@ -763,28 +831,34 @@ func (h *Handler) handleReviewRevise(w http.ResponseWriter, r *http.Request, _ *
 	jobID := strings.TrimSpace(r.PathValue("id"))
 	topComment := r.PostFormValue("comment")
 	topPath := r.PostFormValue("path")
-	var err error
-	if brb, ok := h.cfg.Reviews.(BatchReviewBackend); ok {
-		err = brb.ReviseReviewBatch(r.Context(), jobID, p.ActorID, topComment, topPath, line, items)
-	} else if len(items) > 0 && strings.TrimSpace(topComment) == "" {
-		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, items[0].Comment, items[0].Path, items[0].Line)
-	} else {
-		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, topComment, topPath, line)
+	totalCount := len(items)
+	if strings.TrimSpace(topComment) != "" || strings.TrimSpace(topPath) != "" || line != 0 {
+		totalCount++
 	}
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrReviewInvalidInput):
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		case errors.Is(err, state.ErrNotFound):
-			http.NotFound(w, r)
-		case errors.Is(err, ErrReviewConflict):
-			http.Error(w, err.Error(), http.StatusConflict)
-		default:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+	if totalCount > 50 {
+		writeReviewError(w, r, http.StatusBadRequest, "too many staged review comments (max 50)")
 		return
 	}
-	http.Redirect(w, r, "/admin/jobs/"+url.PathEscape(jobID), http.StatusSeeOther)
+	var err error
+	if brb, ok := h.cfg.Reviews.(BatchReviewBackend); ok {
+		err = brb.ReviseReviewBatch(r.Context(), jobID, p.ActorID, topComment, topPath, line, items, expectedCommit)
+	} else if len(items) > 0 && strings.TrimSpace(topComment) == "" {
+		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, items[0].Comment, items[0].Path, items[0].Line, expectedCommit)
+	} else {
+		err = h.cfg.Reviews.ReviseReview(r.Context(), jobID, p.ActorID, topComment, topPath, line, expectedCommit)
+	}
+	if err != nil {
+		writeReviewActionErr(w, r, err)
+		return
+	}
+	dest := "/admin/jobs/" + url.PathEscape(jobID)
+	if wantsJSON(r) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"redirect": dest})
+		return
+	}
+	http.Redirect(w, r, dest, http.StatusSeeOther)
 }
 
 func (h *Handler) handleBlobImage(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, _ *auth.Principal) {
@@ -864,44 +938,42 @@ func (h *Handler) handleJobsList(w http.ResponseWriter, r *http.Request, sv *aut
 		activePerPage   = perPage
 	)
 
+	if h.cfg.Consolidation != nil {
+		h.cfg.Consolidation.EvaluateRunningBatches(ctx)
+	}
+
 	if h.cfg.StateDB != nil {
-		jRes, err := h.cfg.StateDB.ListJobsPage(ctx, state.JobListFilter{
-			Status:  status,
-			JobType: jobType,
-			Phase:   phase,
-			Query:   query,
-			Page:    page,
-			PerPage: perPage,
-		})
-		if err == nil && jRes != nil {
-			for _, cnt := range jRes.StatusCounts {
-				jobTotal += cnt
-			}
-			if tab == "jobs" {
-				jobs = jRes.Items
-				activeTotal = jRes.Total
-				activePage = jRes.Page
-				activePerPage = jRes.PerPage
-			}
-		}
-		bRes, berr := h.cfg.StateDB.ListConsolidationBatchesPage(ctx, status, page, perPage)
-		if berr == nil && bRes != nil {
-			batchTotal = bRes.Total
-			if tab == "batches" {
+		jobTotal, _ = h.cfg.StateDB.CountJobs(ctx)
+		batchTotal, _ = h.cfg.StateDB.CountConsolidationBatches(ctx)
+		quarantineTotal, _ = h.cfg.StateDB.CountQuarantinedTargets(ctx)
+		switch tab {
+		case "batches":
+			if bRes, berr := h.cfg.StateDB.ListConsolidationBatchesPage(ctx, status, page, perPage); berr == nil && bRes != nil {
 				batches = bRes.Items
 				activeTotal = bRes.Total
 				activePage = bRes.Page
 				activePerPage = bRes.PerPage
 			}
-		}
-		qRes, qerr := h.cfg.StateDB.ListQuarantinedTargetsPage(ctx, query, page, perPage)
-		if qerr == nil && qRes != nil {
-			quarantineTotal = qRes.Total
-			if tab == "quarantined" {
+		case "quarantined":
+			if qRes, qerr := h.cfg.StateDB.ListQuarantinedTargetsPage(ctx, query, page, perPage); qerr == nil && qRes != nil {
 				quarantined = qRes.Items
 				activeTotal = qRes.Total
 				activePage = qRes.Page
 				activePerPage = qRes.PerPage
+			}
+		default:
+			if jRes, err := h.cfg.StateDB.ListJobsPage(ctx, state.JobListFilter{
+				Status:  status,
+				JobType: jobType,
+				Phase:   phase,
+				Query:   query,
+				Page:    page,
+				PerPage: perPage,
+			}); err == nil && jRes != nil {
+				jobs = jRes.Items
+				activeTotal = jRes.Total
+				activePage = jRes.Page
+				activePerPage = jRes.PerPage
 			}
 		}
 	}
@@ -957,7 +1029,7 @@ func (h *Handler) handleUnquarantineConsolidation(w http.ResponseWriter, r *http
 		http.Error(w, "unquarantine failed", http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, "/admin/jobs", http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/jobs?tab=quarantined", http.StatusSeeOther)
 }
 
 func (h *Handler) handleRunConsolidation(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, _ *auth.Principal) {
@@ -985,6 +1057,20 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 		http.NotFound(w, r)
 		return
 	}
+	quarantined := strings.Contains(job.LastError, "T1-SECRET quarantine")
+	for _, ev := range events {
+		if ev.EventType == "t1_secret_quarantined" {
+			quarantined = true
+			break
+		}
+	}
+	scrub := func(rel, s string) string {
+		if !quarantined {
+			return s
+		}
+		return redactSecretLines(rel, s)
+	}
+
 	var payloadBoxes []MarkdownBox
 	var pl struct {
 		RawPath         string                    `json:"raw_path"`
@@ -1001,19 +1087,19 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 			if renderPath == "" {
 				renderPath = "raw/submission.md"
 			}
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-raw-md", "Submitted Raw Markdown", pl.RawPath, renderPath, []byte(pl.RawMarkdown), true, false))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-raw-md", "Submitted Raw Markdown", pl.RawPath, renderPath, []byte(scrub(renderPath, pl.RawMarkdown)), true, false))
 		}
 		if strings.TrimSpace(pl.ClaimsMarkdown) != "" {
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-claims-md", "Proposed Claims Markdown", "", "wiki/index.md", []byte(pl.ClaimsMarkdown), false, false))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-claims-md", "Proposed Claims Markdown", "", "wiki/index.md", []byte(scrub("wiki/index.md", pl.ClaimsMarkdown)), false, false))
 		}
 		if strings.TrimSpace(pl.UpdatedMarkdown) != "" {
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-updated-md", "Proposed Patch Markdown", "", "wiki/index.md", []byte(pl.UpdatedMarkdown), true, false))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-updated-md", "Proposed Patch Markdown", "", "wiki/index.md", []byte(scrub("wiki/index.md", pl.UpdatedMarkdown)), true, false))
 		}
 		if strings.TrimSpace(pl.Notes) != "" {
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-notes-md", "Submission Notes", "", "wiki/index.md", []byte(pl.Notes), false, true))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-notes-md", "Submission Notes", "", "wiki/index.md", []byte(scrub("wiki/index.md", pl.Notes)), false, true))
 		}
 		if strings.TrimSpace(pl.ReviewerSummary) != "" {
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-rev-summary-md", "Tier B Reviewer Summary", "", "wiki/index.md", []byte(pl.ReviewerSummary), false, true))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox("job-rev-summary-md", "Tier B Reviewer Summary", "", "wiki/index.md", []byte(scrub("wiki/index.md", pl.ReviewerSummary)), false, true))
 		}
 		for i, cm := range pl.PRComments {
 			if strings.TrimSpace(cm.Body) == "" {
@@ -1026,7 +1112,7 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 					sub += fmt.Sprintf(":%d", cm.Line)
 				}
 			}
-			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox(fmt.Sprintf("job-pr-comment-%d", i), "Revision Comment", sub, "wiki/index.md", []byte(cm.Body), false, true))
+			payloadBoxes = append(payloadBoxes, h.makeMarkdownBox(fmt.Sprintf("job-pr-comment-%d", i), "Revision Comment", sub, "wiki/index.md", []byte(scrub("wiki/index.md", cm.Body)), false, true))
 		}
 	}
 	h.renderHTML(w, http.StatusOK, "job_detail", map[string]any{
@@ -1034,6 +1120,7 @@ func (h *Handler) handleJobDetail(w http.ResponseWriter, r *http.Request, sv *au
 		"Job":          job,
 		"Events":       events,
 		"PayloadBoxes": payloadBoxes,
+		"Quarantined":  quarantined,
 	})
 }
 

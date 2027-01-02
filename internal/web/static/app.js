@@ -191,8 +191,38 @@
     }
   }
 
-  function slotKey(p, line) {
-    return String(p || "") + "::" + String(line || 0);
+  function slotKey(p, line, side) {
+    return String(p || "") + "::" + String(side || "right") + "::" + String(line || 0);
+  }
+
+  function showReviewBarError(msg) {
+    if (!reviewRoot) return;
+    var bar = reviewRoot.querySelector ? reviewRoot.querySelector("[data-review-bar]") : null;
+    if (bar && msg) {
+      bar.hidden = false;
+    }
+    var errEl = reviewRoot.querySelector ? reviewRoot.querySelector("[data-review-bar-error]") : null;
+    if (errEl) {
+      errEl.textContent = msg || "";
+      errEl.hidden = !msg;
+    }
+  }
+
+  function pruneStaleDraftKeys(chId, activeKey) {
+    if (!chId || !window.localStorage || typeof window.localStorage.length !== "number" || typeof window.localStorage.key !== "function") {
+      return;
+    }
+    var prefix = "lectern.reviewDraft." + chId + ".";
+    var toRemove = [];
+    for (var i = 0; i < window.localStorage.length; i += 1) {
+      var k = window.localStorage.key(i);
+      if (k && k.indexOf(prefix) === 0 && k !== activeKey) {
+        toRemove.push(k);
+      }
+    }
+    for (var j = 0; j < toRemove.length; j += 1) {
+      window.localStorage.removeItem(toRemove[j]);
+    }
   }
 
   function updateSlotRowVisibility(slot) {
@@ -249,7 +279,7 @@
     if (!reviewRoot) return;
     var byAnchor = Object.create(null);
     for (var i = 0; i < drafts.length; i += 1) {
-      var k = slotKey(drafts[i].path, drafts[i].line);
+      var k = slotKey(drafts[i].path, drafts[i].line, drafts[i].side);
       if (!byAnchor[k]) byAnchor[k] = [];
       byAnchor[k].push(drafts[i]);
     }
@@ -258,7 +288,7 @@
       var slot = slots[s];
       var composer = slot.querySelector ? slot.querySelector(".comment-composer") : null;
       clearChildren(slot);
-      var list = byAnchor[slotKey(slot.dataset.path, slot.dataset.line)] || [];
+      var list = byAnchor[slotKey(slot.dataset.path, slot.dataset.line, slot.dataset.side)] || [];
       for (var c = 0; c < list.length; c += 1) {
         slot.appendChild(renderCommentCard(list[c]));
       }
@@ -290,6 +320,7 @@
     saveBtn.dataset.saveComment = "true";
     saveBtn.dataset.path = slot.dataset.path || "";
     saveBtn.dataset.line = String(slot.dataset.line || "0");
+    saveBtn.dataset.side = slot.dataset.side || "right";
     if (existing) {
       saveBtn.dataset.editId = existing.id;
     }
@@ -313,6 +344,7 @@
     var revSHA = reviewRoot.dataset.reviewCommit || "";
     if (chId) {
       draftKey = "lectern.reviewDraft." + chId + "." + revSHA;
+      pruneStaleDraftKeys(chId, draftKey);
       drafts = loadDrafts();
       renderAllCommentSlots();
     }
@@ -330,8 +362,50 @@
         if (ta && ta.focus) ta.focus();
         return;
       }
-      drafts = [];
-      saveDrafts();
+      var totalCount = drafts.length + (overall !== "" ? 1 : 0);
+      if (totalCount > 50) {
+        ev.preventDefault();
+        showReviewBarError("Too many comments (" + totalCount + "/50 max including overall comment). Remove draft comments before submitting.");
+        return;
+      }
+      showReviewBarError("");
+      // Never wipe drafts/localStorage before server acceptance.
+      if (typeof window.fetch === "function" && form.action && typeof FormData === "function" && typeof URLSearchParams === "function") {
+        ev.preventDefault();
+        var bodyStr = new URLSearchParams(new FormData(form)).toString();
+        window
+          .fetch(form.action, {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: bodyStr,
+          })
+          .then(function (res) {
+            return res
+              .json()
+              .catch(function () {
+                return null;
+              })
+              .then(function (data) {
+                if (res.ok) {
+                  drafts = [];
+                  saveDrafts();
+                  var dest = (data && data.redirect) || "/admin/jobs/" + encodeURIComponent(reviewRoot.dataset.changeId || "");
+                  if (window.location && typeof window.location.assign === "function") {
+                    window.location.assign(dest);
+                  }
+                } else {
+                  var msg = (data && data.error) || "Revision submission failed (HTTP " + res.status + "). Drafts preserved.";
+                  showReviewBarError(msg);
+                }
+              });
+          })
+          .catch(function () {
+            showReviewBarError("Network error while submitting revision. Staged drafts preserved.");
+          });
+      }
       return;
     }
     if (form.dataset && form.dataset.confirm) {
@@ -459,17 +533,28 @@
     if (addCommentBtn && reviewRoot) {
       var pathVal = addCommentBtn.dataset.path || "";
       var lineVal = addCommentBtn.dataset.line || "0";
-      var hostScope =
-        addCommentBtn.closest("[data-diff-pane]") ||
-        addCommentBtn.closest(".fm-delta-wrap") ||
-        addCommentBtn.closest("[data-diff-file]") ||
-        reviewRoot;
-      var hostSlots = hostScope.querySelectorAll("[data-comment-slot]");
+      var sideVal = addCommentBtn.dataset.side || "right";
       var chosen = null;
-      for (var hs = 0; hs < hostSlots.length; hs += 1) {
-        if (hostSlots[hs].dataset.path === pathVal && String(hostSlots[hs].dataset.line) === String(lineVal)) {
-          chosen = hostSlots[hs];
-          break;
+      var tr = addCommentBtn.parentNode;
+      while (tr && tr.tagName && tr.tagName.toUpperCase() !== "TR") {
+        tr = tr.parentNode;
+      }
+      if (tr && tr.nextElementSibling && tr.nextElementSibling.dataset && tr.nextElementSibling.dataset.commentSlotRow !== undefined) {
+        chosen = tr.nextElementSibling.querySelector ? tr.nextElementSibling.querySelector("[data-comment-slot]") : null;
+      }
+      if (!chosen) {
+        var hostScope =
+          addCommentBtn.closest("[data-diff-pane]") ||
+          addCommentBtn.closest(".fm-delta-wrap") ||
+          addCommentBtn.closest("[data-diff-file]") ||
+          reviewRoot;
+        var hostSlots = hostScope.querySelectorAll("[data-comment-slot]");
+        for (var hs = 0; hs < hostSlots.length; hs += 1) {
+          var hsSide = hostSlots[hs].dataset.side || "right";
+          if (hostSlots[hs].dataset.path === pathVal && String(hostSlots[hs].dataset.line) === String(lineVal) && hsSide === sideVal) {
+            chosen = hostSlots[hs];
+            break;
+          }
         }
       }
       openCommentComposer(chosen, null);
@@ -498,6 +583,7 @@
           id: "c-" + Date.now() + "-" + Math.floor(Math.random() * 10000),
           path: saveCommentBtn.dataset.path || "",
           line: parseInt(saveCommentBtn.dataset.line, 10) || 0,
+          side: saveCommentBtn.dataset.side || "right",
           comment: bodyText,
         });
       }

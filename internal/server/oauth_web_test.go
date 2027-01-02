@@ -375,7 +375,11 @@ func TestM4IntegratedOIDCBridgeCIMDOAuth21MCPJWTInstantRevocationAndWebUI(t *tes
 		_ = resp.Body.Close()
 	}
 
-	appPost, _ := http.NewRequest(http.MethodPost, pubURL+"/reviews/"+revApproveID+"/approve", strings.NewReader("csrf_token="+url.QueryEscape(csrfTok)))
+	appRevSHA, err := inst.Coordinator.Repo.RefSHA(ctx, "review/"+revApproveID)
+	if err != nil || appRevSHA == "" {
+		t.Fatalf("resolve review branch SHA for %s: sha=%q err=%v", revApproveID, appRevSHA, err)
+	}
+	appPost, _ := http.NewRequest(http.MethodPost, pubURL+"/reviews/"+revApproveID+"/approve", strings.NewReader("csrf_token="+url.QueryEscape(csrfTok)+"&expected_review_commit="+url.QueryEscape(appRevSHA)))
 	appPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	appPost.Header.Set("Origin", pubURL)
 	appPost.AddCookie(sessCookie)

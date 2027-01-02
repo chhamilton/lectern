@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/chhamilton/lectern/internal/sqliteutil"
 )
 
 // Job types.
@@ -562,6 +564,50 @@ func (db *DB) GetJob(ctx context.Context, jobID string) (*JobRecord, []JobEvent,
 		events = append(events, ev)
 	}
 	return rec, events, rows.Err()
+}
+
+// CountActivePendingJobs returns the number of active non-terminal queue jobs.
+func (db *DB) CountActivePendingJobs(ctx context.Context) (int, error) {
+	var n int
+	err := db.Reader.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM jobs
+		WHERE status IN ('queued','leased','review_queued','review_leased','commit_ready','awaiting_human','revision_needed')
+	`).Scan(&n)
+	return n, err
+}
+
+// ListActivePendingForTarget returns active non-terminal job summaries whose target_paths array contains targetPath.
+func (db *DB) ListActivePendingForTarget(ctx context.Context, targetPath string) ([]PendingJobSummary, error) {
+	target := strings.TrimSpace(targetPath)
+	if target == "" {
+		return nil, nil
+	}
+	escaped := "%" + sqliteutil.EscapeLike(`"`+target+`"`) + "%"
+	rows, err := db.Reader.QueryContext(ctx, `
+		SELECT id, job_type, phase, status, summary, target_paths, created_at
+		FROM jobs
+		WHERE status IN ('queued','leased','review_queued','review_leased','commit_ready','awaiting_human','revision_needed')
+		  AND target_paths LIKE ? ESCAPE '\'
+		ORDER BY created_at DESC
+	`, escaped)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cands, err := scanPendingJobSummaries(rows)
+	if err != nil {
+		return nil, err
+	}
+	var out []PendingJobSummary
+	for _, pj := range cands {
+		for _, tp := range pj.TargetPaths {
+			if tp == target {
+				out = append(out, pj)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 // ListActivePendingSummaries queries exclusively via idx_jobs_status and selects ONLY lightweight

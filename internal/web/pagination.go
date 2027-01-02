@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/chhamilton/lectern/internal/sqliteutil"
 )
 
 // MarkdownBox drives the universal Formatted (default) | Raw + Copy viewer partial.
@@ -38,20 +40,17 @@ type PaginationView struct {
 }
 
 func parsePageParams(q url.Values) (page, perPage int) {
-	page = 1
+	rawPage := 1
 	if p, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && p > 0 {
-		page = p
+		rawPage = p
 	}
-	perPage = 25
+	rawPer := 0
 	if pp, err := strconv.Atoi(strings.TrimSpace(q.Get("per_page"))); err == nil && pp > 0 {
-		switch {
-		case pp < 10:
-			perPage = 10
-		case pp > 100:
-			perPage = 100
-		default:
-			perPage = pp
-		}
+		rawPer = pp
+	}
+	page, perPage = sqliteutil.NormalizePage(rawPage, rawPer)
+	if perPage < 10 {
+		perPage = 10
 	}
 	return page, perPage
 }
@@ -78,19 +77,8 @@ func buildPageURL(basePath string, baseQ url.Values, overrides map[string]string
 }
 
 func buildPaginationView(basePath string, q url.Values, total, page, perPage int) PaginationView {
-	if perPage <= 0 {
-		perPage = 25
-	}
-	totalPages := 1
-	if total > 0 {
-		totalPages = (total + perPage - 1) / perPage
-	}
-	if page < 1 {
-		page = 1
-	}
-	if page > totalPages {
-		page = totalPages
-	}
+	_, perPage = sqliteutil.NormalizePage(page, perPage)
+	page, totalPages, _ := sqliteutil.ClampPageOffset(page, perPage, total)
 	start, end := 0, 0
 	if total > 0 {
 		start = (page-1)*perPage + 1

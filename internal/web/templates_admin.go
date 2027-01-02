@@ -256,10 +256,24 @@ func registerAdminTemplates(t *template.Template) {
       {{end}}
     </div>
   </section>
+  {{if .PayloadBoxes}}
+  {{if .Quarantined}}
+  <section class="card">
+    <div class="alert warn">This job triggered a <strong>T1-SECRET quarantine</strong>. Matched secret lines have been redacted below.</div>
+    <details class="quarantine-details">
+      <summary>Secret-quarantined job payload (redacted) — expand to inspect</summary>
+      {{range .PayloadBoxes}}
+        {{template "markdown_viewer" .}}
+      {{end}}
+    </details>
+  </section>
+  {{else}}
   {{range .PayloadBoxes}}
   <section class="card">
     {{template "markdown_viewer" .}}
   </section>
+  {{end}}
+  {{end}}
   {{end}}
   <section class="card">
     <h2>Job Event Log</h2>

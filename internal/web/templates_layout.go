@@ -99,7 +99,7 @@ func registerLayoutTemplates(t *template.Template) {
 <body>
 <main class="container narrow">
   <section class="card">
-    <div class="auth-brand"><img src="/static/logo.svg" alt="Lectern"></div>
+    <div class="auth-brand"><span class="brand-lockup auth-lockup">{{template "brand_icon"}}<span>Lectern</span></span></div>
     <h1>Wiki Control Plane</h1>
     {{if .OIDCEnabled}}
       <p>Authenticate with your configured OpenID Connect provider to browse the wiki, review Tier C changes, and manage tokens and OAuth connectors.</p>
@@ -121,7 +121,7 @@ func registerLayoutTemplates(t *template.Template) {
 <body>
 <main class="container narrow">
   <section class="card">
-    <div class="auth-brand"><img src="/static/logo.svg" alt="Lectern"></div>
+    <div class="auth-brand"><span class="brand-lockup auth-lockup">{{template "brand_icon"}}<span>Lectern</span></span></div>
     <h1>Authorize MCP Connector</h1>
     <p>Signed in as <strong>{{if .OwnerEmail}}{{.OwnerEmail}}{{else}}owner{{end}}</strong></p>
     <dl class="meta-grid">
