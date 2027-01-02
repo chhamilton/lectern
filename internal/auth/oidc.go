@@ -415,8 +415,12 @@ func (h *OIDCHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	_ = r.ParseForm()
-	csrf := r.FormValue("csrf_token")
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "malformed form submission")
+		return
+	}
+	csrf := r.PostFormValue("csrf_token")
 	if csrf == "" {
 		csrf = r.Header.Get("X-CSRF-Token")
 	}

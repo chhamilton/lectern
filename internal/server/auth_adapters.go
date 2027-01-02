@@ -182,8 +182,15 @@ type webJobAdminAdapter struct {
 
 func (a *webJobAdminAdapter) RequeueFailedJob(ctx context.Context, jobID, actor string) error {
 	_, err := a.coord.RequeueFailedJob(ctx, jobID, actor)
-	if errors.Is(err, state.ErrLeaseConflict) {
-		return web.ErrJobConflict
+	if err == nil {
+		return nil
 	}
-	return err
+	msg := a.coord.redactHostPaths(err.Error())
+	if errors.Is(err, state.ErrNotFound) {
+		return fmt.Errorf("%w: %s", state.ErrNotFound, msg)
+	}
+	if errors.Is(err, state.ErrLeaseConflict) {
+		return fmt.Errorf("%w: %s", web.ErrJobConflict, msg)
+	}
+	return errors.New(msg)
 }

@@ -168,16 +168,17 @@ func ValidateBrowserMutationOrigin(r *http.Request, publicBaseURL string, allowe
 
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		if strings.EqualFold(origin, "null") && sfs == "same-origin" {
+			// Fall through to Referer verification when present.
+		} else {
+			u, err := url.Parse(origin)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				return errors.New("malformed Origin header")
+			}
+			if _, ok := allowed[strings.ToLower(u.Scheme+"://"+u.Host)]; !ok {
+				return fmt.Errorf("Origin %q not allowed", origin)
+			}
 			return nil
 		}
-		u, err := url.Parse(origin)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return errors.New("malformed Origin header")
-		}
-		if _, ok := allowed[strings.ToLower(u.Scheme+"://"+u.Host)]; !ok {
-			return fmt.Errorf("Origin %q not allowed", origin)
-		}
-		return nil
 	}
 	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
 		u, err := url.Parse(ref)

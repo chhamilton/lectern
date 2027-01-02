@@ -27,9 +27,15 @@ func (c *Coordinator) ProposePatch(ctx context.Context, p *auth.Principal, in pu
 	if msg := markdown.CheckWorkerWritePath(cleanPath, pol); msg != "" {
 		return nil, fmt.Errorf("T1-PATH: %s", msg)
 	}
-	reason := strings.TrimSpace(in.Reason)
+	if !utf8.ValidString(in.Reason) {
+		return nil, errors.New("reason must be valid UTF-8")
+	}
+	reason := gitops.SanitizeCommitLine(in.Reason)
 	if reason == "" {
 		return nil, errors.New("reason is required")
+	}
+	if len(reason) > MaxPatchReasonBytes {
+		return nil, fmt.Errorf("reason exceeds %d byte limit", MaxPatchReasonBytes)
 	}
 	rawBase := strings.TrimSpace(in.BaseCommit)
 	if rawBase == "" {

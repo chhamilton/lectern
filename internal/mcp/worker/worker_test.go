@@ -450,3 +450,44 @@ func TestWorkerMCPAllToolsFramingIsolationDirtyOverlayAndReviewerACL(t *testing.
 		t.Fatalf("M3-P2-3 tier rank inversion: expected 'and' hit clean-peer.md before 'or' hit partial-dirty.md, got %+v", srchRes.Hits)
 	}
 }
+
+func TestR11P02AndP22_ReviewerPromptAndListPrune(t *testing.T) {
+	revInst := RoleInstructionsFor(auth.RoleReviewer, state.JobTypePatchPage, auth.TrustExternalUntrusted)
+	for _, want := range []string{
+		"ungrounded factual claims unsupported by cited raw/ sources",
+		"sources:",
+	} {
+		if !strings.Contains(revInst, want) {
+			t.Fatalf("R11-P0-2: expected RoleInstructionsFor(reviewer) to contain %q, got %s", want, revInst)
+		}
+	}
+
+	wt := t.TempDir()
+	for _, rel := range []string{"wiki/a.md", "raw/locked/secret.md", "schema/SCHEMA.md"} {
+		abs := filepath.Join(wt, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockedRaw := filepath.Join(wt, "raw", "locked")
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(lockedRaw, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedRaw, 0o700) })
+	}
+	wikiFiles, err := ListWorktreeFiles(wt, "wiki")
+	if err != nil {
+		t.Fatalf("R11-P2-2: ListWorktreeFiles(wiki) descended into raw/: %v", err)
+	}
+	if len(wikiFiles) != 1 || wikiFiles[0] != "wiki/a.md" {
+		t.Fatalf("R11-P2-2: expected [wiki/a.md], got %v", wikiFiles)
+	}
+	schemaFiles, err := ListWorktreeFiles(wt, "schema")
+	if err != nil || len(schemaFiles) != 1 || schemaFiles[0] != "schema/SCHEMA.md" {
+		t.Fatalf("R11-P2-2: ListWorktreeFiles(schema) = %v, err=%v", schemaFiles, err)
+	}
+}

@@ -791,6 +791,15 @@ func (s *stubJobAdmin) RequeueFailedJob(_ context.Context, jobID, actor string) 
 	return s.err
 }
 
+type stateDBJobAdmin struct {
+	db *state.DB
+}
+
+func (a *stateDBJobAdmin) RequeueFailedJob(ctx context.Context, jobID, actor string) error {
+	_, err := a.db.RequeueFailedJob(ctx, jobID, actor)
+	return err
+}
+
 func TestWebUIPrefsAgentsGuidesParityAndRequeueFailedJob(t *testing.T) {
 	ctx := context.Background()
 	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
@@ -830,6 +839,7 @@ func TestWebUIPrefsAgentsGuidesParityAndRequeueFailedJob(t *testing.T) {
 		RepoRoot:      t.TempDir(),
 		PublicBaseURL: "https://wiki.example.com",
 		StateDB:       stDB,
+		JobAdmin:      &stateDBJobAdmin{db: stDB},
 		Sessions:      sess,
 	})
 
@@ -988,5 +998,72 @@ func TestWebUIPrefsAgentsGuidesParityAndRequeueFailedJob(t *testing.T) {
 	ja.err = nil
 	if r := postRequeue(hJA, "j-1", "csrf-feat", url.Values{}); r.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 on JobAdmin success, got %d", r.Code)
+	}
+}
+
+func TestR11P21AndP03_CacheControlAndNoStateDBFallback(t *testing.T) {
+	ctx := context.Background()
+	stDB, err := state.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDB.Close()
+
+	sess := &stubWebSession{
+		configured: true,
+		sess: &auth.SessionView{
+			Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-r11", ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}
+	h := NewHandler(Config{
+		RepoRoot:      t.TempDir(),
+		PublicBaseURL: "https://wiki.example.com",
+		StateDB:       stDB,
+		Sessions:      sess,
+	})
+
+	for _, p := range []string{"/", "/admin/tokens", "/agents", "/agents/skill.md"} {
+		rec := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com"+p, nil)
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Fatalf("R11-P2-1: GET %s Cache-Control = %q, want %q (code=%d)", p, got, "private, no-store", rec.Code)
+		}
+	}
+	sess.sess = nil
+	loginRec := httptest.NewRecorder()
+	loginReq, _ := http.NewRequest(http.MethodGet, "https://wiki.example.com/login", nil)
+	h.ServeHTTP(loginRec, loginReq)
+	if got := loginRec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("R11-P2-1: GET /login Cache-Control = %q, want %q", got, "private, no-store")
+	}
+	consentRec := httptest.NewRecorder()
+	h.RenderConsent(consentRec, nil, oauth.ConsentData{ClientID: "c1", CSRFToken: "tok", ConsentToken: "ct"})
+	if got := consentRec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("R11-P2-1: RenderConsent Cache-Control = %q, want %q", got, "private, no-store")
+	}
+
+	// JobAdmin == nil MUST return 503 even when StateDB is populated.
+	sess.sess = &auth.SessionView{
+		Subject: "sub-owner", Email: "owner@example.com", CSRFToken: "csrf-r11", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	jFailed, _, err := stDB.EnqueueJob(ctx, state.EnqueueJobOpts{
+		JobType: state.JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat", AuthMethod: "pat",
+		TrustLevel: auth.TrustOwnerTrusted, Summary: "No bypass", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = stDB.ClaimNextJob(ctx, state.ClaimOpts{WorkerID: "w-1", Roles: []string{"compile"}, LeaseDuration: time.Minute})
+	_ = stDB.MarkJobSecretQuarantined(ctx, jFailed.ID, "server", state.StatusFailed, "boom", map[string]any{})
+	form := url.Values{"csrf_token": {"csrf-r11"}}
+	req, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/admin/jobs/"+jFailed.ID+"/requeue", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://wiki.example.com")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("R11-P0-3: expected 503 when JobAdmin is nil even with StateDB set, got %d", rec.Code)
 	}
 }

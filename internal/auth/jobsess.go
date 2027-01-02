@@ -40,6 +40,38 @@ type JobSession struct {
 	MaxToolCalls     int
 	ToolCalls        atomic.Int32
 	TaintedUntrusted atomic.Bool
+	rawMu            sync.RWMutex
+	rawReads         map[string]struct{}
+}
+
+// RecordRawRead records a canonical raw/ path read by this leased session via read_raw_source.
+func (s *JobSession) RecordRawRead(cleanPath string) {
+	if s == nil || cleanPath == "" {
+		return
+	}
+	s.rawMu.Lock()
+	if s.rawReads == nil {
+		s.rawReads = make(map[string]struct{})
+	}
+	s.rawReads[cleanPath] = struct{}{}
+	s.rawMu.Unlock()
+}
+
+// ReadRawPaths returns a copy of the canonical raw/ paths read by this leased session.
+func (s *JobSession) ReadRawPaths() map[string]struct{} {
+	if s == nil {
+		return nil
+	}
+	s.rawMu.RLock()
+	defer s.rawMu.RUnlock()
+	if len(s.rawReads) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(s.rawReads))
+	for p := range s.rawReads {
+		out[p] = struct{}{}
+	}
+	return out
 }
 
 // MarkTaintedUntrusted records that this leased session read a non-owner_trusted raw/ source.
@@ -191,6 +223,18 @@ func (s *JobSessionStore) IsJobTainted(jobID string) bool {
 	}
 	s.mu.RUnlock()
 	return sess.IsTaintedUntrusted()
+}
+
+// JobRawReads returns a copy of canonical raw/ paths read by the active ephemeral session for jobID.
+func (s *JobSessionStore) JobRawReads(jobID string) map[string]struct{} {
+	s.mu.RLock()
+	h, ok := s.byJobID[jobID]
+	var sess *JobSession
+	if ok {
+		sess = s.byHash[h]
+	}
+	s.mu.RUnlock()
+	return sess.ReadRawPaths()
 }
 
 // RevokeHash invalidates a specific token hash if still active.

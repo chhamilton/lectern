@@ -24,9 +24,8 @@
   function fallbackCopy(text) {
     var ta = document.createElement("textarea");
     ta.value = text;
+    ta.className = "copy-fallback-textarea";
     ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
     var ok = false;

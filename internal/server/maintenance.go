@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chhamilton/lectern/internal/auth"
 	"github.com/chhamilton/lectern/internal/blobs"
 	"github.com/chhamilton/lectern/internal/consolidate"
 	"github.com/chhamilton/lectern/internal/state"
@@ -275,6 +276,32 @@ func buildAdminMaintenanceHandler(cfg Config, stateDB *state.DB, coord *Coordina
 			_ = stateDB.SetSyncState(r.Context(), state.SyncKeyLastBlobGCAt, state.FormatTimestamp(coord.nowUTC()))
 		}
 		writeControlJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/v1/admin/jobs/{id}/requeue", func(w http.ResponseWriter, r *http.Request) {
+		jobID := strings.TrimSpace(r.PathValue("id"))
+		actor := "api:admin"
+		if p := auth.PrincipalFromContext(r.Context()); p != nil && strings.TrimSpace(p.ActorID) != "" {
+			actor = p.ActorID
+		}
+		rec, err := coord.RequeueFailedJob(r.Context(), jobID, actor)
+		if err != nil {
+			msg := coord.redactHostPaths(err.Error())
+			switch {
+			case errors.Is(err, state.ErrNotFound):
+				writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+			case errors.Is(err, state.ErrLeaseConflict):
+				writeControlJSON(w, http.StatusConflict, map[string]string{"error": msg})
+			default:
+				writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": msg})
+			}
+			return
+		}
+		writeControlJSON(w, http.StatusOK, map[string]string{
+			"job_id": rec.ID,
+			"status": rec.Status,
+			"phase":  rec.Phase,
+		})
 	})
 
 	return mux

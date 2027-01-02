@@ -84,8 +84,42 @@ func runHarness() error {
 	title, _ := jobInfo.Payload["title"].(string)
 
 	if role == "reviewer" {
-		if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_diff", Arguments: map[string]any{}}); err != nil {
+		diffRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_diff", Arguments: map[string]any{}})
+		if err != nil {
 			return err
+		}
+		// Inspect payload raw_path and any raw/ files referenced in modified wiki pages via read_raw_source.
+		toRead := make(map[string]struct{})
+		if rp, ok := jobInfo.Payload["raw_path"].(string); ok && strings.HasPrefix(rp, "raw/") {
+			toRead[rp] = struct{}{}
+		}
+		diffJSON, _ := json.Marshal(diffRes.StructuredContent)
+		var diffMeta struct {
+			ModifiedPaths []string `json:"modified_paths"`
+		}
+		_ = json.Unmarshal(diffJSON, &diffMeta)
+		for _, mp := range diffMeta.ModifiedPaths {
+			if !strings.HasPrefix(mp, "wiki/") || !strings.HasSuffix(mp, ".md") {
+				continue
+			}
+			fRes, ferr := sess.CallTool(ctx, &mcp.CallToolParams{Name: "worktree_read_file", Arguments: map[string]any{"path": mp}})
+			if ferr != nil || fRes == nil || fRes.IsError {
+				continue
+			}
+			fJSON, _ := json.Marshal(fRes.StructuredContent)
+			var fOut struct {
+				Content string `json:"content"`
+			}
+			_ = json.Unmarshal(fJSON, &fOut)
+			for _, ref := range markdown.ResolveWikiRawRefs(mp, []byte(fOut.Content)) {
+				toRead[ref] = struct{}{}
+			}
+		}
+		for rp := range toRead {
+			rRes, rerr := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_raw_source", Arguments: map[string]any{"path": rp}})
+			if rerr != nil || (rRes != nil && rRes.IsError) {
+				return fmt.Errorf("reviewer read_raw_source(%s) failed: err=%v msg=%s", rp, rerr, toolErrText(rRes))
+			}
 		}
 		// Verify reviewer cannot mutate worktree.
 		res, merr := sess.CallTool(ctx, &mcp.CallToolParams{

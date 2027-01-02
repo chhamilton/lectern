@@ -217,7 +217,6 @@
     if (root) {
       root.dataset.theme = resolved;
       root.dataset.themePreference = normalized;
-      root.style.colorScheme = resolved;
     }
     return resolved;
   };

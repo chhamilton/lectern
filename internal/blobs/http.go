@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/chhamilton/lectern/internal/auth"
+	"github.com/chhamilton/lectern/internal/markdown"
 )
 
 // NewUploadHandler returns an http.Handler for streaming POST /api/v1/blobs uploads.
@@ -37,6 +38,8 @@ func NewUploadHandler(store *Store) http.Handler {
 			case errors.Is(err, ErrUnsupportedMIME):
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": err.Error()})
 			case errors.Is(err, ErrEmptyBlob):
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			case errors.Is(err, markdown.ErrInvalidTextualBlob):
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			case errors.Is(err, ErrBlobTooLarge) || errors.As(err, &maxBytesErr):
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": ErrBlobTooLarge.Error()})

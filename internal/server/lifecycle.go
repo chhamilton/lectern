@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/chhamilton/lectern/internal/auth"
@@ -413,7 +414,47 @@ func (c *Coordinator) completeCompilePhase(w http.ResponseWriter, r *http.Reques
 	c.finalizeAndCommitJob(w, ctx, job, wtPath, "A", "", req.WorkerID, req.WorkerModel, req.Summary, diff, payload.RawPath)
 }
 
-func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request, job *state.JobRecord, wtPath string, req CompleteRequest) {
+func hasBlockerFinding(findings []workerapi.ReviewerFinding) bool {
+	for _, f := range findings {
+		if strings.EqualFold(strings.TrimSpace(f.Severity), "blocker") {
+			return true
+		}
+	}
+	return false
+}
+
+func collectWarnFindings(findings []workerapi.ReviewerFinding) []workerapi.ReviewerFinding {
+	var warns []workerapi.ReviewerFinding
+	for _, f := range findings {
+		if strings.EqualFold(strings.TrimSpace(f.Severity), "warn") && strings.TrimSpace(f.Issue) != "" {
+			warns = append(warns, f)
+		}
+	}
+	return warns
+}
+
+func (c *Coordinator) missingReviewerRawReads(wtPath string, payload *StoredJobPayload, modified []string, rawReads map[string]struct{}) []string {
+	req := make(map[string]struct{})
+	if payload != nil && strings.TrimSpace(payload.RawPath) != "" {
+		clean := markdown.CleanCanonicalPath(payload.RawPath)
+		if strings.HasPrefix(clean, "raw/") {
+			req[clean] = struct{}{}
+		}
+	}
+	for _, rawRel := range c.untrustedRawRefsCitedByModified(wtPath, modified) {
+		req[rawRel] = struct{}{}
+	}
+	var missing []string
+	for p := range req {
+		if _, ok := rawReads[p]; !ok {
+			missing = append(missing, p)
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
+func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request, job *state.JobRecord, wtPath string, req CompleteRequest, rawReads map[string]struct{}) {
 	ctx := r.Context()
 	var payload StoredJobPayload
 	_ = json.Unmarshal([]byte(job.PayloadJSON), &payload)
@@ -423,10 +464,26 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 	if len(req.AgentOutputJSON) > 0 {
 		_ = json.Unmarshal(req.AgentOutputJSON, &verdict)
 	}
-	if verdict.Verdict != "approve" {
+	hasBlocker := hasBlockerFinding(verdict.Findings)
+	var missingRaw []string
+	if verdict.Verdict == "approve" && !hasBlocker && derr == nil {
+		missingRaw = c.missingReviewerRawReads(wtPath, &payload, diff.ModifiedPaths, rawReads)
+	}
+	if verdict.Verdict != "approve" || hasBlocker || len(missingRaw) > 0 {
 		reason := strings.TrimSpace(verdict.Summary)
-		if reason == "" {
-			reason = "escalated by Tier B adversarial reviewer"
+		switch {
+		case verdict.Verdict != "approve":
+			if reason == "" {
+				reason = "escalated by Tier B adversarial reviewer"
+			}
+		case hasBlocker:
+			if reason != "" {
+				reason = "Tier B reviewer reported blocker finding(s): " + reason
+			} else {
+				reason = "Tier B reviewer reported blocker finding(s)"
+			}
+		default:
+			reason = fmt.Sprintf("Tier B reviewer approved without reading required raw/ sources (%s)", strings.Join(missingRaw, ", "))
 		}
 		if err := c.transitionToAwaitingHuman(ctx, job, wtPath, req.WorkerID, tierCTransitionOpts{
 			Reason:  reason,
@@ -446,6 +503,12 @@ func (c *Coordinator) completeReviewPhase(w http.ResponseWriter, r *http.Request
 	if derr != nil {
 		writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": derr.Error()})
 		return
+	}
+	if warns := collectWarnFindings(verdict.Findings); len(warns) > 0 {
+		_ = c.StateDB.RecordJobEvent(ctx, job.ID, "review_warnings", req.WorkerID, map[string]any{
+			"summary":  verdict.Summary,
+			"findings": warns,
+		})
 	}
 	c.finalizeAndCommitJob(w, ctx, job, wtPath, "B", verdict.Summary, req.WorkerID, req.WorkerModel, req.Summary, diff, payload.RawPath)
 }
@@ -557,7 +620,8 @@ func (c *Coordinator) commitJobWorktree(ctx context.Context, job *state.JobRecor
 	return CompleteResponse{}, cerr
 }
 
-func (c *Coordinator) modifiedWikiCitesUntrustedRaw(wtPath string, modified []string) bool {
+func (c *Coordinator) untrustedRawRefsCitedByModified(wtPath string, modified []string) []string {
+	seen := make(map[string]struct{})
 	for _, rel := range modified {
 		if !strings.HasPrefix(rel, "wiki/") || !strings.HasSuffix(rel, ".md") || markdown.IsGeneratedPath(rel) {
 			continue
@@ -569,19 +633,33 @@ func (c *Coordinator) modifiedWikiCitesUntrustedRaw(wtPath string, modified []st
 		for _, rawRel := range markdown.ResolveWikiRawRefs(rel, data) {
 			rawBytes, rerr := markdown.ReadRegularFile(filepath.Join(wtPath, filepath.FromSlash(rawRel)), rawRel)
 			if rerr != nil {
-				return true
+				seen[rawRel] = struct{}{}
+				continue
 			}
 			fmBytes, _, _, serr := markdown.SplitFrontmatter(rawBytes)
 			if serr != nil || len(fmBytes) == 0 {
-				return true
+				seen[rawRel] = struct{}{}
+				continue
 			}
 			rfm, derr := markdown.DecodeRawFrontmatter(fmBytes)
 			if derr != nil || rfm == nil || rfm.TrustLevel != auth.TrustOwnerTrusted {
-				return true
+				seen[rawRel] = struct{}{}
 			}
 		}
 	}
-	return false
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (c *Coordinator) modifiedWikiCitesUntrustedRaw(wtPath string, modified []string) bool {
+	return len(c.untrustedRawRefsCitedByModified(wtPath, modified)) > 0
 }
 
 func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes []markdown.DeleteCheck, pol *schema.Policy, forceTierB bool, taintReason string) (tier, reason string) {
@@ -627,8 +705,68 @@ func classifyReviewTier(job *state.JobRecord, diff *worker.DiffMetrics, deletes 
 	return "A", ""
 }
 
-// RequeueFailedJob resets a failed job to queued/compile in state.db and wakes waiting workers.
+// RequeueFailedJob validates that a failed job passes Gate 2 T1-SECRET preflight (including referenced
+// textual blobs) and still has its review branch (for pr_revision jobs), then resets it to queued/compile.
 func (c *Coordinator) RequeueFailedJob(ctx context.Context, jobID, actor string) (*state.JobRecord, error) {
+	job, _, err := c.StateDB.GetJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if job.Status != state.StatusFailed {
+		return nil, fmt.Errorf("%w: job status is %q, expected failed", state.ErrLeaseConflict, job.Status)
+	}
+	var payload StoredJobPayload
+	if raw := strings.TrimSpace(job.PayloadJSON); raw != "" {
+		if uerr := json.Unmarshal([]byte(raw), &payload); uerr != nil {
+			return nil, fmt.Errorf("%w: invalid stored job payload: %v", state.ErrLeaseConflict, uerr)
+		}
+	}
+	pol := c.loadPolicy()
+	fields := []preflightField{
+		{"title", payload.Title},
+		{"summary", payload.Summary},
+		{"reason", payload.Reason},
+		{"notes", payload.Notes},
+		{"source_uri", payload.SourceURI},
+	}
+	for i, pc := range payload.PRComments {
+		fields = append(fields, preflightField{fmt.Sprintf("pr_comments[%d]", i), pc.Body})
+	}
+	if payload.RawMarkdown != "" {
+		cleanRaw := markdown.CleanCanonicalPath(payload.RawPath)
+		if cleanRaw == "" || !pol.IsSecretIgnored(cleanRaw) {
+			fields = append(fields, preflightField{"raw_markdown", payload.RawMarkdown})
+		}
+	}
+	if payload.UpdatedMarkdown != "" {
+		cleanPath := markdown.CleanCanonicalPath(payload.Path)
+		if cleanPath == "" || !pol.IsSecretIgnored(cleanPath) {
+			fields = append(fields, preflightField{"updated_markdown", payload.UpdatedMarkdown})
+		}
+	}
+	if secDiags := checkPreflightSecrets("requeue_failed_job", actor, job.Provider, job.AuthMethod, job.ID, fields...); len(secDiags) > 0 {
+		return nil, fmt.Errorf("%w: T1-SECRET preflight failed: %s", state.ErrLeaseConflict, formatTier1Errors(secDiags))
+	}
+	if blobSHA := strings.ToLower(strings.TrimSpace(payload.BlobSHA256)); blobSHA != "" && c.BlobStore != nil && c.BlobStore.Has(blobSHA) {
+		blobAbs, perr := c.BlobStore.PathFor(blobSHA)
+		if perr != nil {
+			return nil, fmt.Errorf("%w: invalid referenced blob: %v", state.ErrLeaseConflict, perr)
+		}
+		bDiags, berr := markdown.ScanTextualBlobFile("blob:"+blobSHA, blobAbs, payload.BlobMime, c.BlobStore.MaxBlobBytes)
+		if berr != nil {
+			return nil, fmt.Errorf("%w: referenced blob failed scan: %v", state.ErrLeaseConflict, berr)
+		}
+		if len(bDiags) > 0 {
+			return nil, fmt.Errorf("%w: T1-SECRET preflight failed: %s", state.ErrLeaseConflict, formatTier1Errors(bDiags))
+		}
+	}
+	if job.JobType == state.JobTypePRRevision {
+		branch, sha := c.resolveLocalReviewBranch(ctx, job.ID, job.PRBranch)
+		if sha == "" {
+			return nil, fmt.Errorf("%w: cannot requeue pr_revision job without review branch %q", state.ErrLeaseConflict, branch)
+		}
+	}
+
 	rec, err := c.StateDB.RequeueFailedJob(ctx, jobID, actor)
 	if err != nil {
 		return nil, err

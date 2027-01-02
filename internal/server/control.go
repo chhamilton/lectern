@@ -150,15 +150,16 @@ func (c *Coordinator) handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Capture untrusted raw-source session taint BEFORE revoking the ephemeral token.
+	// Capture untrusted raw-source session taint and read_raw_source paths BEFORE revoking the ephemeral token.
 	sessionTainted := c.Sessions.IsJobTainted(jobID)
+	rawReads := c.Sessions.JobRawReads(jobID)
 
 	// Revoke current ephemeral token immediately upon /complete.
 	c.Sessions.RevokeForJob(jobID)
 
 	wtPath := filepath.Join(c.WorktreesRoot, jobID)
 	if job.Phase == state.PhaseReview || job.Status == state.StatusReviewLeased {
-		c.completeReviewPhase(w, r, job, wtPath, req)
+		c.completeReviewPhase(w, r, job, wtPath, req, rawReads)
 		return
 	}
 	c.completeCompilePhase(w, r, job, wtPath, req, sessionTainted)

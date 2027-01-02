@@ -173,7 +173,14 @@ func (db *DB) MarkJobMerged(ctx context.Context, jobID, actor, resultCommit stri
 		if err != nil {
 			return err
 		}
-		return requireSingleRowTx(ctx, tx, res, jobID)
+		if err := requireSingleRowTx(ctx, tx, res, jobID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			DELETE FROM consolidation_target_failures
+			WHERE target_key = (SELECT idempotency_key FROM jobs WHERE id = ? AND COALESCE(idempotency_key, '') != '')
+		`, jobID)
+		return err
 	})
 }
 

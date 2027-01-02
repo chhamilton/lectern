@@ -389,6 +389,9 @@ func TestServerFastPathPatchCommitReadyRetryAndWorkerControlLifecycle(t *testing
 	if code := postControl("/internal/jobs/claim", ClaimRequest{WorkerID: "w-rev2", Roles: []string{"review"}}, &revClaim2); code != http.StatusOK || revClaim2.JobID != claim1.JobID {
 		t.Fatalf("re-claim review 2 = %d %+v", code, revClaim2)
 	}
+	if sess, verr := inst.Coordinator.Sessions.Verify(revClaim2.EphemeralToken); verr == nil {
+		sess.RecordRawRead(subOut.RawPath)
+	}
 	var revComp CompleteResponse
 	if code := postControl("/internal/jobs/"+claim1.JobID+"/complete", CompleteRequest{
 		WorkerID:        "w-rev2",

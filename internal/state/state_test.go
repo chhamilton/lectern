@@ -770,8 +770,24 @@ func TestScheduleOwnerReviewRevisionAndSecretQuarantine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequeueFailedJob failed: %v", err)
 	}
-	if rq.Status != StatusQueued || rq.Phase != PhaseCompile || rq.LastError != "" || rq.ReviewTier != "" || rq.ReviewNotes != "" || rq.PRBranch != "" || rq.PRNumber != 0 || rq.PRURL != "" || rq.ResultCommit != "" || rq.Attempts != 0 || rq.T1Retries != 0 || rq.ReviewAttempts != 0 {
-		t.Fatalf("expected clean queued/compile job after RequeueFailedJob, got %+v", rq)
+	if rq.Status != StatusQueued || rq.Phase != PhaseCompile || rq.LastError != "" || rq.ReviewTier != "C" || rq.ReviewNotes != "esc" || rq.PRBranch != "review/x" || rq.PRNumber != 9 || rq.PRURL != "https://example.com/9" || rq.ResultCommit != "" || rq.Attempts != 0 || rq.T1Retries != 0 || rq.ReviewAttempts != 0 {
+		t.Fatalf("expected queued/compile pr_revision job preserving PR metadata after RequeueFailedJob, got %+v", rq)
+	}
+	// Non-pr_revision failed job still clears review/PR metadata and records requeued event.
+	jPlain, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		JobType: JobTypeProposeKnowledge, SubmittedBy: "pat:owner", Provider: "pat", AuthMethod: "pat",
+		TrustLevel: "owner_trusted", Summary: "Plain fail", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Writer.ExecContext(ctx, `UPDATE jobs SET status='failed', review_tier='B', review_notes='n', pr_branch='review/p', pr_number=3, pr_url='https://example.com/3', result_commit='abc', attempts=2, t1_retries=1, review_attempts=1, last_error='err' WHERE id=?`, jPlain.ID)
+	rqPlain, err := db.RequeueFailedJob(ctx, jPlain.ID, "oidc:owner@example.com")
+	if err != nil {
+		t.Fatalf("plain RequeueFailedJob failed: %v", err)
+	}
+	if rqPlain.Status != StatusQueued || rqPlain.Phase != PhaseCompile || rqPlain.LastError != "" || rqPlain.ReviewTier != "" || rqPlain.ReviewNotes != "" || rqPlain.PRBranch != "" || rqPlain.PRNumber != 0 || rqPlain.PRURL != "" || rqPlain.ResultCommit != "" || rqPlain.Attempts != 0 || rqPlain.T1Retries != 0 || rqPlain.ReviewAttempts != 0 {
+		t.Fatalf("expected clean queued/compile plain job after RequeueFailedJob, got %+v", rqPlain)
 	}
 	_, evAfter, _ := db.GetJob(ctx, j1.ID)
 	if last := evAfter[len(evAfter)-1]; last.EventType != "requeued" || last.Actor != "oidc:owner@example.com" || !strings.Contains(last.Detail, "T1-SECRET") {
@@ -791,5 +807,33 @@ func TestScheduleOwnerReviewRevisionAndSecretQuarantine(t *testing.T) {
 	_ = closedDB.Close()
 	if _, err := closedDB.RequeueFailedJob(ctx, j1.ID, "owner"); err == nil {
 		t.Fatal("expected error from RequeueFailedJob on closed DB")
+	}
+	// RecordJobEvent + consolidate_* RequeueFailedJob detaches batch_id and clears target failures on commit.
+	batch, err := db.CreateConsolidationBatch(ctx, "sha-a", "sha-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jCons, _, err := db.EnqueueJob(ctx, EnqueueJobOpts{
+		IdempotencyKey: "cons-unit-k1", BatchID: batch.ID, JobType: JobTypeConsolidateOrphans,
+		SubmittedBy: "planner", Provider: "server", AuthMethod: "internal", TrustLevel: "owner_trusted",
+		Summary: "Unit consolidate", PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Writer.ExecContext(ctx, `UPDATE jobs SET status='failed', last_error='boom' WHERE id=?`, jCons.ID)
+	rqCons, err := db.RequeueFailedJob(ctx, jCons.ID, "owner")
+	if err != nil || rqCons.BatchID != "" {
+		t.Fatalf("expected consolidate requeue to detach batch_id, got %+v (%v)", rqCons, err)
+	}
+	_, evCons, _ := db.GetJob(ctx, jCons.ID)
+	if !strings.Contains(evCons[len(evCons)-1].Detail, "previous_batch_id") {
+		t.Fatalf("expected previous_batch_id in requeued event detail, got %+v", evCons[len(evCons)-1])
+	}
+	if err := db.RecordJobEvent(ctx, jCons.ID, "review_warnings", "w-rev", map[string]any{"note": "minor"}); err != nil {
+		t.Fatalf("RecordJobEvent failed: %v", err)
+	}
+	if err := closedDB.RecordJobEvent(ctx, jCons.ID, "review_warnings", "w-rev", nil); err == nil {
+		t.Fatal("expected RecordJobEvent error on closed DB")
 	}
 }

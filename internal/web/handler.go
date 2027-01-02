@@ -254,6 +254,7 @@ func (h *Handler) buildNav(ctx context.Context, sv *auth.SessionView, query stri
 
 func (h *Handler) renderHTML(w http.ResponseWriter, status int, name string, data any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(status)
 	_ = h.tmpls.ExecuteTemplate(w, name, data)
 }
@@ -615,21 +616,18 @@ func (h *Handler) handleAgentsView(w http.ResponseWriter, r *http.Request, sv *a
 
 func (h *Handler) handleAgentsSkillDownload(w http.ResponseWriter, _ *http.Request, _ *auth.SessionView, _ *auth.Principal) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="SKILL.md"`)
 	_, _ = io.WriteString(w, renderGuide(embeddedSkillMD, h.cfg.PublicBaseURL))
 }
 
 func (h *Handler) handleRequeueJob(w http.ResponseWriter, r *http.Request, _ *auth.SessionView, p *auth.Principal) {
 	jobID := strings.TrimSpace(r.PathValue("id"))
-	var err error
-	if h.cfg.JobAdmin != nil {
-		err = h.cfg.JobAdmin.RequeueFailedJob(r.Context(), jobID, p.ActorID)
-	} else if h.cfg.StateDB != nil {
-		_, err = h.cfg.StateDB.RequeueFailedJob(r.Context(), jobID, p.ActorID)
-	} else {
+	if h.cfg.JobAdmin == nil {
 		http.Error(w, "job queue unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	err := h.cfg.JobAdmin.RequeueFailedJob(r.Context(), jobID, p.ActorID)
 	if err != nil {
 		switch {
 		case errors.Is(err, state.ErrNotFound):

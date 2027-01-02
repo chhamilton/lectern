@@ -1,6 +1,9 @@
 package markdown
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -8,6 +11,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 type secretRule struct {
@@ -140,8 +145,73 @@ func IsTextualBlob(declaredMIME string, head []byte) bool {
 	return IsTextualMIME(http.DetectContentType(head))
 }
 
+// ErrInvalidTextualBlob indicates a declared textual blob contains invalid UTF-8/UTF-16 encoding or unexpected NUL bytes.
+var ErrInvalidTextualBlob = errors.New("textual blob must be valid NUL-free UTF-8 or valid UTF-16 text")
+
+// NormalizeTextualBlobForScan decodes valid UTF-16BE/LE BOM payloads to UTF-8 and rejects
+// invalid UTF-8, odd-length UTF-16, UTF-32 BOM, unpaired surrogates, or NUL-padded textual uploads
+// so secret regexes cannot be bypassed with interleaved NUL bytes.
+func NormalizeTextualBlobForScan(declaredMIME string, data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	// Reject UTF-32LE BOM (shares the 0xFF 0xFE prefix with UTF-16LE).
+	if len(data) >= 4 && data[0] == 0xFF && data[1] == 0xFE && data[2] == 0x00 && data[3] == 0x00 {
+		return nil, ErrInvalidTextualBlob
+	}
+	isUTF16LE := len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE
+	isUTF16BE := len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF
+	if isUTF16LE || isUTF16BE {
+		payload := data[2:]
+		if len(payload)%2 != 0 {
+			return nil, ErrInvalidTextualBlob
+		}
+		u16 := make([]uint16, len(payload)/2)
+		for i := range u16 {
+			var code uint16
+			if isUTF16BE {
+				code = binary.BigEndian.Uint16(payload[i*2 : i*2+2])
+			} else {
+				code = binary.LittleEndian.Uint16(payload[i*2 : i*2+2])
+			}
+			if code == 0 {
+				return nil, ErrInvalidTextualBlob
+			}
+			u16[i] = code
+		}
+		// Reject unpaired UTF-16 surrogates.
+		for i := 0; i < len(u16); i++ {
+			c := u16[i]
+			if c >= 0xD800 && c <= 0xDBFF {
+				if i+1 >= len(u16) || u16[i+1] < 0xDC00 || u16[i+1] > 0xDFFF {
+					return nil, ErrInvalidTextualBlob
+				}
+				i++
+			} else if c >= 0xDC00 && c <= 0xDFFF {
+				return nil, ErrInvalidTextualBlob
+			}
+		}
+		runes := utf16.Decode(u16)
+		return []byte(string(runes)), nil
+	}
+
+	// Strip optional UTF-8 BOM.
+	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
+		data = data[3:]
+	}
+	if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+		return data, nil
+	}
+	if IsTextualMIME(declaredMIME) {
+		return nil, ErrInvalidTextualBlob
+	}
+	// For non-textual MIME types that sniffed as textual in the head (polyglot),
+	// strip NUL bytes before scanning so zero-padding after byte 512 cannot hide secrets.
+	return bytes.ReplaceAll(data, []byte{0}, nil), nil
+}
+
 // ScanTextualBlobFile safely opens a regular non-symlink file, checks whether declaredMIME
-// or its leading 512 bytes are textual, and runs ScanSecrets across up to maxBytes.
+// or its leading 512 bytes are textual, normalizes UTF-16/validates UTF-8, and runs ScanSecrets across up to maxBytes.
 func ScanTextualBlobFile(relPath, absPath, declaredMIME string, maxBytes int64) ([]Diagnostic, error) {
 	lfi, err := os.Lstat(absPath)
 	if err != nil {
@@ -183,7 +253,11 @@ func ScanTextualBlobFile(relPath, absPath, declaredMIME string, maxBytes int64) 
 		}
 		data = append(data, rest...)
 	}
-	return ScanSecrets(relPath, data), nil
+	normalized, nerr := NormalizeTextualBlobForScan(declaredMIME, data)
+	if nerr != nil {
+		return nil, nerr
+	}
+	return ScanSecrets(relPath, normalized), nil
 }
 
 // ScanSecrets deterministically scans data for potential live credentials and returns

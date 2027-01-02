@@ -254,26 +254,48 @@ func (db *DB) MarkJobCommitReady(ctx context.Context, jobID, actor, reviewTier, 
 	})
 }
 
-// MarkJobCommitted records final commit completion on main.
+// RecordJobEvent appends an audit event row for jobID without changing job status.
+func (db *DB) RecordJobEvent(ctx context.Context, jobID, eventType, actor string, detail map[string]any) error {
+	tx, err := db.Writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := FormatTimestamp(db.nowUTC())
+	if err := insertEventTx(ctx, tx, jobID, eventType, actor, marshalDetail(detail), now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkJobCommitted records final commit completion on main and clears any matching consolidation_target_failures entry.
 func (db *DB) MarkJobCommitted(ctx context.Context, jobID, actor, reviewTier, resultCommit string, targetPaths []string) error {
 	detail := map[string]any{"result_commit": resultCommit, "review_tier": reviewTier}
 	return db.execJobTransition(ctx, jobID, actor, "committed", detail, func(tx *sql.Tx, now string) error {
+		var err error
 		if len(targetPaths) > 0 {
 			tJSON, _ := json.Marshal(targetPaths)
-			_, err := tx.ExecContext(ctx, `
+			_, err = tx.ExecContext(ctx, `
 				UPDATE jobs
 				SET phase = 'commit_ready', status = 'committed', review_tier = ?, result_commit = ?,
 				    target_paths = ?, lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
 				WHERE id = ?
 			`, reviewTier, resultCommit, string(tJSON), now, jobID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE jobs
+				SET phase = 'commit_ready', status = 'committed', review_tier = ?, result_commit = ?,
+				    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+				WHERE id = ?
+			`, reviewTier, resultCommit, now, jobID)
+		}
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `
-			UPDATE jobs
-			SET phase = 'commit_ready', status = 'committed', review_tier = ?, result_commit = ?,
-			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
-			WHERE id = ?
-		`, reviewTier, resultCommit, now, jobID)
+		_, err = tx.ExecContext(ctx, `
+			DELETE FROM consolidation_target_failures
+			WHERE target_key = (SELECT idempotency_key FROM jobs WHERE id = ? AND COALESCE(idempotency_key, '') != '')
+		`, jobID)
 		return err
 	})
 }
@@ -475,24 +497,50 @@ func (db *DB) RequeueFailedJob(ctx context.Context, jobID, actor string) (*JobRe
 	}
 
 	now := FormatTimestamp(db.nowUTC())
-	res, err := tx.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = ?, phase = ?, review_tier = NULL, review_notes = NULL,
-		    pr_branch = NULL, pr_number = NULL, pr_url = NULL, result_commit = NULL,
-		    attempts = 0, t1_retries = 0, review_attempts = 0,
-		    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
-		WHERE id = ? AND status = ?
-	`, StatusQueued, PhaseCompile, now, jobID, StatusFailed)
+	var res sql.Result
+	if rec.JobType == JobTypePRRevision {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, phase = ?, review_tier = 'C',
+			    pr_branch = COALESCE(NULLIF(pr_branch, ''), ?),
+			    result_commit = NULL,
+			    attempts = 0, t1_retries = 0, review_attempts = 0,
+			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+			WHERE id = ? AND status = ?
+		`, StatusQueued, PhaseCompile, "review/"+jobID, now, jobID, StatusFailed)
+	} else if strings.HasPrefix(rec.JobType, "consolidate_") {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, phase = ?, batch_id = NULL, review_tier = NULL, review_notes = NULL,
+			    pr_branch = NULL, pr_number = NULL, pr_url = NULL, result_commit = NULL,
+			    attempts = 0, t1_retries = 0, review_attempts = 0,
+			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+			WHERE id = ? AND status = ?
+		`, StatusQueued, PhaseCompile, now, jobID, StatusFailed)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = ?, phase = ?, review_tier = NULL, review_notes = NULL,
+			    pr_branch = NULL, pr_number = NULL, pr_url = NULL, result_commit = NULL,
+			    attempts = 0, t1_retries = 0, review_attempts = 0,
+			    lease_owner = NULL, lease_expires = NULL, last_error = NULL, updated_at = ?
+			WHERE id = ? AND status = ?
+		`, StatusQueued, PhaseCompile, now, jobID, StatusFailed)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return nil, ErrLeaseConflict
 	}
-	if err := insertEventTx(ctx, tx, jobID, "requeued", actor, marshalDetail(map[string]any{
+	detail := map[string]any{
 		"previous_status": StatusFailed,
 		"previous_error":  rec.LastError,
-	}), now); err != nil {
+	}
+	if rec.BatchID != "" {
+		detail["previous_batch_id"] = rec.BatchID
+	}
+	if err := insertEventTx(ctx, tx, jobID, "requeued", actor, marshalDetail(detail), now); err != nil {
 		return nil, err
 	}
 	updated, err := scanJobRow(tx.QueryRowContext(ctx, `SELECT `+jobSelectCols+` FROM jobs WHERE id = ?`, jobID))

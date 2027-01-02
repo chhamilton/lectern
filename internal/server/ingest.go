@@ -17,6 +17,13 @@ import (
 	"github.com/chhamilton/lectern/internal/state"
 )
 
+// Metadata byte bounds enforced on untrusted caller-supplied ingestion/patch fields (R11-P0-1).
+const (
+	MaxSourceNotesBytes = 4096
+	MaxSourceURIBytes   = 2048
+	MaxPatchReasonBytes = 512
+)
+
 // SubmitSource validates source inputs, prepares deterministic server-materialized raw/ bytes,
 // computes effective_trust = min(Principal.TrustLevel, SourceTrust), and enqueues ingest_source.
 func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in public.SubmitSourceInput) (*public.EnqueueOutput, error) {
@@ -24,8 +31,20 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 	if err != nil {
 		return nil, err
 	}
-	sourceURI := strings.TrimSpace(in.SourceURI)
+	if !utf8.ValidString(in.SourceURI) {
+		return nil, errors.New("source_uri must be valid UTF-8")
+	}
+	sourceURI := gitops.SanitizeCommitLine(in.SourceURI)
+	if len(sourceURI) > MaxSourceURIBytes {
+		return nil, fmt.Errorf("source_uri exceeds %d byte limit", MaxSourceURIBytes)
+	}
+	if !utf8.ValidString(in.Notes) {
+		return nil, errors.New("notes must be valid UTF-8")
+	}
 	notes := strings.TrimSpace(in.Notes)
+	if len(notes) > MaxSourceNotesBytes {
+		return nil, fmt.Errorf("notes exceeds %d byte limit", MaxSourceNotesBytes)
+	}
 	if secDiags := checkPreflightSecrets("wiki_submit_source", p.ActorID, p.Provider, p.AuthMethod, title,
 		preflightField{"title", title},
 		preflightField{"source_uri", sourceURI},
@@ -48,7 +67,7 @@ func (c *Coordinator) SubmitSource(ctx context.Context, p *auth.Principal, in pu
 		return nil, errors.New("blob_mime cannot be set without blob_sha256")
 	}
 
-	effectiveTrust := auth.ComputeEffectiveSourceTrust(p.TrustLevel, in.SourceURI, in.SelfAuthored)
+	effectiveTrust := auth.ComputeEffectiveSourceTrust(p.TrustLevel, sourceURI, in.SelfAuthored)
 	now := c.nowUTC()
 	hash8 := markdown.SHA256Hex([]byte(title + "\n" + sourceURI + "\n" + in.ContentMarkdown))[:8]
 	slug := slugify(title, "source")

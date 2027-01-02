@@ -774,3 +774,96 @@ func TestValidateBrowserMutationOriginNullWithSecFetchSite(t *testing.T) {
 		t.Fatal("expected malformed non-null Origin rejected even with Sec-Fetch-Site: same-origin")
 	}
 }
+
+func TestR11P21_OriginNullRefererAndLogoutHardening(t *testing.T) {
+	// Origin: null + Sec-Fetch-Site: same-origin MUST fall through to Referer verification.
+	evilRef, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+	evilRef.Header.Set("Origin", "null")
+	evilRef.Header.Set("Sec-Fetch-Site", "same-origin")
+	evilRef.Header.Set("Referer", "https://evil.example.org/p")
+	if err := ValidateBrowserMutationOrigin(evilRef, "https://wiki.example.com", nil); err == nil {
+		t.Fatal("R11-P2-1: expected Origin: null + same-origin + foreign Referer rejected")
+	}
+	okRef, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+	okRef.Header.Set("Origin", "null")
+	okRef.Header.Set("Sec-Fetch-Site", "same-origin")
+	okRef.Header.Set("Referer", "https://wiki.example.com/oauth/authorize")
+	if err := ValidateBrowserMutationOrigin(okRef, "https://wiki.example.com", nil); err != nil {
+		t.Fatalf("R11-P2-1: expected Origin: null + same-origin + valid Referer accepted, got %v", err)
+	}
+	noRef, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/oauth/consent", nil)
+	noRef.Header.Set("Origin", "null")
+	noRef.Header.Set("Sec-Fetch-Site", "same-origin")
+	if err := ValidateBrowserMutationOrigin(noRef, "https://wiki.example.com", nil); err != nil {
+		t.Fatalf("R11-P2-1: expected Origin: null + same-origin + empty Referer accepted, got %v", err)
+	}
+
+	// HandleLogout MUST reject query-param csrf_token and bodies > 64 KiB.
+	key := make([]byte, 32)
+	sealer, _ := NewAEADSealer(key)
+	store := newMemOIDCStore()
+	rawSess, csrf, err := store.CreateSession(context.Background(), "sub-owner", "owner@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidcH, err := NewOIDCHandler(OIDCConfig{
+		PublicBaseURL: "https://wiki.example.com",
+		IssuerURL:     "https://idp.example.com",
+		ClientID:      "cid",
+		AllowedSub:    "sub-owner",
+		Store:         store,
+		Sealer:        sealer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCookie := &http.Cookie{Name: oidcH.sessionCookieName, Value: rawSess}
+
+	qReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/auth/logout?csrf_token="+url.QueryEscape(csrf), nil)
+	qReq.Header.Set("Origin", "https://wiki.example.com")
+	qReq.AddCookie(sessCookie)
+	qRec := httptest.NewRecorder()
+	oidcH.HandleLogout(qRec, qReq)
+	if qRec.Code != http.StatusForbidden {
+		t.Fatalf("R11-P2-1: expected 403 when csrf_token only in query string, got %d", qRec.Code)
+	}
+
+	bigBody := "csrf_token=" + url.QueryEscape(csrf) + "&pad=" + strings.Repeat("x", 65<<10)
+	bigReq, _ := http.NewRequest(http.MethodPost, "https://wiki.example.com/auth/logout", strings.NewReader(bigBody))
+	bigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bigReq.Header.Set("Origin", "https://wiki.example.com")
+	bigReq.AddCookie(sessCookie)
+	bigRec := httptest.NewRecorder()
+	oidcH.HandleLogout(bigRec, bigReq)
+	if bigRec.Code != http.StatusBadRequest {
+		t.Fatalf("R11-P2-1: expected 400 on >64KiB logout POST body, got %d", bigRec.Code)
+	}
+
+	// JobSession raw read tracking (nil-safe, empty, copy-isolated, store lookup).
+	var nilSess *JobSession
+	nilSess.RecordRawRead("raw/ignored.md")
+	if got := nilSess.ReadRawPaths(); got != nil {
+		t.Fatalf("expected nil ReadRawPaths on nil session, got %v", got)
+	}
+	jsStore := NewJobSessionStore()
+	if got := jsStore.JobRawReads("missing"); got != nil {
+		t.Fatalf("expected nil JobRawReads on missing job, got %v", got)
+	}
+	_, sess, err := jsStore.Mint("j-raw", "w-1", RoleReviewer, "/tmp/wt", time.Now().Add(time.Minute), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.RecordRawRead("")
+	if got := sess.ReadRawPaths(); got != nil {
+		t.Fatalf("expected nil ReadRawPaths when no paths recorded, got %v", got)
+	}
+	sess.RecordRawRead("raw/2026/12/a.md")
+	reads := jsStore.JobRawReads("j-raw")
+	if _, ok := reads["raw/2026/12/a.md"]; !ok || len(reads) != 1 {
+		t.Fatalf("unexpected JobRawReads: %v", reads)
+	}
+	delete(reads, "raw/2026/12/a.md")
+	if _, ok := sess.ReadRawPaths()["raw/2026/12/a.md"]; !ok {
+		t.Fatal("ReadRawPaths must return an isolated copy")
+	}
+}

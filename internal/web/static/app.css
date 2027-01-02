@@ -1,5 +1,6 @@
 :root,
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0f1419;
   --panel: #161d24;
   --border: #283340;
@@ -18,6 +19,7 @@
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
+    color-scheme: light;
     --bg: #f6f8fa;
     --panel: #ffffff;
     --border: #d0d7de;
@@ -36,6 +38,7 @@
   }
 }
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f6f8fa;
   --panel: #ffffff;
   --border: #d0d7de;
@@ -164,3 +167,8 @@ textarea { font-family: inherit; resize: vertical; }
 .prose table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
 .prose th, .prose td { border: 1px solid var(--border); padding: 0.45rem 0.65rem; }
 .muted { color: var(--muted); }
+.copy-fallback-textarea {
+  position: fixed;
+  opacity: 0;
+  pointer-events: none;
+}

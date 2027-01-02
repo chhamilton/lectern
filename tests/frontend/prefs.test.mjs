@@ -69,7 +69,9 @@ function createBrowserSandbox({
 
   const documentElement = {
     dataset: {},
-    style: { colorScheme: "" },
+    get style() {
+      throw new Error("prefs.js must not mutate inline .style");
+    },
   };
 
   const windowObj = {
@@ -161,14 +163,17 @@ test("defaults to system theme and resolves OS dark or light before first paint"
   assert.equal(darkEnv.settings.getResolvedTheme(), "dark");
   assert.equal(darkEnv.documentElement.dataset.theme, "dark");
   assert.equal(darkEnv.documentElement.dataset.themePreference, "system");
-  assert.equal(darkEnv.documentElement.style.colorScheme, "dark");
 
   const lightEnv = createBrowserSandbox({ prefersLight: true });
   assert.equal(lightEnv.settings.getTheme(), "system");
   assert.equal(lightEnv.settings.getResolvedTheme(), "light");
   assert.equal(lightEnv.documentElement.dataset.theme, "light");
   assert.equal(lightEnv.documentElement.dataset.themePreference, "system");
-  assert.equal(lightEnv.documentElement.style.colorScheme, "light");
+
+  const appCSS = fs.readFileSync(path.resolve("internal/web/static/app.css"), "utf8");
+  assert.match(appCSS, /color-scheme:\s*dark;/);
+  assert.match(appCSS, /color-scheme:\s*light;/);
+  assert.match(appCSS, /\.copy-fallback-textarea\s*\{/);
 
   const noMatchMedia = createBrowserSandbox({ omitMatchMedia: true });
   assert.equal(noMatchMedia.settings.getResolvedTheme(), "dark");
@@ -186,7 +191,6 @@ test("reacts to live OS color-scheme changes only when preference is system", ()
 
   windowObj.dispatchSchemeChange(true);
   assert.equal(documentElement.dataset.theme, "light");
-  assert.equal(documentElement.style.colorScheme, "light");
   assert.deepEqual(events, [{ theme: "system", source: "system" }]);
 
   settings.setTheme("dark");

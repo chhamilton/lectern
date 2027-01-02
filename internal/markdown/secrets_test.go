@@ -395,3 +395,104 @@ func TestR10_P1_1_ValidateRepoScansReferencedTextualBlob(t *testing.T) {
 		}
 	}
 }
+
+func encodeUTF16Test(s string, bigEndian bool) []byte {
+	var out []byte
+	if bigEndian {
+		out = append(out, 0xFE, 0xFF)
+	} else {
+		out = append(out, 0xFF, 0xFE)
+	}
+	for _, r := range s {
+		if r <= 0xFFFF {
+			u := uint16(r)
+			if bigEndian {
+				out = append(out, byte(u>>8), byte(u))
+			} else {
+				out = append(out, byte(u), byte(u>>8))
+			}
+		} else {
+			r -= 0x10000
+			hi := uint16(0xD800 + (r >> 10))
+			lo := uint16(0xDC00 + (r & 0x3FF))
+			if bigEndian {
+				out = append(out, byte(hi>>8), byte(hi), byte(lo>>8), byte(lo))
+			} else {
+				out = append(out, byte(hi), byte(hi>>8), byte(lo), byte(lo>>8))
+			}
+		}
+	}
+	return out
+}
+
+func TestR11P13_UTF16AndNULTextualBlobScanning(t *testing.T) {
+	dir := t.TempDir()
+	tok := "sk-proj-" + "Ab3dEf7hIj9kLm2nOp4qRs6tUv8w"
+	secretText := "OPENAI_API_KEY=" + tok + "\n"
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mime string
+	}{
+		{"utf16le_text_plain", encodeUTF16Test(secretText, false), "text/plain"},
+		{"utf16be_text_plain", encodeUTF16Test(secretText, true), "text/plain"},
+		{"utf16le_spoofed_pdf", encodeUTF16Test(secretText, false), "application/pdf"},
+		{"utf16be_spoofed_pdf", encodeUTF16Test(secretText, true), "application/pdf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".bin")
+			if err := os.WriteFile(p, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			diags, err := ScanTextualBlobFile(tc.name, p, tc.mime, 1<<20)
+			if err != nil {
+				t.Fatalf("ScanTextualBlobFile error: %v", err)
+			}
+			if !HasErrors(diags) || diags[0].RuleID != "T1-SECRET" {
+				t.Fatalf("R11-P1-3: expected T1-SECRET for %s, got %+v", tc.name, diags)
+			}
+			if strings.Contains(diags[0].Message, tok) {
+				t.Fatalf("diagnostic leaked secret value: %q", diags[0].Message)
+			}
+		})
+	}
+
+	// Clean UTF-16LE/BE including surrogate pair passes cleanly.
+	for _, be := range []bool{false, true} {
+		p := filepath.Join(dir, "clean-utf16.txt")
+		if err := os.WriteFile(p, encodeUTF16Test("Clean note \U0001F600\n", be), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if diags, err := ScanTextualBlobFile("clean", p, "text/plain", 1<<20); err != nil || len(diags) != 0 {
+			t.Fatalf("expected clean UTF-16 (be=%v) to pass, got diags=%+v err=%v", be, diags, err)
+		}
+	}
+
+	// Invalid textual blobs MUST fail closed with non-nil error.
+	var bomlessNUL []byte
+	for i := 0; i < len(secretText); i++ {
+		bomlessNUL = append(bomlessNUL, secretText[i], 0x00)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mime string
+	}{
+		{"bomless_nul_text", bomlessNUL, "text/plain"},
+		{"odd_utf16le", []byte{0xFF, 0xFE, 'a'}, "text/plain"},
+		{"utf32le_bom", []byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0x00, 0x00, 0x00}, "text/plain"},
+		{"invalid_utf8_text", []byte{0x80, 0xFF, 'a', 'b'}, "text/plain"},
+		{"invalid_utf8_json", []byte{'{', 0xFF, '}'}, "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".bin")
+			if err := os.WriteFile(p, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ScanTextualBlobFile(tc.name, p, tc.mime, 1<<20); err == nil {
+				t.Fatalf("R11-P1-3: expected error for invalid textual blob %s", tc.name)
+			}
+		})
+	}
+}

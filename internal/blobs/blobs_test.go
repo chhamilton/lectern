@@ -409,3 +409,73 @@ func TestR10_P1_1_PutStreamAndHTTPRejectSecretInTextualBlob(t *testing.T) {
 		}
 	}
 }
+
+func encodeUTF16Blob(s string, bigEndian bool) []byte {
+	var out []byte
+	if bigEndian {
+		out = append(out, 0xFE, 0xFF)
+	} else {
+		out = append(out, 0xFF, 0xFE)
+	}
+	for _, r := range s {
+		u := uint16(r)
+		if bigEndian {
+			out = append(out, byte(u>>8), byte(u))
+		} else {
+			out = append(out, byte(u), byte(u>>8))
+		}
+	}
+	return out
+}
+
+func TestR11P13_UTF16AndInvalidTextualUploads(t *testing.T) {
+	store, err := NewStore(Opts{Root: t.TempDir(), MaxBlobBytes: 4096, MaxTotalBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewUploadHandler(store)
+	tok := "sk-proj-" + "Ab3dEf7hIj9kLm2nOp4qRs6tUv8w"
+
+	for _, tc := range []struct {
+		name string
+		mime string
+		body []byte
+	}{
+		{"utf16le_secret_text", "text/plain", encodeUTF16Blob("KEY="+tok+"\n", false)},
+		{"utf16be_secret_text", "text/plain", encodeUTF16Blob("KEY="+tok+"\n", true)},
+		{"utf16le_secret_pdf", "application/pdf", encodeUTF16Blob("KEY="+tok+"\n", false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.PutStream(context.Background(), bytes.NewReader(tc.body), tc.mime); !errors.Is(err, ErrSecretDetected) {
+				t.Fatalf("R11-P1-3: expected ErrSecretDetected for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		mime string
+		body []byte
+	}{
+		{"bomless_nul_text", "text/plain", []byte{'s', 0, 'k', 0, '-', 0}},
+		{"invalid_utf8_text", "text/plain", []byte{0xff, 0xfe, 'a'}},
+		{"invalid_utf8_json", "application/json", []byte{'{', 0xff, '}'}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := store.PutStream(context.Background(), bytes.NewReader(tc.body), tc.mime); err == nil {
+				t.Fatalf("R11-P1-3: expected PutStream error for %s", tc.name)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/blobs", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.mime)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("R11-P1-3: expected 400 Bad Request for %s, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	if _, err := store.PutStream(context.Background(), bytes.NewReader(encodeUTF16Blob("Clean UTF-16 note\n", false)), "text/plain"); err != nil {
+		t.Fatalf("expected clean UTF-16LE text/plain upload accepted, got %v", err)
+	}
+}

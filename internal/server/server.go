@@ -628,6 +628,7 @@ func buildPublicMux(
 	mux.Handle("/api/v1/consolidate", adminMaintHandler)
 	mux.Handle("/api/v1/consolidate/", adminMaintHandler)
 	mux.Handle("/api/v1/admin/gc-blobs", adminMaintHandler)
+	mux.Handle("/api/v1/admin/jobs/", adminMaintHandler)
 
 	adminOAuthClientsHandler := auth.OriginGuard(cfg.AllowedOrigins,
 		failedAuthLimiter.Wrap(auth.BearerHTTPGuard(bearerVerifier, metaURL, auth.ScopeAdmin, oauthServer.NewAdminClientsHandler())))
